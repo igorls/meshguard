@@ -16,7 +16,7 @@ const UDP_SLOT_MASK: u64 = 0x0000_0000_0000_ffff;
 const UDP_GRO = 104;
 const SOL_UDP = 17;
 // UDP_GRO cmsg payloads are emitted by the Linux kernel in native byte order.
-const NATIVE_ENDIAN = builtin.cpu.arch.endian();
+const NATIVE_ENDIAN = builtin.target.cpu.arch.endian();
 // posix.O is a packed flag struct on this Zig version; compute the raw bit for fcntl(F_SETFL).
 const O_NONBLOCK_FLAG: usize = 1 << @bitOffsetOf(posix.O, "NONBLOCK");
 
@@ -225,7 +225,7 @@ pub const UdpRing = struct {
     ring: IoUring,
     recv_slots: [RECV_DEPTH]RecvSlot,
     send_slots: [SEND_DEPTH]SendSlot,
-    registered_iovecs: [RECV_DEPTH + SEND_DEPTH]posix.iovec,
+    registered_iovecs: [RECV_DEPTH + SEND_DEPTH]linux.iovec,
     fd: posix.fd_t,
     original_status_flags: ?usize,
     registered_buffers: bool,
@@ -441,7 +441,7 @@ pub const UdpRing = struct {
 /// way), so the gate submits a 1 ns timeout and requires it to expire. Kernels
 /// that pass also have recvmsg, sendmsg and poll, which are older.
 pub fn isUdpRingAvailable() bool {
-    if (builtin.os.tag != .linux) return false;
+    if (builtin.target.os.tag != .linux) return false;
     var ring = initRing(8) catch return false;
     defer ring.deinit();
     return timeoutExpires(&ring);
@@ -549,7 +549,7 @@ test "UdpRing receives loopback datagram when runtime available" {
 }
 
 test "the ring gate requires timeouts that expire" {
-    if (builtin.os.tag != .linux) return;
+    if (builtin.target.os.tag != .linux) return;
     var ring = initRing(8) catch return;
     defer ring.deinit();
     // Every kernel this runs on in CI has IORING_OP_TIMEOUT; the gate must agree.

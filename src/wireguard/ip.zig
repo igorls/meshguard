@@ -92,7 +92,7 @@ pub fn formatIp(ip: [4]u8, buf: []u8) []const u8 {
 
 /// Convert a 4-byte IP to a 32-bit integer (network byte order).
 pub fn toU32(ip: [4]u8) u32 {
-    return @as(u32, ip[0]) << 24 | @as(u32, ip[1]) << 16 | @as(u32, ip[2]) << 8 | @as(u32, ip[3]);
+    return (@as(u32, ip[0]) << 24) | (@as(u32, ip[1]) << 16) | (@as(u32, ip[2]) << 8) | @as(u32, ip[3]);
 }
 
 /// Convert a 32-bit integer to a 4-byte IP.

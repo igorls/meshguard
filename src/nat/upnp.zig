@@ -12,40 +12,37 @@
 const std = @import("std");
 const posix = std.posix;
 const builtin = @import("builtin");
-const is_linux = builtin.os.tag == .linux;
-const is_windows = builtin.os.tag == .windows;
-const is_macos = builtin.os.tag == .macos;
-const is_ios = builtin.os.tag == .ios;
+const udp = @import("../net/udp.zig");
+const is_linux = builtin.target.os.tag == .linux;
+const is_windows = builtin.target.os.tag == .windows;
+const is_macos = builtin.target.os.tag == .macos;
+const is_ios = builtin.target.os.tag == .ios;
 const is_darwin = is_macos or is_ios;
 const linux = if (is_linux) std.os.linux else struct {};
-const win = if (is_windows) struct {
-    // Winsock WSAPoll: readable data is POLLRDNORM (0x0100), not 0x0001 (POLLERR,
-    // which makes WSAPoll fail with WSAEINVAL 10022). See net/udp.zig.
-    const POLLIN: i16 = 0x0100 | 0x0200; // POLLRDNORM | POLLRDBAND
-    const pollfd = extern struct {
-        fd: posix.socket_t,
-        events: i16,
-        revents: i16,
-    };
+const SocketHandle = udp.SocketHandle;
+const win = udp.win;
+const ws2 = udp.ws2;
 
-    extern "ws2_32" fn WSAPoll(fds: [*]pollfd, nfds: u32, timeout: c_int) c_int;
-} else struct {};
-
-fn linuxSocket(domain: u32, sock_type: u32, protocol: u32) !std.posix.socket_t {
+fn linuxSocket(domain: u32, sock_type: u32, protocol: u32) !SocketHandle {
+    udp.ensureWinsockInit();
+    if (comptime is_windows) {
+        const sock = win.socket(@intCast(domain), @intCast(sock_type), @intCast(protocol));
+        if (sock == win.INVALID_SOCKET) return error.SocketCreateFailed;
+        return @ptrFromInt(sock);
+    }
     const fd = std.c.socket(@intCast(domain), @intCast(sock_type), @intCast(protocol));
     switch (std.posix.errno(fd)) {
-        .SUCCESS => {
-            if (comptime is_windows) {
-                return @as(posix.socket_t, @ptrFromInt(@as(usize, @intCast(fd))));
-            }
-            return @intCast(fd);
-        },
+        .SUCCESS => return @intCast(fd),
         else => |err| return std.posix.unexpectedErrno(err),
     }
 }
 
-fn closeSocket(fd: posix.socket_t) void {
-    _ = std.c.close(fd);
+fn closeSocket(fd: SocketHandle) void {
+    if (comptime is_windows) {
+        _ = win.closesocket(fd);
+    } else {
+        _ = std.c.close(fd);
+    }
 }
 
 /// Create a socket via raw Linux syscall (replaces removed posix.socket).
@@ -63,11 +60,11 @@ const Stun = @import("stun.zig");
 /// Bound every TCP socket operation against the gateway (connect included on
 /// Linux, where SO_SNDTIMEO applies to connect()) so a black-holed router
 /// cannot hang startup.
-fn setSocketTimeouts(fd: posix.socket_t, timeout_ms: u32) void {
+fn setSocketTimeouts(fd: SocketHandle, timeout_ms: u32) void {
     if (comptime is_windows) {
         // Winsock takes a DWORD of milliseconds.
-        _ = std.c.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, @ptrCast(&timeout_ms), @sizeOf(u32));
-        _ = std.c.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, @ptrCast(&timeout_ms), @sizeOf(u32));
+        _ = win.setsockopt(fd, ws2.SOL.SOCKET, ws2.SO.SNDTIMEO, @ptrCast(&timeout_ms), @sizeOf(u32));
+        _ = win.setsockopt(fd, ws2.SOL.SOCKET, ws2.SO.RCVTIMEO, @ptrCast(&timeout_ms), @sizeOf(u32));
     } else {
         const tv = std.c.timeval{
             .sec = @intCast(timeout_ms / 1000),
@@ -139,9 +136,9 @@ pub fn locationHostIs(location: []const u8, responder: [4]u8) bool {
     return std.mem.eql(u8, &host_ip, &responder);
 }
 
-fn ipv4Sockaddr(ip: [4]u8, port: u16) posix.sockaddr.in {
+fn ipv4Sockaddr(ip: [4]u8, port: u16) udp.SockAddrIn {
     return .{
-        .family = posix.AF.INET,
+        .family = if (comptime is_windows) ws2.AF.INET else posix.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
         .addr = std.mem.nativeToBig(u32, @as(u32, @bitCast(ip))),
         .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
@@ -274,6 +271,8 @@ fn ssdpDiscover(gateway_ip: *[4]u8, location_buf: *[512]u8) ?[]const u8 {
     const fd = blk: {
         if (comptime is_linux) {
             break :blk linuxSocket(linux.AF.INET, @intCast(linux.SOCK.DGRAM | linux.SOCK.CLOEXEC), 0) catch return null;
+        } else if (comptime is_windows) {
+            break :blk linuxSocket(ws2.AF.INET, ws2.SOCK.DGRAM, 0) catch return null;
         } else {
             break :blk linuxSocket(posix.AF.INET, posix.SOCK.DGRAM, 0) catch return null;
         }
@@ -283,14 +282,18 @@ fn ssdpDiscover(gateway_ip: *[4]u8, location_buf: *[512]u8) ?[]const u8 {
     // Allow reuse
     const one: u32 = 1;
     if (comptime is_windows) {
-        _ = std.c.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(u32));
+        _ = win.setsockopt(fd, ws2.SOL.SOCKET, ws2.SO.REUSEADDR, @ptrCast(&one), @sizeOf(u32));
     } else {
         posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch {};
     }
 
     // Bind to any port (required for receiving multicast responses)
     var bind_addr = ipv4Sockaddr(.{ 0, 0, 0, 0 }, 0);
-    _ = std.c.bind(fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in));
+    if (comptime is_windows) {
+        _ = win.bind(fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr)));
+    } else {
+        _ = std.c.bind(fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr)));
+    }
 
     // Set TTL for multicast (4 hops is enough for most LANs)
     const ttl: u32 = 4;
@@ -304,10 +307,17 @@ fn ssdpDiscover(gateway_ip: *[4]u8, location_buf: *[512]u8) ?[]const u8 {
     const dest_addr = ipv4Sockaddr(SSDP_ADDR, SSDP_PORT);
 
     // Send M-SEARCH for IGD v1 (most common) and rootdevice (broader)
-    if (std.c.sendto(fd, SSDP_SEARCH.ptr, SSDP_SEARCH.len, 0, @ptrCast(&dest_addr), @sizeOf(posix.sockaddr.in)) < 0) {
-        return null;
+    if (comptime is_windows) {
+        if (win.sendto(fd, SSDP_SEARCH.ptr, @intCast(SSDP_SEARCH.len), 0, @ptrCast(&dest_addr), @sizeOf(@TypeOf(dest_addr))) < 0) {
+            return null;
+        }
+        _ = win.sendto(fd, SSDP_SEARCH_V2.ptr, @intCast(SSDP_SEARCH_V2.len), 0, @ptrCast(&dest_addr), @sizeOf(@TypeOf(dest_addr)));
+    } else {
+        if (std.c.sendto(fd, SSDP_SEARCH.ptr, SSDP_SEARCH.len, 0, @ptrCast(&dest_addr), @sizeOf(@TypeOf(dest_addr))) < 0) {
+            return null;
+        }
+        _ = std.c.sendto(fd, SSDP_SEARCH_V2.ptr, SSDP_SEARCH_V2.len, 0, @ptrCast(&dest_addr), @sizeOf(@TypeOf(dest_addr)));
     }
-    _ = std.c.sendto(fd, SSDP_SEARCH_V2.ptr, SSDP_SEARCH_V2.len, 0, @ptrCast(&dest_addr), @sizeOf(posix.sockaddr.in));
 
     // Receive responses, filtering for an IGD device. Many non-IGD devices (TVs,
     // speakers) respond instantly and are skipped.
@@ -333,9 +343,12 @@ fn ssdpDiscover(gateway_ip: *[4]u8, location_buf: *[512]u8) ?[]const u8 {
         }
 
         var recv_buf: [2048]u8 = undefined;
-        var src_addr: posix.sockaddr.in = undefined;
-        var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
-        const rc = std.c.recvfrom(fd, recv_buf[0..].ptr, recv_buf.len, 0, @ptrCast(&src_addr), &addr_len);
+        var src_addr: udp.SockAddrIn = undefined;
+        var addr_len: udp.socklen_t = @sizeOf(udp.SockAddrIn);
+        const rc = if (comptime is_windows)
+            win.recvfrom(fd, recv_buf[0..].ptr, @intCast(recv_buf.len), 0, @ptrCast(&src_addr), &addr_len)
+        else
+            std.c.recvfrom(fd, recv_buf[0..].ptr, recv_buf.len, 0, @ptrCast(&src_addr), &addr_len);
         if (rc < 0) continue;
         const n: usize = @intCast(rc);
         if (n == 0) continue;
@@ -429,6 +442,8 @@ fn httpRequest(
     const fd = blk: {
         if (comptime is_linux) {
             break :blk linuxSocket(linux.AF.INET, @intCast(linux.SOCK.STREAM | linux.SOCK.CLOEXEC), 0) catch return null;
+        } else if (comptime is_windows) {
+            break :blk linuxSocket(ws2.AF.INET, ws2.SOCK.STREAM, 0) catch return null;
         } else {
             break :blk linuxSocket(posix.AF.INET, posix.SOCK.STREAM, 0) catch return null;
         }
@@ -440,8 +455,14 @@ fn httpRequest(
     setSocketTimeouts(fd, HTTP_SOCKET_TIMEOUT_MS);
 
     const addr = ipv4Sockaddr(ip, port);
-    if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) != 0) {
-        return null;
+    if (comptime is_windows) {
+        if (win.connect(fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) != 0) {
+            return null;
+        }
+    } else {
+        if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) != 0) {
+            return null;
+        }
     }
 
     // Build and send request
@@ -494,7 +515,10 @@ fn httpRequest(
             if ((fds[0].revents & POLLIN) == 0) break;
         }
 
-        const rc = std.c.read(fd, out[total..].ptr, out.len - total);
+        const rc = if (comptime is_windows)
+            win.recv(fd, out[total..].ptr, @intCast(out.len - total), 0)
+        else
+            std.c.read(fd, out[total..].ptr, out.len - total);
         if (rc < 0) break;
         const n: usize = @intCast(rc);
         if (n == 0) break;
@@ -505,16 +529,22 @@ fn httpRequest(
     return out[0..total];
 }
 
-fn writeAll(fd: posix.fd_t, data: []const u8) !void {
+fn writeAll(fd: SocketHandle, data: []const u8) !void {
     var sent: usize = 0;
     while (sent < data.len) {
-        const rc = std.c.write(fd, data[sent..].ptr, data.len - sent);
-        switch (posix.errno(rc)) {
-            .SUCCESS => {},
-            else => |err| return posix.unexpectedErrno(err),
+        if (comptime is_windows) {
+            const rc = win.send(fd, data[sent..].ptr, @intCast(data.len - sent), 0);
+            if (rc <= 0) return error.WriteFailed;
+            sent += @intCast(rc);
+        } else {
+            const rc = std.c.write(fd, data[sent..].ptr, data.len - sent);
+            switch (posix.errno(rc)) {
+                .SUCCESS => {},
+                else => |err| return posix.unexpectedErrno(err),
+            }
+            const n: usize = @intCast(rc);
+            sent += n;
         }
-        const n: usize = @intCast(rc);
-        sent += n;
     }
 }
 
@@ -557,6 +587,8 @@ fn getLocalIp(gateway_ip: [4]u8) [4]u8 {
     const fd = blk: {
         if (comptime is_linux) {
             break :blk linuxSocket(linux.AF.INET, @intCast(linux.SOCK.DGRAM | linux.SOCK.CLOEXEC), 0) catch return .{ 0, 0, 0, 0 };
+        } else if (comptime is_windows) {
+            break :blk linuxSocket(ws2.AF.INET, ws2.SOCK.DGRAM, 0) catch return .{ 0, 0, 0, 0 };
         } else {
             break :blk linuxSocket(posix.AF.INET, posix.SOCK.DGRAM, 0) catch return .{ 0, 0, 0, 0 };
         }
@@ -564,14 +596,26 @@ fn getLocalIp(gateway_ip: [4]u8) [4]u8 {
     defer closeSocket(fd);
 
     const addr = ipv4Sockaddr(gateway_ip, 80);
-    if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) != 0) {
-        return .{ 0, 0, 0, 0 };
+    if (comptime is_windows) {
+        if (win.connect(fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) != 0) {
+            return .{ 0, 0, 0, 0 };
+        }
+    } else {
+        if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) != 0) {
+            return .{ 0, 0, 0, 0 };
+        }
     }
 
-    var local_addr: posix.sockaddr.in = undefined;
-    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
-    if (std.c.getsockname(fd, @ptrCast(&local_addr), &addr_len) != 0) {
-        return .{ 0, 0, 0, 0 };
+    var local_addr: udp.SockAddrIn = undefined;
+    var addr_len: udp.socklen_t = @sizeOf(udp.SockAddrIn);
+    if (comptime is_windows) {
+        if (win.getsockname(fd, @ptrCast(&local_addr), &addr_len) != 0) {
+            return .{ 0, 0, 0, 0 };
+        }
+    } else {
+        if (std.c.getsockname(fd, @ptrCast(&local_addr), &addr_len) != 0) {
+            return .{ 0, 0, 0, 0 };
+        }
     }
 
     return @bitCast(local_addr.addr);

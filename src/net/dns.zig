@@ -10,23 +10,13 @@
 const std = @import("std");
 const posix = std.posix;
 const builtin = @import("builtin");
-const is_linux = builtin.os.tag == .linux;
-const is_windows = builtin.os.tag == .windows;
+const udp = @import("udp.zig");
+const is_linux = builtin.target.os.tag == .linux;
+const is_windows = builtin.target.os.tag == .windows;
 const linux = if (is_linux) std.os.linux else struct {};
-const win = if (is_windows) struct {
-    const SOCKET = posix.socket_t;
-    // Winsock WSAPoll: readable data is POLLRDNORM (0x0100), not 0x0001 — on Windows
-    // 0x0001 is POLLERR and makes WSAPoll fail with WSAEINVAL (10022). See net/udp.zig.
-    const POLLIN: i16 = 0x0100 | 0x0200; // POLLRDNORM | POLLRDBAND
-    const pollfd = extern struct {
-        fd: SOCKET,
-        events: i16,
-        revents: i16,
-    };
-
-    extern "ws2_32" fn WSAPoll(fds: [*]pollfd, nfds: u32, timeout: c_int) c_int;
-    extern "ws2_32" fn closesocket(socket: SOCKET) c_int;
-} else struct {};
+const SocketHandle = udp.SocketHandle;
+const win = udp.win;
+const ws2 = udp.ws2;
 
 /// Returns a blocking Io instance for synchronous operations.
 fn zio() std.Io {
@@ -194,20 +184,21 @@ pub fn queryMDNS(allocator: std.mem.Allocator, service_name: []const u8) ![][]co
     const one: i32 = 1;
     if (comptime is_linux) {
         _ = linux.setsockopt(sock_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one), @sizeOf(i32));
+    } else if (comptime is_windows) {
+        _ = win.setsockopt(sock_fd, ws2.SOL.SOCKET, ws2.SO.REUSEADDR, @ptrCast(&one), @sizeOf(i32));
     } else {
         _ = std.c.setsockopt(sock_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(i32));
     }
 
     // Send multicast query
-    const mdns_addr = posix.sockaddr.in{
-        .family = posix.AF.INET,
-        .port = std.mem.nativeToBig(u16, MDNS_PORT),
-        .addr = ipv4SockaddrAddr(MDNS_ADDR),
-        .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-    };
+    const mdns_addr = udp.makeSockaddrIn(MDNS_ADDR, MDNS_PORT);
     if (comptime is_linux) {
         const rc = linux.sendto(sock_fd, query_buf[0..query_len].ptr, query_len, 0, @ptrCast(&mdns_addr), @sizeOf(@TypeOf(mdns_addr)));
         if (rawSyscallFailed(rc)) return &.{};
+    } else if (comptime is_windows) {
+        if (win.sendto(sock_fd, query_buf[0..query_len].ptr, @intCast(query_len), 0, @ptrCast(&mdns_addr), @sizeOf(@TypeOf(mdns_addr))) < 0) {
+            return &.{};
+        }
     } else {
         if (std.c.sendto(sock_fd, query_buf[0..query_len].ptr, query_len, 0, @ptrCast(&mdns_addr), @sizeOf(@TypeOf(mdns_addr))) < 0) {
             return &.{};
@@ -427,7 +418,7 @@ const QueryResponse = struct {
 
 /// Cross-platform poll: check if a socket is readable within timeout_ms.
 /// Returns > 0 if readable, 0 on timeout, < 0 on error.
-fn pollReadFd(fd: posix.socket_t, timeout_ms: i32) i32 {
+fn pollReadFd(fd: SocketHandle, timeout_ms: i32) i32 {
     if (comptime is_windows) {
         var fds = [1]win.pollfd{.{ .fd = fd, .events = win.POLLIN, .revents = 0 }};
         return win.WSAPoll(&fds, 1, timeout_ms);
@@ -443,7 +434,7 @@ fn pollReadFd(fd: posix.socket_t, timeout_ms: i32) i32 {
 }
 
 /// Cross-platform socket close.
-fn closeFd(fd: posix.socket_t) void {
+fn closeFd(fd: SocketHandle) void {
     if (comptime is_windows) {
         _ = win.closesocket(fd);
     } else if (comptime is_linux) {
@@ -463,15 +454,16 @@ fn rawSyscallFailed(rc: usize) bool {
 }
 
 /// Create a DGRAM socket (cross-platform).
-fn createDgramSocket() ?posix.socket_t {
+fn createDgramSocket() ?SocketHandle {
+    udp.ensureWinsockInit();
     if (comptime is_linux) {
         const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
         if (rawSyscallFailed(rc)) return null;
         return @intCast(@as(i32, @bitCast(@as(u32, @truncate(rc)))));
     } else if (comptime is_windows) {
-        const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.DGRAM, 0);
-        if (sock < 0) return null;
-        return @ptrFromInt(@as(usize, @intCast(sock)));
+        const sock = win.socket(ws2.AF.INET, ws2.SOCK.DGRAM, 0);
+        if (sock == win.INVALID_SOCKET) return null;
+        return @ptrFromInt(sock);
     } else {
         const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.DGRAM, 0);
         if (sock < 0) return null;
@@ -480,10 +472,14 @@ fn createDgramSocket() ?posix.socket_t {
 }
 
 /// Receive from a socket (cross-platform).
-fn recvFromSocket(fd: posix.socket_t, buf: []u8) ?usize {
+fn recvFromSocket(fd: SocketHandle, buf: []u8) ?usize {
     if (comptime is_linux) {
         const rc = linux.recvfrom(fd, buf.ptr, buf.len, 0, null, null);
         if (rawSyscallFailed(rc)) return null;
+        return @intCast(rc);
+    } else if (comptime is_windows) {
+        const rc = win.recvfrom(fd, buf.ptr, @intCast(buf.len), 0, null, null);
+        if (rc < 0) return null;
         return @intCast(rc);
     } else {
         const rc = std.c.recvfrom(fd, buf.ptr, buf.len, 0, null, null);
@@ -525,12 +521,7 @@ fn sendQuery(nameserver: [4]u8, port: u16, query: []const u8) ?QueryResponse {
     const sock_fd = createDgramSocket() orelse return null;
     defer closeFd(sock_fd);
 
-    const addr = posix.sockaddr.in{
-        .family = posix.AF.INET,
-        .port = std.mem.nativeToBig(u16, port),
-        .addr = ipv4SockaddrAddr(nameserver),
-        .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-    };
+    const addr = udp.makeSockaddrIn(nameserver, port);
 
     // SECURITY (H5): connect() the UDP socket so the kernel only delivers
     // datagrams from THIS nameserver, dropping off-path spoofed responses. After
@@ -538,6 +529,8 @@ fn sendQuery(nameserver: [4]u8, port: u16, query: []const u8) ?QueryResponse {
     if (comptime is_linux) {
         const crc = linux.connect(sock_fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr)));
         if (rawSyscallFailed(crc)) return null;
+    } else if (comptime is_windows) {
+        if (win.connect(sock_fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) != 0) return null;
     } else {
         if (std.c.connect(sock_fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) != 0) return null;
     }
@@ -545,6 +538,8 @@ fn sendQuery(nameserver: [4]u8, port: u16, query: []const u8) ?QueryResponse {
     if (comptime is_linux) {
         const rc = linux.sendto(sock_fd, query.ptr, query.len, 0, null, 0);
         if (rawSyscallFailed(rc)) return null;
+    } else if (comptime is_windows) {
+        if (win.sendto(sock_fd, query.ptr, @intCast(query.len), 0, null, 0) < 0) return null;
     } else {
         if (std.c.sendto(sock_fd, query.ptr, query.len, 0, null, 0) < 0) return null;
     }

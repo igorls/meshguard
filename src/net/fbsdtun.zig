@@ -44,11 +44,11 @@ pub const TunDevice = struct {
 
         // Set TUNSIFHEAD to get AF-family headers on read/write
         const one: c_int = 1;
-        if (std.c.ioctl(fd, @as(c_int, @bitCast(@as(c_uint, @truncate(TUNSIFHEAD)))), &one) < 0)
+        if (std.c.ioctl(fd, TUNSIFHEAD, &one) < 0)
             return error.TunSetupFailed;
 
         var ifr = Ifreq{};
-        const rc = std.c.ioctl(fd, @as(c_int, @bitCast(@as(c_uint, @truncate(TUNGIFNAME)))), &ifr);
+        const rc = std.c.ioctl(fd, TUNGIFNAME, &ifr);
         if (rc < 0) return error.TunSetupFailed;
 
         var name_len: usize = 0;
@@ -138,7 +138,7 @@ pub const TunDevice = struct {
         }
         defer _ = std.c.close(sock);
 
-        const rc = std.c.ioctl(sock, @as(c_int, @bitCast(@as(c_uint, @truncate(SIOCSIFMTU)))), &ifr);
+        const rc = std.c.ioctl(sock, SIOCSIFMTU, &ifr);
         if (rc < 0) return error.SetMtuFailed;
     }
 

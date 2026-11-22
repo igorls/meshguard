@@ -2592,10 +2592,10 @@ fn countRelayWgPacket(ctx: *anyopaque, data: []const u8, addr: [4]u8, port: u16)
 }
 
 fn inertTestSocket() Udp.UdpSocket {
-    const fd: std.posix.socket_t = if (builtin.os.tag == .windows)
-        @as(std.posix.socket_t, @ptrFromInt(std.math.maxInt(usize)))
+    const fd: Udp.SocketHandle = if (builtin.target.os.tag == .windows)
+        @as(Udp.SocketHandle, @ptrFromInt(std.math.maxInt(usize)))
     else
-        @as(std.posix.socket_t, -1);
+        @as(Udp.SocketHandle, -1);
     return .{ .fd = fd, .port = 0 };
 }
 

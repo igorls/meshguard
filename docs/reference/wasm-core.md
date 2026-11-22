@@ -16,7 +16,7 @@ SWIM liveness, and explicitly pinned peer keys.
 
 ## Build and verify
 
-Use Zig 0.17.0 and Node.js 24:
+Use Zig 0.18.0-dev.1260+833623422 and Node.js 24:
 
 ```bash
 zig build wasm wasm-test -Doptimize=ReleaseSmall

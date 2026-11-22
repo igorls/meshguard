@@ -21,8 +21,8 @@ const AppStatus = @import("protocol/app_status.zig");
 const atomic64 = @import("atomic64.zig");
 
 // 32-bit ARM Android is .androideabi; isAndroid() covers every Android ABI.
-const is_android = builtin.abi.isAndroid();
-const is_mobile = is_android or builtin.os.tag == .ios;
+const is_android = builtin.target.abi.isAndroid();
+const is_mobile = is_android or builtin.target.os.tag == .ios;
 
 // Mobile panic handler: Zig's default panic handler tries to load debug info
 // from the library. On Android the library is embedded inside the APK, and on
@@ -73,7 +73,7 @@ fn zio() std.Io {
 /// Fails rather than degrade: `std.Io.random` falls back to seeding from the
 /// pid and clock when no entropy is available, which no identity may rest on.
 fn fillIdentitySeed(out: *[32]u8) error{EntropyUnavailable}!void {
-    if (builtin.os.tag.isDarwin()) {
+    if (builtin.target.os.tag.isDarwin()) {
         std.c.arc4random_buf(out, out.len);
         return;
     }
@@ -2377,7 +2377,7 @@ fn smallStackLifecycle() !void {
 test "FFI lifecycle fits a small mobile host thread stack" {
     // Unoptimized std.crypto arithmetic needs more stack than the ReleaseFast
     // mobile artifacts. Both limits remain below the old initializer's frame.
-    const stack_size: usize = if (builtin.mode == .debug) 1024 * 1024 else 256 * 1024;
+    const stack_size: usize = if (builtin.optimize == .debug) 1024 * 1024 else 256 * 1024;
     const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, smallStackLifecycle, .{});
     thread.join();
 }

@@ -42,7 +42,7 @@ pub fn LockedValue(comptime T: type) type {
             return .{ .raw = value };
         }
 
-        pub fn load(self: *const Self, comptime order: std.builtin.AtomicOrder) T {
+        pub fn load(self: *const Self, comptime order: std.lang.AtomicOrder) T {
             _ = order;
             // Loading takes the lock too; it never changes `raw`.
             const mutex: *std.Io.Mutex = @constCast(&self.mutex);
@@ -51,7 +51,7 @@ pub fn LockedValue(comptime T: type) type {
             return self.raw;
         }
 
-        pub fn store(self: *Self, value: T, comptime order: std.builtin.AtomicOrder) void {
+        pub fn store(self: *Self, value: T, comptime order: std.lang.AtomicOrder) void {
             _ = order;
             self.mutex.lockUncancelable(zio());
             defer self.mutex.unlock(zio());
@@ -60,7 +60,7 @@ pub fn LockedValue(comptime T: type) type {
 
         /// Adds with wraparound and returns the previous value, like
         /// `std.atomic.Value.fetchAdd`.
-        pub fn fetchAdd(self: *Self, operand: T, comptime order: std.builtin.AtomicOrder) T {
+        pub fn fetchAdd(self: *Self, operand: T, comptime order: std.lang.AtomicOrder) T {
             _ = order;
             self.mutex.lockUncancelable(zio());
             defer self.mutex.unlock(zio());

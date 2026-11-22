@@ -3,37 +3,53 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const is_windows = builtin.os.tag == .windows;
-const is_linux = builtin.os.tag == .linux;
-const is_macos = builtin.os.tag == .macos;
-const is_ios = builtin.os.tag == .ios;
+const is_windows = builtin.target.os.tag == .windows;
+const is_linux = builtin.target.os.tag == .linux;
+const is_macos = builtin.target.os.tag == .macos;
+const is_ios = builtin.target.os.tag == .ios;
 const is_darwin = is_macos or is_ios;
-const is_freebsd = builtin.os.tag == .freebsd;
+const is_freebsd = builtin.target.os.tag == .freebsd;
 const is_bsd = is_darwin or is_freebsd;
 const posix = std.posix;
 const messages = @import("../protocol/messages.zig");
 
 const linux = if (is_linux) std.os.linux else struct {};
-const win = if (is_windows) struct {
-    const SOCKET = posix.socket_t;
+pub const ws2 = if (is_windows) std.os.windows.ws2_32 else struct {};
+pub const SocketHandle = if (is_windows) std.os.windows.HANDLE else posix.socket_t;
+pub const SockAddrIn = if (is_windows) std.os.windows.ws2_32.sockaddr.in else posix.sockaddr.in;
+pub const SockAddrIn6 = if (is_windows) std.os.windows.ws2_32.sockaddr.in6 else posix.sockaddr.in6;
+pub const socklen_t = if (is_windows) c_int else posix.socklen_t;
+
+pub const win = if (is_windows) struct {
+    pub const SOCKET = std.os.windows.HANDLE;
+    pub const INVALID_SOCKET: usize = std.math.maxInt(usize);
     // Winsock WSAPoll flags (winsock2.h) — these differ from Linux poll(2). On
     // Windows 0x0001 is POLLERR, an output-only flag; requesting it as an input
     // event makes WSAPoll fail with WSAEINVAL (10022). Readable data is POLLRDNORM.
-    const POLLRDNORM: i16 = 0x0100;
-    const POLLRDBAND: i16 = 0x0200;
-    const POLLIN: i16 = POLLRDNORM | POLLRDBAND; // 0x0300
-    const POLLERR: i16 = 0x0001;
-    const POLLHUP: i16 = 0x0002;
-    const pollfd = extern struct {
+    pub const POLLRDNORM: i16 = 0x0100;
+    pub const POLLRDBAND: i16 = 0x0200;
+    pub const POLLIN: i16 = POLLRDNORM | POLLRDBAND; // 0x0300
+    pub const POLLERR: i16 = 0x0001;
+    pub const POLLHUP: i16 = 0x0002;
+    pub const pollfd = extern struct {
         fd: SOCKET,
         events: i16,
         revents: i16,
     };
 
-    extern "ws2_32" fn WSAPoll(fds: [*]pollfd, nfds: u32, timeout: c_int) c_int;
-    extern "ws2_32" fn closesocket(socket: SOCKET) c_int;
-    extern "ws2_32" fn ioctlsocket(socket: SOCKET, command: i32, value: *u32) c_int;
-    extern "ws2_32" fn WSAStartup(wVersionRequested: u16, lpWSAData: *anyopaque) c_int;
+    pub extern "ws2_32" fn socket(af: c_int, sock_type: c_int, protocol: c_int) callconv(.winapi) usize;
+    pub extern "ws2_32" fn bind(s: SOCKET, name: *const anyopaque, namelen: c_int) callconv(.winapi) c_int;
+    pub extern "ws2_32" fn connect(s: SOCKET, name: *const anyopaque, namelen: c_int) callconv(.winapi) c_int;
+    pub extern "ws2_32" fn setsockopt(s: SOCKET, level: c_int, optname: c_int, optval: ?*const anyopaque, optlen: c_int) callconv(.winapi) c_int;
+    pub extern "ws2_32" fn getsockname(s: SOCKET, name: *anyopaque, namelen: *c_int) callconv(.winapi) c_int;
+    pub extern "ws2_32" fn send(s: SOCKET, buf: [*]const u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
+    pub extern "ws2_32" fn recv(s: SOCKET, buf: [*]u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
+    pub extern "ws2_32" fn sendto(s: SOCKET, buf: [*]const u8, len: c_int, flags: c_int, to: ?*const anyopaque, tolen: c_int) callconv(.winapi) c_int;
+    pub extern "ws2_32" fn recvfrom(s: SOCKET, buf: [*]u8, len: c_int, flags: c_int, from: ?*anyopaque, fromlen: ?*c_int) callconv(.winapi) c_int;
+    pub extern "ws2_32" fn WSAPoll(fds: [*]pollfd, nfds: u32, timeout: c_int) callconv(.winapi) c_int;
+    pub extern "ws2_32" fn closesocket(s: SOCKET) callconv(.winapi) c_int;
+    pub extern "ws2_32" fn ioctlsocket(s: SOCKET, command: i32, value: *u32) callconv(.winapi) c_int;
+    pub extern "ws2_32" fn WSAStartup(wVersionRequested: u16, lpWSAData: *anyopaque) callconv(.winapi) c_int;
 } else struct {};
 
 // Winsock must be initialized once per process before any socket call; otherwise
@@ -67,7 +83,7 @@ pub fn ensureWinsockInit() void {
 
 // SWIM drains until recvFrom returns null. A blocking socket stalls its event
 // loop, including Unix control requests, as soon as the receive queue is empty.
-fn setNonBlocking(fd: posix.socket_t) !void {
+fn setNonBlocking(fd: SocketHandle) !void {
     if (comptime is_linux) return; // Set atomically by socket(SOCK_NONBLOCK).
     if (comptime is_windows) {
         // winsock2.h: FIONBIO = _IOW('f', 126, u_long).
@@ -101,7 +117,7 @@ pub const RecvResult = struct {
 
 /// A non-blocking UDP socket bound to a port.
 pub const UdpSocket = struct {
-    fd: posix.socket_t,
+    fd: SocketHandle,
     port: u16,
     ipv6: bool = false,
 
@@ -113,7 +129,7 @@ pub const UdpSocket = struct {
     /// Bind a UDP socket to a specific address and port.
     pub fn bindAddr(addr: [4]u8, port: u16) !UdpSocket {
         ensureWinsockInit();
-        const fd = blk: {
+        const fd: SocketHandle = blk: {
             if (comptime is_linux) {
                 const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
                 switch (posix.errno(rc)) {
@@ -122,14 +138,14 @@ pub const UdpSocket = struct {
                 }
                 break :blk linuxSocketToPosix(rc);
             } else if (comptime is_windows) {
-                const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.DGRAM, 0);
-                if (sock < 0) return error.SocketCreateFailed;
-                break :blk @as(posix.socket_t, @ptrFromInt(@as(usize, @intCast(sock))));
+                const sock = win.socket(ws2.AF.INET, ws2.SOCK.DGRAM, 0);
+                if (sock == win.INVALID_SOCKET) return error.SocketCreateFailed;
+                break :blk @ptrFromInt(sock);
             } else {
                 // macOS/iOS: use std.c
                 const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.DGRAM, 0);
                 if (sock < 0) return error.SocketCreateFailed;
-                break :blk @as(posix.socket_t, @intCast(sock));
+                break :blk @as(SocketHandle, @intCast(sock));
             }
         };
         errdefer closeSocket(fd);
@@ -141,7 +157,7 @@ pub const UdpSocket = struct {
             _ = linux.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one), @sizeOf(u32));
             _ = linux.setsockopt(fd, posix.SOL.SOCKET, linux.SO.REUSEPORT, std.mem.asBytes(&one), @sizeOf(u32));
         } else if (comptime is_windows) {
-            if (std.c.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(u32)) != 0) {
+            if (win.setsockopt(fd, ws2.SOL.SOCKET, ws2.SO.REUSEADDR, @ptrCast(&one), @sizeOf(u32)) != 0) {
                 return error.SocketCreateFailed;
             }
         } else {
@@ -161,7 +177,7 @@ pub const UdpSocket = struct {
                 else => |err| return posix.unexpectedErrno(err),
             }
         } else if (comptime is_windows) {
-            if (std.c.bind(fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr))) != 0) return error.BindFailed;
+            if (win.bind(fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr))) != 0) return error.BindFailed;
         } else {
             if (std.c.bind(fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr))) != 0) return error.BindFailed;
         }
@@ -169,13 +185,15 @@ pub const UdpSocket = struct {
         // Resolve actual port (important when binding to ephemeral port 0)
         var actual_port = port;
         var bound_addr = bind_addr;
-        var bound_len: u32 = @sizeOf(@TypeOf(bind_addr));
         if (comptime is_linux) {
+            var bound_len: u32 = @sizeOf(@TypeOf(bind_addr));
             _ = linux.getsockname(fd, @ptrCast(&bound_addr), &bound_len);
         } else if (comptime is_windows) {
-            _ = std.c.getsockname(fd, @ptrCast(&bound_addr), @ptrCast(&bound_len));
+            var bound_len: c_int = @sizeOf(@TypeOf(bind_addr));
+            _ = win.getsockname(fd, @ptrCast(&bound_addr), &bound_len);
         } else {
-            _ = std.c.getsockname(fd, @ptrCast(&bound_addr), @ptrCast(&bound_len));
+            var bound_len: posix.socklen_t = @sizeOf(@TypeOf(bind_addr));
+            _ = std.c.getsockname(fd, @ptrCast(&bound_addr), &bound_len);
         }
         actual_port = std.mem.bigToNative(u16, bound_addr.port);
 
@@ -185,7 +203,7 @@ pub const UdpSocket = struct {
     /// Bind an IPv6 UDP socket to a specific address and port.
     pub fn bindAddr6(addr: [16]u8, port: u16) !UdpSocket {
         ensureWinsockInit();
-        const fd = blk: {
+        const fd: SocketHandle = blk: {
             if (comptime is_linux) {
                 const rc = linux.socket(linux.AF.INET6, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
                 switch (posix.errno(rc)) {
@@ -193,13 +211,14 @@ pub const UdpSocket = struct {
                     else => |err| return posix.unexpectedErrno(err),
                 }
                 break :blk linuxSocketToPosix(rc);
+            } else if (comptime is_windows) {
+                const sock = win.socket(ws2.AF.INET6, ws2.SOCK.DGRAM, 0);
+                if (sock == win.INVALID_SOCKET) return error.SocketCreateFailed;
+                break :blk @ptrFromInt(sock);
             } else {
                 const sock = std.c.socket(std.c.AF.INET6, std.c.SOCK.DGRAM, 0);
                 if (sock < 0) return error.SocketCreateFailed;
-                break :blk if (comptime is_windows)
-                    @as(posix.socket_t, @ptrFromInt(@as(usize, @intCast(sock))))
-                else
-                    @as(posix.socket_t, @intCast(sock));
+                break :blk @as(SocketHandle, @intCast(sock));
             }
         };
         errdefer closeSocket(fd);
@@ -210,7 +229,7 @@ pub const UdpSocket = struct {
             _ = linux.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one), @sizeOf(u32));
             _ = linux.setsockopt(fd, posix.SOL.SOCKET, linux.SO.REUSEPORT, std.mem.asBytes(&one), @sizeOf(u32));
         } else if (comptime is_windows) {
-            if (std.c.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(u32)) != 0) {
+            if (win.setsockopt(fd, ws2.SOL.SOCKET, ws2.SO.REUSEADDR, @ptrCast(&one), @sizeOf(u32)) != 0) {
                 return error.SocketCreateFailed;
             }
         } else {
@@ -224,17 +243,23 @@ pub const UdpSocket = struct {
                 .SUCCESS => {},
                 else => |err| return posix.unexpectedErrno(err),
             }
+        } else if (comptime is_windows) {
+            if (win.bind(fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr))) != 0) return error.BindFailed;
         } else if (std.c.bind(fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr))) != 0) {
             return error.BindFailed;
         }
 
         var actual_port = port;
         var bound_addr = bind_addr;
-        var bound_len: u32 = @sizeOf(@TypeOf(bind_addr));
         if (comptime is_linux) {
+            var bound_len: u32 = @sizeOf(@TypeOf(bind_addr));
             _ = linux.getsockname(fd, @ptrCast(&bound_addr), &bound_len);
+        } else if (comptime is_windows) {
+            var bound_len: c_int = @sizeOf(@TypeOf(bind_addr));
+            _ = win.getsockname(fd, @ptrCast(&bound_addr), &bound_len);
         } else {
-            _ = std.c.getsockname(fd, @ptrCast(&bound_addr), @ptrCast(&bound_len));
+            var bound_len: posix.socklen_t = @sizeOf(@TypeOf(bind_addr));
+            _ = std.c.getsockname(fd, @ptrCast(&bound_addr), &bound_len);
         }
         actual_port = std.mem.bigToNative(u16, bound_addr.port);
 
@@ -246,22 +271,22 @@ pub const UdpSocket = struct {
     /// On Windows, creates a basic unbound UDP socket.
     pub fn createGSOSender() !UdpSocket {
         ensureWinsockInit();
-        const fd = blk: {
+        const fd: SocketHandle = blk: {
             if (comptime is_linux) {
                 const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
                 switch (posix.errno(rc)) {
                     .SUCCESS => {},
                     else => |err| return posix.unexpectedErrno(err),
                 }
-                break :blk @as(posix.socket_t, @intCast(@as(i32, @bitCast(@as(u32, @truncate(rc))))));
+                break :blk @as(SocketHandle, @intCast(@as(i32, @bitCast(@as(u32, @truncate(rc))))));
             } else if (comptime is_windows) {
-                const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.DGRAM, 0);
-                if (sock < 0) return error.SocketCreateFailed;
-                break :blk @as(posix.socket_t, @ptrFromInt(@as(usize, @intCast(sock))));
+                const sock = win.socket(ws2.AF.INET, ws2.SOCK.DGRAM, 0);
+                if (sock == win.INVALID_SOCKET) return error.SocketCreateFailed;
+                break :blk @ptrFromInt(sock);
             } else {
                 const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.DGRAM, 0);
                 if (sock < 0) return error.SocketCreateFailed;
-                break :blk @as(posix.socket_t, @intCast(sock));
+                break :blk @as(SocketHandle, @intCast(sock));
             }
         };
         errdefer closeSocket(fd);
@@ -287,8 +312,8 @@ pub const UdpSocket = struct {
     /// buffer size obtained, or null where it cannot be read.
     pub fn setBufferSizes(self: UdpSocket, bytes: u32) ?u32 {
         if (comptime is_windows) {
-            _ = std.c.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.RCVBUF, @ptrCast(&bytes), @sizeOf(u32));
-            _ = std.c.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, @ptrCast(&bytes), @sizeOf(u32));
+            _ = win.setsockopt(self.fd, ws2.SOL.SOCKET, ws2.SO.RCVBUF, @ptrCast(&bytes), @sizeOf(u32));
+            _ = win.setsockopt(self.fd, ws2.SOL.SOCKET, ws2.SO.SNDBUF, @ptrCast(&bytes), @sizeOf(u32));
             return null;
         }
         if (comptime is_linux) {
@@ -349,7 +374,7 @@ pub const UdpSocket = struct {
             }
             return @intCast(rc);
         } else if (comptime is_windows) {
-            const n = std.c.sendto(self.fd, data.ptr, data.len, 0, @ptrCast(&addr), @sizeOf(@TypeOf(addr)));
+            const n = win.sendto(self.fd, data.ptr, @intCast(data.len), 0, @ptrCast(&addr), @sizeOf(@TypeOf(addr)));
             if (n < 0) return error.SendFailed;
             return @intCast(n);
         } else {
@@ -372,6 +397,10 @@ pub const UdpSocket = struct {
                 }
             }
             return @intCast(rc);
+        } else if (comptime is_windows) {
+            const n = win.sendto(self.fd, data.ptr, @intCast(data.len), 0, @ptrCast(&addr), @sizeOf(@TypeOf(addr)));
+            if (n < 0) return error.SendFailed;
+            return @intCast(n);
         } else {
             const n = std.c.sendto(self.fd, data.ptr, data.len, 0, @ptrCast(&addr), @sizeOf(@TypeOf(addr)));
             if (n < 0) return error.SendFailed;
@@ -389,8 +418,8 @@ pub const UdpSocket = struct {
         if (self.ipv6) {
             return self.recvFrom6(buf);
         }
-        var src_addr: posix.sockaddr.in = undefined;
-        var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+        var src_addr: SockAddrIn = undefined;
+        var addr_len: socklen_t = @sizeOf(SockAddrIn);
 
         if (comptime is_linux) {
             const rc = linux.recvfrom(self.fd, buf.ptr, buf.len, 0, @ptrCast(&src_addr), &addr_len);
@@ -407,6 +436,19 @@ pub const UdpSocket = struct {
             if (n > buf.len) return null; // paranoia: never slice past the buffer
 
             // Extract sender IP and port
+            const ip_bytes: [4]u8 = @bitCast(src_addr.addr);
+            const port_val = std.mem.bigToNative(u16, src_addr.port);
+
+            return RecvResult{
+                .data = buf[0..n],
+                .sender_addr = ip_bytes,
+                .sender_port = port_val,
+            };
+        } else if (comptime is_windows) {
+            const rc = win.recvfrom(self.fd, buf.ptr, @intCast(buf.len), 0, @ptrCast(&src_addr), &addr_len);
+            if (rc < 0) return null;
+
+            const n: usize = @intCast(rc);
             const ip_bytes: [4]u8 = @bitCast(src_addr.addr);
             const port_val = std.mem.bigToNative(u16, src_addr.port);
 
@@ -432,8 +474,8 @@ pub const UdpSocket = struct {
     }
 
     fn recvFrom6(self: UdpSocket, buf: []u8) !?RecvResult {
-        var src_addr: posix.sockaddr.in6 = undefined;
-        var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
+        var src_addr: SockAddrIn6 = undefined;
+        var addr_len: socklen_t = @sizeOf(SockAddrIn6);
 
         if (comptime is_linux) {
             const rc = linux.recvfrom(self.fd, buf.ptr, buf.len, 0, @ptrCast(&src_addr), &addr_len);
@@ -442,6 +484,16 @@ pub const UdpSocket = struct {
             if (sgn < 0) return null;
             const n: usize = @intCast(rc);
             if (n > buf.len) return null;
+            return RecvResult{
+                .data = buf[0..n],
+                .sender_addr = @splat(0),
+                .sender_addr6 = src_addr.addr,
+                .sender_port = std.mem.bigToNative(u16, src_addr.port),
+            };
+        } else if (comptime is_windows) {
+            const rc = win.recvfrom(self.fd, buf.ptr, @intCast(buf.len), 0, @ptrCast(&src_addr), &addr_len);
+            if (rc < 0) return null;
+            const n: usize = @intCast(rc);
             return RecvResult{
                 .data = buf[0..n],
                 .sender_addr = @splat(0),
@@ -506,7 +558,7 @@ pub const UdpSocket = struct {
 };
 
 /// Cross-platform socket close.
-fn closeSocket(fd: posix.socket_t) void {
+fn closeSocket(fd: SocketHandle) void {
     if (comptime is_windows) {
         _ = win.closesocket(fd);
     } else if (comptime is_linux) {
@@ -516,26 +568,26 @@ fn closeSocket(fd: posix.socket_t) void {
     }
 }
 
-fn linuxSocketToPosix(rc: usize) posix.socket_t {
+fn linuxSocketToPosix(rc: usize) SocketHandle {
     // std.os.linux.socket returns a syscall-sized unsigned value; after errno
     // handling the low 32 bits contain the signed file descriptor expected by
     // std.posix on Linux.
-    return @as(posix.socket_t, @intCast(@as(i32, @bitCast(@as(u32, @truncate(rc))))));
+    return @as(SocketHandle, @intCast(@as(i32, @bitCast(@as(u32, @truncate(rc))))));
 }
 
-/// Build a Linux sockaddr.in from IP bytes and port.
-fn makeSockaddrIn(addr: [4]u8, port: u16) posix.sockaddr.in {
+/// Build an IPv4 sockaddr.in from IP bytes and port.
+pub fn makeSockaddrIn(addr: [4]u8, port: u16) SockAddrIn {
     return .{
-        .family = posix.AF.INET,
+        .family = if (comptime is_windows) ws2.AF.INET else posix.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
         .addr = @bitCast(addr),
         .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
     };
 }
 
-fn makeSockaddrIn6(addr: [16]u8, port: u16) posix.sockaddr.in6 {
+pub fn makeSockaddrIn6(addr: [16]u8, port: u16) SockAddrIn6 {
     return .{
-        .family = posix.AF.INET6,
+        .family = if (comptime is_windows) ws2.AF.INET6 else posix.AF.INET6,
         .port = std.mem.nativeToBig(u16, port),
         .flowinfo = 0,
         .addr = addr,

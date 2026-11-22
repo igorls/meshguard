@@ -35,9 +35,9 @@
 const std = @import("std");
 const AppPacket = @import("../app_packet.zig");
 const builtin = @import("builtin");
-const is_windows = builtin.os.tag == .windows;
-const is_linux = builtin.os.tag == .linux;
-const has_getpeereid = builtin.os.tag == .macos or builtin.os.tag == .freebsd;
+const is_windows = builtin.target.os.tag == .windows;
+const is_linux = builtin.target.os.tag == .linux;
+const has_getpeereid = builtin.target.os.tag == .macos or builtin.target.os.tag == .freebsd;
 const posix = std.posix;
 const Config = @import("../config.zig").Config;
 const Membership = @import("../discovery/membership.zig");
@@ -733,7 +733,7 @@ pub const ControlSocket = struct {
     }
 
     /// The listening descriptor for event loops that wait on several fds (-1 when none).
-    pub fn listenerFd(self: *const ControlSocket) posix.fd_t {
+    pub fn listenerFd(self: *const ControlSocket) if (is_windows) i32 else posix.fd_t {
         if (comptime is_windows) return -1;
         return self.server orelse -1;
     }

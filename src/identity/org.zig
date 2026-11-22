@@ -261,7 +261,7 @@ pub fn saveOrgKeyPair(allocator: std.mem.Allocator, config_dir: []const u8, kp: 
 
     const sk_file = try std.Io.Dir.createFileAbsolute(zio(), sk_path, .{});
     defer sk_file.close(zio());
-    if (comptime @import("builtin").os.tag != .windows) {
+    if (comptime @import("builtin").target.os.tag != .windows) {
         try sk_file.setPermissions(zio(), .fromMode(0o600));
     }
     try sk_file.writeStreamingAll(zio(), sk_b64);

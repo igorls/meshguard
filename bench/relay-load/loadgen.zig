@@ -107,7 +107,7 @@ const Metrics = struct {
     pings_sent: u64 = 0,
     acks_received: u64 = 0,
     statuses_received: u64 = 0,
-    latencies_us: std.ArrayListUnmanaged(u32) = .empty,
+    latencies_us: std.ArrayList(u32) = .empty,
     storm_reproven_ms: ?u64 = null,
 };
 

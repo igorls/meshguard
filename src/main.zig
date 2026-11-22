@@ -130,7 +130,7 @@ fn childExitedSuccessfully(term: std.process.Child.Term) bool {
 
 fn isChildStillRunning(child: *std.process.Child) bool {
     const id = child.id orelse return false;
-    const is_win = comptime @import("builtin").os.tag == .windows;
+    const is_win = comptime @import("builtin").target.os.tag == .windows;
     if (is_win) {
         const WaitForSingleObject = struct {
             extern "kernel32" fn WaitForSingleObject(hHandle: std.os.windows.HANDLE, dwMilliseconds: std.os.windows.DWORD) callconv(.winapi) std.os.windows.DWORD;
@@ -1096,7 +1096,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
     try stdout.writeStreamingAll(zio(), "meshguard starting...\n");
     try writeFormatted(stdout, "  mesh IP: {s}\n", .{ip_str});
     try writeFormatted(stdout, "  mesh IPv6: {s}/{d}\n", .{ ip6_str, lib.wireguard.Ip.default_mesh_mask6 });
-    try writeFormatted(stdout, "  interface: {s}\n", .{if (gossip_only) "none" else if (comptime @import("builtin").os.tag == .linux) lib.wireguard.Config.DEFAULT_IFNAME else if (comptime @import("builtin").os.tag == .macos) "utun" else if (comptime @import("builtin").os.tag == .freebsd) "tun" else "wintun"});
+    try writeFormatted(stdout, "  interface: {s}\n", .{if (gossip_only) "none" else if (comptime @import("builtin").target.os.tag == .linux) lib.wireguard.Config.DEFAULT_IFNAME else if (comptime @import("builtin").target.os.tag == .macos) "utun" else if (comptime @import("builtin").target.os.tag == .freebsd) "tun" else "wintun"});
 
     try writeFormatted(stdout, "  mode: {s}\n", .{if (gossip_only) "gossip-only" else if (use_kernel_wg) "kernel" else "userspace"});
 
@@ -1117,7 +1117,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
 
     // Setup WireGuard interface (kernel or TUN)
     if (use_kernel_wg and !gossip_only) {
-        if (comptime @import("builtin").os.tag != .linux) {
+        if (comptime @import("builtin").target.os.tag != .linux) {
             try stderr.writeStreamingAll(zio(), "error: kernel WireGuard mode is only available on Linux\n");
             std.process.exit(1);
         } else {
@@ -1156,7 +1156,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             break :blk if (ep.addr6) |addr6|
                 lib.net.Udp.UdpSocket.bindAddr6(addr6, gossip_port) catch {
                     try stderr.writeStreamingAll(zio(), "error: failed to bind gossip port to announced IPv6 address\n");
-                    if (comptime @import("builtin").os.tag == .linux) {
+                    if (comptime @import("builtin").target.os.tag == .linux) {
                         lib.wireguard.Config.teardown(lib.wireguard.Config.DEFAULT_IFNAME) catch {};
                     }
                     std.process.exit(1);
@@ -1164,7 +1164,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             else
                 lib.net.Udp.UdpSocket.bindAddr(ep.addr, gossip_port) catch {
                     try stderr.writeStreamingAll(zio(), "error: failed to bind gossip port to announced address\n");
-                    if (comptime @import("builtin").os.tag == .linux) {
+                    if (comptime @import("builtin").target.os.tag == .linux) {
                         lib.wireguard.Config.teardown(lib.wireguard.Config.DEFAULT_IFNAME) catch {};
                     }
                     std.process.exit(1);
@@ -1172,7 +1172,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
         } else {
             break :blk lib.net.Udp.UdpSocket.bind(gossip_port) catch {
                 try writeFormatted(stderr, "error: failed to bind gossip port {d}\n", .{gossip_port});
-                if (comptime @import("builtin").os.tag == .linux) {
+                if (comptime @import("builtin").target.os.tag == .linux) {
                     lib.wireguard.Config.teardown(lib.wireguard.Config.DEFAULT_IFNAME) catch {};
                 }
                 std.process.exit(1);
@@ -1241,7 +1241,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
     control.listen() catch |err| {
         try writeFormatted(stdout, "  control socket: failed ({s})\n", .{@errorName(err)});
         if (control_path != null) {
-            if (comptime @import("builtin").os.tag == .linux) {
+            if (comptime @import("builtin").target.os.tag == .linux) {
                 if (use_kernel_wg and !gossip_only) lib.wireguard.Config.teardown(lib.wireguard.Config.DEFAULT_IFNAME) catch {};
             }
             return err;
@@ -1467,7 +1467,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
         wg_handler_ctx.wg_device = &wg_device;
         wg_handler_ctx.use_kernel = false;
 
-        if (comptime @import("builtin").os.tag == .linux) {
+        if (comptime @import("builtin").target.os.tag == .linux) {
             // ─── Linux: TUN device + rtnetlink + multiplexed event loop ───
             var tun_dev = lib.net.Tun.TunDevice.open("mg0") catch |err| {
                 try writeFormatted(stderr, "error: failed to open TUN device: {s}\n", .{@errorName(err)});
@@ -1511,7 +1511,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             userspaceEventLoop(&swim, &wg_device, &gossip_socket, tun_dev, stdout, encrypt_workers, &service_filter, &control) catch |err| {
                 try writeFormatted(stderr, "error: event loop failed: {s}\n", .{@errorName(err)});
             };
-        } else if (comptime @import("builtin").os.tag == .windows) {
+        } else if (comptime @import("builtin").target.os.tag == .windows) {
             // ─── Windows: Wintun adapter + netsh config + simplified event loop ───
             const WintunDev = lib.net.Wintun.WintunDevice;
             const WinCfg = lib.net.WinCfg;
@@ -1555,7 +1555,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             windowsEventLoop(&swim, &wg_device, &gossip_socket, &tun_dev, stdout, &service_filter, &control) catch |err| {
                 try writeFormatted(stderr, "error: event loop failed: {s}\n", .{@errorName(err)});
             };
-        } else if (comptime @import("builtin").os.tag == .macos) {
+        } else if (comptime @import("builtin").target.os.tag == .macos) {
             // ─── macOS: utun device + ifconfig/route config + simplified event loop ───
             const DarwinCfg = lib.net.DarwinCfg;
 
@@ -1603,7 +1603,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             macosEventLoop(&swim, &wg_device, &gossip_socket, &tun_dev, stdout, &service_filter, &control) catch |err| {
                 try writeFormatted(stderr, "error: event loop failed: {s}\n", .{@errorName(err)});
             };
-        } else if (comptime @import("builtin").os.tag == .freebsd) {
+        } else if (comptime @import("builtin").target.os.tag == .freebsd) {
             // ─── FreeBSD: tun(4) device + ifconfig/route config + poll-based event loop ───
             const FreeBsdCfg = lib.net.FreeBsdCfg;
 
@@ -1663,7 +1663,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
     // Cleanup
     try stdout.writeStreamingAll(zio(), "\nmeshguard stopping...\n");
     if (use_kernel_wg) {
-        if (comptime @import("builtin").os.tag == .linux) {
+        if (comptime @import("builtin").target.os.tag == .linux) {
             lib.wireguard.Config.teardown(lib.wireguard.Config.DEFAULT_IFNAME) catch {};
         }
     }
@@ -1759,7 +1759,7 @@ fn cmdConnect(allocator: std.mem.Allocator, extra_args: []const []const u8) !voi
 
     // Stop running service first (otherwise we can't bind the port)
     // Only relevant on Linux where systemd may be managing the service.
-    if (comptime @import("builtin").os.tag == .linux) {
+    if (comptime @import("builtin").target.os.tag == .linux) {
         const was_running = blk: {
             const stat = std.Io.Dir.openFileAbsolute(zio(), "/etc/systemd/system/meshguard.service", .{}) catch break :blk false;
             stat.close(zio());
@@ -2038,7 +2038,7 @@ fn finalizePunch(
     try writeFormatted(stdout, "    meshguard up --seed {s}\n\n", .{peer_ep});
 
     // Check if systemd service exists and offer auto-restart (Linux only)
-    if (comptime @import("builtin").os.tag == .linux) {
+    if (comptime @import("builtin").target.os.tag == .linux) {
         const service_exists = blk: {
             const stat = std.Io.Dir.openFileAbsolute(zio(), "/etc/systemd/system/meshguard.service", .{}) catch break :blk false;
             stat.close(zio());
@@ -2100,7 +2100,7 @@ fn reloadSignalHandler(sig: posix.SIG) callconv(.c) void {
 fn installSignalHandler(swim_ref: *lib.discovery.Swim.SwimProtocol) void {
     g_swim_stop = swim_ref;
 
-    if (comptime @import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) {
+    if (comptime @import("builtin").target.os.tag == .linux or @import("builtin").target.os.tag == .macos) {
         const sa: posix.Sigaction = .{
             .handler = .{ .handler = &signalHandler },
             .mask = std.mem.zeroes(@TypeOf(@as(posix.Sigaction, undefined).mask)),
@@ -2114,7 +2114,7 @@ fn installSignalHandler(swim_ref: *lib.discovery.Swim.SwimProtocol) void {
             .flags = 0,
         };
         posix.sigaction(posix.SIG.HUP, &reload_sa, null);
-    } else if (comptime @import("builtin").os.tag == .windows) {
+    } else if (comptime @import("builtin").target.os.tag == .windows) {
         // SetConsoleCtrlHandler for Ctrl+C / console close
         const k32 = struct {
             extern "kernel32" fn SetConsoleCtrlHandler(
@@ -2192,7 +2192,7 @@ fn wgOnPeerJoin(ctx: *anyopaque, peer: *const lib.discovery.Membership.Peer) voi
                     null;
             } else null;
 
-            if (comptime @import("builtin").os.tag == .linux) {
+            if (comptime @import("builtin").target.os.tag == .linux) {
                 lib.wireguard.Config.addPeer(lib.wireguard.Config.DEFAULT_IFNAME, .{
                     .public_key = wg_key,
                     .endpoint_addr = endpoint_addr,
@@ -2257,7 +2257,7 @@ fn wgOnPeerDead(ctx: *anyopaque, pubkey: [32]u8) void {
     if (handler.use_kernel) {
         if (handler.membership.peers.get(pubkey)) |peer| {
             if (peer.wg_pubkey) |wg_key| {
-                if (comptime @import("builtin").os.tag == .linux) {
+                if (comptime @import("builtin").target.os.tag == .linux) {
                     lib.wireguard.Config.removePeer(lib.wireguard.Config.DEFAULT_IFNAME, wg_key) catch {};
                 }
             }
@@ -2281,7 +2281,7 @@ fn wgOnPeerPunched(ctx: *anyopaque, peer: *const lib.discovery.Membership.Peer, 
         const ip_str = lib.wireguard.Ip.formatIp(peer.mesh_ip, &ip_buf);
 
         if (handler.use_kernel) {
-            if (comptime @import("builtin").os.tag == .linux) {
+            if (comptime @import("builtin").target.os.tag == .linux) {
                 lib.wireguard.Config.addPeer(lib.wireguard.Config.DEFAULT_IFNAME, .{
                     .public_key = wg_key,
                     .endpoint_addr = endpoint.addr,
@@ -3217,7 +3217,7 @@ fn writeCoalescedToTun(
                         var csum: u32 = 0;
                         var ci: usize = 0;
                         while (ci < iph_len) : (ci += 2) {
-                            csum += @as(u32, super_pkt[ci]) << 8 | @as(u32, super_pkt[ci + 1]);
+                            csum += (@as(u32, super_pkt[ci]) << 8) | @as(u32, super_pkt[ci + 1]);
                         }
                         while (csum > 0xFFFF) csum = (csum & 0xFFFF) + (csum >> 16);
                         const ip_csum = ~@as(u16, @intCast(csum & 0xFFFF));
@@ -3819,7 +3819,7 @@ fn gossipOnlyEventLoop(
     control_socket: *lib.services.Control.ControlSocket,
 ) !void {
     while (swim.running.load(.acquire)) {
-        if (comptime @import("builtin").os.tag == .windows) {
+        if (comptime @import("builtin").target.os.tag == .windows) {
             try swim.tick();
         } else {
             waitForGossipOrControl(swim, control_socket, -1);
@@ -4393,7 +4393,7 @@ fn cmdDown(allocator: std.mem.Allocator) !void {
         std.process.exit(1);
     } else |err| switch (err) {
         error.ControlSocketUnavailable => {
-            if (comptime @import("builtin").os.tag != .linux) {
+            if (comptime @import("builtin").target.os.tag != .linux) {
                 try stderr.writeStreamingAll(zio(), "meshguard is not running (control socket unavailable).\n");
                 std.process.exit(1);
             }
@@ -4426,7 +4426,7 @@ fn cmdStatus(allocator: std.mem.Allocator) !void {
         return;
     } else |err| switch (err) {
         error.ControlSocketUnavailable => {
-            if (comptime @import("builtin").os.tag != .linux) {
+            if (comptime @import("builtin").target.os.tag != .linux) {
                 try stderr.writeStreamingAll(zio(), "meshguard is not running (control socket unavailable).\n");
                 std.process.exit(1);
             }
@@ -5722,7 +5722,7 @@ fn executeShellCommand(
     out_buf: []u8,
     err_buf: []u8,
 ) ShellResult {
-    const is_win = comptime @import("builtin").os.tag == .windows;
+    const is_win = comptime @import("builtin").target.os.tag == .windows;
     const argv: []const []const u8 = if (is_win)
         &.{ "cmd.exe", "/c", command }
     else

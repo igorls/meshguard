@@ -105,12 +105,12 @@ pub fn completeChecksum(hdr: VirtioNetHdr, pkt: []u8) void {
     if (ip_version == 6) {
         var i: usize = 8;
         while (i < 40) : (i += 2) {
-            sum += @as(u32, pkt[i]) << 8 | @as(u32, pkt[i + 1]);
+            sum += (@as(u32, pkt[i]) << 8) | @as(u32, pkt[i + 1]);
         }
     } else {
         var i: usize = 12;
         while (i < 20) : (i += 2) {
-            sum += @as(u32, pkt[i]) << 8 | @as(u32, pkt[i + 1]);
+            sum += (@as(u32, pkt[i]) << 8) | @as(u32, pkt[i + 1]);
         }
     }
     sum += @as(u32, protocol);
@@ -119,7 +119,7 @@ pub fn completeChecksum(hdr: VirtioNetHdr, pkt: []u8) void {
     // Transport header + data
     var j: usize = iph_len;
     while (j + 1 < pkt.len) : (j += 2) {
-        sum += @as(u32, pkt[j]) << 8 | @as(u32, pkt[j + 1]);
+        sum += (@as(u32, pkt[j]) << 8) | @as(u32, pkt[j + 1]);
     }
     if (j < pkt.len) {
         sum += @as(u32, pkt[j]) << 8;
