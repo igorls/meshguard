@@ -6,11 +6,11 @@ All meshguard gossip traffic uses a **binary wire protocol** on a single UDP por
 
 Packets are classified by their **first 4 bytes** (little-endian u32):
 
-- **WireGuard**: Types 1, 2, 3, 4 (followed by 3 zero bytes).
-- **STUN**: RFC 5389 magic cookie (`0x2112A442`) at bytes 4-7.
-- **SWIM**: Anything else (typically starts with `0x01`-`0x34`).
+- **WireGuard**: Types 1, 2, 3, 4 (little-endian u32: `0x01..0x04` followed by 3 zero bytes).
+- **STUN**: RFC 5389 magic cookie (`0x2112A442`) at bytes 4-7 (first byte in `0x00..0x3F`).
+- **SWIM / Protocol Codec**: Disjoint 1-byte tags (`0x31`–`0x62`), so no SWIM message can ever collide with WireGuard or STUN regardless of sender public key bytes.
 
-SWIM messages use a **1-byte type tag**:
+SWIM and protocol codec messages use a **1-byte type tag**:
 
 ```
 [1B type][payload...]
@@ -24,44 +24,44 @@ WireGuard and STUN. SWIM and hole-punch messages use `protocol/codec.zig`;
 
 | Tag    | Name              | Category  | Direction       |
 | ------ | ----------------- | --------- | --------------- |
-| `0x01` | Ping              | SWIM      | A → B           |
-| `0x02` | PingReq           | SWIM      | A → C (probe B) |
-| `0x03` | Ack               | SWIM      | B → A           |
 | `0x31` | RelayData         | NAT       | A → Relay → B   |
 | `0x33` | HolepunchRequest  | NAT       | A → Rendezvous  |
 | `0x34` | HolepunchResponse | NAT       | B → Rendezvous  |
 | `0x41` | OrgAliasAnnounce  | Org Trust | Gossip          |
 | `0x42` | OrgCertRevoke     | Org Trust | Gossip          |
 | `0x43` | OrgTrustVouch     | Org Trust | Gossip          |
+| `0x60` | Ping              | SWIM      | A → B           |
+| `0x61` | PingReq           | SWIM      | A → C (probe B) |
+| `0x62` | Ack               | SWIM      | B → A           |
 
 `messages.zig` reserves additional enum values for future protocol messages.
 WireGuard handshake, cookie, and transport packets are classified by their
 4-byte WireGuard type (`1`-`4`), not by this 1-byte table. The FFI app-message
-path uses `0x50` outside this codec.
+path uses `0x50` and relay delivery status uses `0x51` outside this codec.
 
 ## Ping
 
 ```
-[0x01][32B sender_pubkey][8B seq (LE)][8B incarnation (LE)][1B gossip_count][N × gossip_entry][optional extensions]
+[0x60][1B version=1][32B sender_pubkey][8B seq (LE)][8B incarnation (LE)][1B gossip_count][N × gossip_entry][TLV extensions...]
 ```
 
-Minimum size: **50 bytes** (no gossip, no extensions).
+Minimum size: **51 bytes** (no gossip, no extensions). Decoders reject any `version != 1`.
 
 ## Ack
 
 ```
-[0x03][32B sender_pubkey][8B seq (LE)][8B incarnation (LE)][1B gossip_count][N × gossip_entry][optional extensions]
+[0x62][1B version=1][32B sender_pubkey][8B seq (LE)][8B incarnation (LE)][1B gossip_count][N × gossip_entry][TLV extensions...]
 ```
 
-Same format as Ping. The `seq` echoes the Ping's sequence number.
+Same format as Ping. The `seq` echoes the Ping's sequence number. Decoders reject any `version != 1`.
 
 ## PingReq
 
 ```
-[0x02][32B sender_pubkey][32B target_pubkey][8B seq (LE)]
+[0x61][1B version=1][32B sender_pubkey][32B target_pubkey][8B seq (LE)]
 ```
 
-Fixed size: **73 bytes**. Asks the recipient to probe `target_pubkey` on behalf of the sender.
+Fixed size: **74 bytes**. Asks the recipient to probe `target_pubkey` on behalf of the sender. Decoders reject any `version != 1`.
 
 ## GossipEntry
 
@@ -79,19 +79,26 @@ Piggybacked on Ping and Ack messages:
 
 Fixed size: **115 bytes** per entry. Up to 8 entries are decoded per message.
 
-## Ping/Ack extensions
+## Ping/Ack extensions (TLV trailer)
 
-Optional extensions follow the last gossip entry, in this order:
+Optional extensions follow the last gossip entry as zero or more length-prefixed
+TLV records in any order:
 
 ```
-[0x01][314B NodeCertificate]                    org certificate
-[0x02][32B wg_pubkey][64B Ed25519 signature]    signed WireGuard binding
+[1B tlv_type][2B tlv_len (LE)][tlv_len bytes value]
 ```
 
-New encoders emit the full 314-byte v2-sized certificate slot. Decoders also
-accept the legacy `[0x01][186B NodeCertificate]` extension and zero-fill the
-v2-only fields so v1 certificates continue to work during rollout; nothing
-follows a legacy certificate.
+Defined extension types (`SwimExtType`):
+
+```
+[0x01][u16 LE 186 or 314][NodeCertificate]          org certificate (v1 186B zero-padded to 314B on decode, or v2 314B)
+[0x02][u16 LE 96][32B wg_pubkey][64B Ed25519 sig]   signed WireGuard binding
+```
+
+Because every extension carries an explicit 16-bit length, v1 (186B) and v2 (314B)
+certificates can appear alongside `wg_binding` in any order, and unknown future
+TLV types are skipped cleanly by advancing `tlv_len` bytes. Truncated TLV headers
+or payloads, or malformed lengths on known tags, are rejected.
 
 The binding is the sender's own signature over its WireGuard key:
 
@@ -105,8 +112,7 @@ binding from the key's owner adopts that key in place of a gossip-learned one;
 a key bound by a trusted v2 certificate still takes precedence, and gossip
 never replaces a signed key. Mobile clients use a pinned relay's WireGuard key
 only when the relay signed it or it is the X25519 form of the relay's identity
-(daemon keys are derived that way). Decoders that predate the binding read
-only a leading `0x01` and copy at most 314 bytes, so they ignore it.
+(daemon keys are derived that way).
 
 Encoders keep a Ping/Ack within **1200 bytes** (below the 1280-byte IPv6
 minimum MTU once IP and UDP headers are added) by sending fewer gossip
@@ -207,6 +213,7 @@ Propagated via gossip to claim a human-readable `*.name.mesh` domain for an org.
 ```
 
 Total: **137 bytes**. Conflicts resolved by Lamport timestamp (earliest wins).
+Signature covers `"meshguard-org-alias-v1\0" ‖ alias(32) ‖ lamport(8 LE)` (63 bytes).
 
 ## OrgCertRevoke
 
@@ -217,6 +224,7 @@ Broadcast to invalidate a node certificate.
 ```
 
 Total: **138 bytes**. Reason codes: `0`=unspecified, `1`=key_compromised, `2`=admin_removed.
+Signature covers `"meshguard-org-revoke-v1\0" ‖ node_pubkey(32) ‖ reason(1) ‖ lamport(8 LE)` (65 bytes).
 
 ## OrgTrustVouch
 
@@ -226,7 +234,7 @@ Propagated via gossip. Org admin vouches for an external standalone node — all
 [0x43][32B org_pubkey][32B vouched_pubkey][8B lamport (LE)][64B signature]
 ```
 
-Total: **137 bytes**. Signature covers `vouched_pubkey ‖ lamport`. Revocable via OrgCertRevoke.
+Total: **137 bytes**. Signature covers `"meshguard-org-vouch-v1\0" ‖ vouched_pubkey(32) ‖ lamport(8 LE)` (63 bytes). Revocable via OrgCertRevoke.
 
 ## FFI AppMessage
 

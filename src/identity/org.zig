@@ -796,17 +796,19 @@ test "org revoke signing uses canonical payload" {
 
     const rev = try issueOrgRevoke(org_kp, node_pubkey, 1, lamport);
     const signed = codec.orgRevokeSignedBytes(rev);
+    const d = codec.ORG_REVOKE_SIGN_DOMAIN.len;
 
-    try std.testing.expectEqualSlices(u8, &node_pubkey, signed[0..32]);
-    try std.testing.expectEqual(@as(u8, 1), signed[32]);
-    try std.testing.expectEqual(@as(u8, 0x08), signed[33]);
-    try std.testing.expectEqual(@as(u8, 0x07), signed[34]);
-    try std.testing.expectEqual(@as(u8, 0x06), signed[35]);
-    try std.testing.expectEqual(@as(u8, 0x05), signed[36]);
-    try std.testing.expectEqual(@as(u8, 0x04), signed[37]);
-    try std.testing.expectEqual(@as(u8, 0x03), signed[38]);
-    try std.testing.expectEqual(@as(u8, 0x02), signed[39]);
-    try std.testing.expectEqual(@as(u8, 0x01), signed[40]);
+    try std.testing.expectEqualSlices(u8, codec.ORG_REVOKE_SIGN_DOMAIN, signed[0..d]);
+    try std.testing.expectEqualSlices(u8, &node_pubkey, signed[d .. d + 32]);
+    try std.testing.expectEqual(@as(u8, 1), signed[d + 32]);
+    try std.testing.expectEqual(@as(u8, 0x08), signed[d + 33]);
+    try std.testing.expectEqual(@as(u8, 0x07), signed[d + 34]);
+    try std.testing.expectEqual(@as(u8, 0x06), signed[d + 35]);
+    try std.testing.expectEqual(@as(u8, 0x05), signed[d + 36]);
+    try std.testing.expectEqual(@as(u8, 0x04), signed[d + 37]);
+    try std.testing.expectEqual(@as(u8, 0x03), signed[d + 38]);
+    try std.testing.expectEqual(@as(u8, 0x02), signed[d + 39]);
+    try std.testing.expectEqual(@as(u8, 0x01), signed[d + 40]);
 
     const sig = Ed25519.Signature.fromBytes(rev.signature);
     try sig.verify(&signed, org_kp.public_key);

@@ -1,30 +1,35 @@
-//! Binary codec for wire protocol messages.
+//! Binary codec for wire protocol messages (v1.0 frozen format).
 //!
 //! Format: [1B type][payload...]
 //!
-//! Ping:     [0x01][32B pubkey][8B seq][8B incarnation][1B gossip_count][N × gossip_entry][extensions]
-//! Ack:      [0x03][32B pubkey][8B seq][8B incarnation][1B gossip_count][N × gossip_entry][extensions]
-//! PingReq:  [0x02][32B sender][32B target][8B seq]
+//! Ping:     [0x60][1B version=1][32B pubkey][8B seq][8B incarnation][1B gossip_count][N × gossip_entry][TLV*]
+//! Ack:      [0x62][1B version=1][32B pubkey][8B seq][8B incarnation][1B gossip_count][N × gossip_entry][TLV*]
+//! PingReq:  [0x61][1B version=1][32B sender][32B target][8B seq]
 //!
 //! GossipEntry endpoints: [1B has_ep][1B family: 4/6][16B addr][2B port]
 //!
-//! Ping/Ack extensions, in this order, each optional:
-//!   [0x01][314B org certificate]     (legacy senders may send a 186-byte v1 cert)
-//!   [0x02][32B wg_pubkey][64B sig]   signed WireGuard binding (identity/binding.zig)
-//! Older decoders read only a leading 0x01 and copy at most 314 bytes, so they
-//! ignore the binding.
+//! Ping/Ack trailing extensions are length-prefixed TLV records in any order:
+//!   [1B tlv_type][2B tlv_len LE][value: tlv_len bytes]
+//!   - 0x01 (org_cert):   186-byte v1 cert (zero-padded to 314B on decode) or 314-byte v2 cert
+//!   - 0x02 (wg_binding): 96-byte signed WireGuard binding ([32B wg_pubkey][64B sig])
+//! Unknown TLV types are skipped by advancing `tlv_len` bytes for forward compatibility.
 
 const std = @import("std");
 const messages = @import("messages.zig");
 
 const ENDPOINT_SIZE = 1 + 1 + 16 + 2;
 const GOSSIP_ENTRY_SIZE = 32 + 1 + 8 + ENDPOINT_SIZE + 1 + 32 + ENDPOINT_SIZE + 1; // 115 bytes
-const ORG_CERT_EXTENSION_SIZE = 1 + messages.ORG_CERT_WIRE_SIZE;
-const ORG_CERT_V1_EXTENSION_SIZE = 1 + 186;
-const WG_BINDING_EXTENSION_SIZE = 1 + messages.WgBinding.WIRE_SIZE;
-const EXT_ORG_CERT: u8 = 0x01;
-const EXT_WG_BINDING: u8 = 0x02;
-const PING_HEADER_SIZE = 1 + 32 + 8 + 8 + 1;
+const TLV_HEADER_SIZE: usize = 1 + 2; // [tlv_type: u8][tlv_len: u16 LE]
+const ORG_CERT_V1_WIRE_SIZE: usize = 186;
+const ORG_CERT_EXTENSION_SIZE = TLV_HEADER_SIZE + messages.ORG_CERT_WIRE_SIZE;
+const WG_BINDING_EXTENSION_SIZE = TLV_HEADER_SIZE + messages.WgBinding.WIRE_SIZE;
+const PING_HEADER_SIZE = 1 + 1 + 32 + 8 + 8 + 1; // 51 bytes
+const PING_REQ_WIRE_SIZE = 1 + 1 + 32 + 32 + 8; // 74 bytes
+
+/// Domain-separation tags for org control message Ed25519 signatures.
+pub const ORG_ALIAS_SIGN_DOMAIN = "meshguard-org-alias-v1\x00";
+pub const ORG_REVOKE_SIGN_DOMAIN = "meshguard-org-revoke-v1\x00";
+pub const ORG_VOUCH_SIGN_DOMAIN = "meshguard-org-vouch-v1\x00";
 
 /// Ping/Ack datagrams stay within this size, below the 1280-byte IPv6
 /// minimum MTU once IP and UDP headers are added.
@@ -47,14 +52,18 @@ fn extensionsSize(has_org_cert: bool, wg_binding: ?messages.WgBinding) usize {
 fn encodeExtensions(buf: []u8, has_org_cert: bool, org_cert: *const [messages.ORG_CERT_WIRE_SIZE]u8, wg_binding: ?messages.WgBinding) usize {
     var pos: usize = 0;
     if (has_org_cert) {
-        buf[pos] = EXT_ORG_CERT;
+        buf[pos] = @backingInt(messages.SwimExtType.org_cert);
         pos += 1;
+        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(messages.ORG_CERT_WIRE_SIZE), .little);
+        pos += 2;
         @memcpy(buf[pos..][0..messages.ORG_CERT_WIRE_SIZE], org_cert);
         pos += messages.ORG_CERT_WIRE_SIZE;
     }
     if (wg_binding) |binding| {
-        buf[pos] = EXT_WG_BINDING;
+        buf[pos] = @backingInt(messages.SwimExtType.wg_binding);
         pos += 1;
+        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(messages.WgBinding.WIRE_SIZE), .little);
+        pos += 2;
         @memcpy(buf[pos..][0..32], &binding.wg_pubkey);
         pos += 32;
         @memcpy(buf[pos..][0..64], &binding.signature);
@@ -73,8 +82,10 @@ pub fn encodePing(buf: []u8, ping: messages.Ping) !usize {
 
     var pos: usize = 0;
 
-    // Type tag
+    // Type tag + wire version
     buf[pos] = @backingInt(messages.MessageType.ping);
+    pos += 1;
+    buf[pos] = messages.WIRE_PROTOCOL_VERSION;
     pos += 1;
 
     // Pubkey
@@ -112,6 +123,8 @@ pub fn encodeAck(buf: []u8, ack: messages.Ack) !usize {
 
     buf[pos] = @backingInt(messages.MessageType.ack);
     pos += 1;
+    buf[pos] = messages.WIRE_PROTOCOL_VERSION;
+    pos += 1;
 
     @memcpy(buf[pos..][0..32], &ack.sender_pubkey);
     pos += 32;
@@ -137,12 +150,13 @@ pub fn encodeAck(buf: []u8, ack: messages.Ack) !usize {
 
 /// Encode a PingReq message.
 pub fn encodePingReq(buf: []u8, req: messages.PingReq) !usize {
-    const required = 1 + 32 + 32 + 8;
-    if (buf.len < required) return error.BufferTooShort;
+    if (buf.len < PING_REQ_WIRE_SIZE) return error.BufferTooShort;
 
     var pos: usize = 0;
 
     buf[pos] = @backingInt(messages.MessageType.ping_req);
+    pos += 1;
+    buf[pos] = messages.WIRE_PROTOCOL_VERSION;
     pos += 1;
 
     @memcpy(buf[pos..][0..32], &req.sender_pubkey);
@@ -285,28 +299,31 @@ pub fn encodeOrgTrustVouch(buf: []u8, msg: messages.OrgTrustVouch) !usize {
 // `signature:` comments in messages.zig; the lamport is little-endian to match
 // the wire encoding above.
 
-/// OrgAliasAnnounce signed payload: alias(32) ‖ lamport(8 LE).
-pub fn orgAliasSignedBytes(msg: messages.OrgAliasAnnounce) [40]u8 {
-    var out: [40]u8 = undefined;
-    @memcpy(out[0..32], &msg.alias);
-    std.mem.writeInt(u64, out[32..40], msg.lamport, .little);
+/// OrgAliasAnnounce signed payload: "meshguard-org-alias-v1\0" ‖ alias(32) ‖ lamport(8 LE).
+pub fn orgAliasSignedBytes(msg: messages.OrgAliasAnnounce) [ORG_ALIAS_SIGN_DOMAIN.len + 40]u8 {
+    var out: [ORG_ALIAS_SIGN_DOMAIN.len + 40]u8 = undefined;
+    @memcpy(out[0..ORG_ALIAS_SIGN_DOMAIN.len], ORG_ALIAS_SIGN_DOMAIN);
+    @memcpy(out[ORG_ALIAS_SIGN_DOMAIN.len..][0..32], &msg.alias);
+    std.mem.writeInt(u64, out[ORG_ALIAS_SIGN_DOMAIN.len + 32 ..][0..8], msg.lamport, .little);
     return out;
 }
 
-/// OrgCertRevoke signed payload: node_pubkey(32) ‖ reason(1) ‖ lamport(8 LE).
-pub fn orgRevokeSignedBytes(msg: messages.OrgCertRevoke) [41]u8 {
-    var out: [41]u8 = undefined;
-    @memcpy(out[0..32], &msg.node_pubkey);
-    out[32] = msg.reason;
-    std.mem.writeInt(u64, out[33..41], msg.lamport, .little);
+/// OrgCertRevoke signed payload: "meshguard-org-revoke-v1\0" ‖ node_pubkey(32) ‖ reason(1) ‖ lamport(8 LE).
+pub fn orgRevokeSignedBytes(msg: messages.OrgCertRevoke) [ORG_REVOKE_SIGN_DOMAIN.len + 41]u8 {
+    var out: [ORG_REVOKE_SIGN_DOMAIN.len + 41]u8 = undefined;
+    @memcpy(out[0..ORG_REVOKE_SIGN_DOMAIN.len], ORG_REVOKE_SIGN_DOMAIN);
+    @memcpy(out[ORG_REVOKE_SIGN_DOMAIN.len..][0..32], &msg.node_pubkey);
+    out[ORG_REVOKE_SIGN_DOMAIN.len + 32] = msg.reason;
+    std.mem.writeInt(u64, out[ORG_REVOKE_SIGN_DOMAIN.len + 33 ..][0..8], msg.lamport, .little);
     return out;
 }
 
-/// OrgTrustVouch signed payload: vouched_pubkey(32) ‖ lamport(8 LE).
-pub fn orgVouchSignedBytes(msg: messages.OrgTrustVouch) [40]u8 {
-    var out: [40]u8 = undefined;
-    @memcpy(out[0..32], &msg.vouched_pubkey);
-    std.mem.writeInt(u64, out[32..40], msg.lamport, .little);
+/// OrgTrustVouch signed payload: "meshguard-org-vouch-v1\0" ‖ vouched_pubkey(32) ‖ lamport(8 LE).
+pub fn orgVouchSignedBytes(msg: messages.OrgTrustVouch) [ORG_VOUCH_SIGN_DOMAIN.len + 40]u8 {
+    var out: [ORG_VOUCH_SIGN_DOMAIN.len + 40]u8 = undefined;
+    @memcpy(out[0..ORG_VOUCH_SIGN_DOMAIN.len], ORG_VOUCH_SIGN_DOMAIN);
+    @memcpy(out[ORG_VOUCH_SIGN_DOMAIN.len..][0..32], &msg.vouched_pubkey);
+    std.mem.writeInt(u64, out[ORG_VOUCH_SIGN_DOMAIN.len + 32 ..][0..8], msg.lamport, .little);
     return out;
 }
 
@@ -372,6 +389,8 @@ pub const DecodeError = error{
     BufferTooShort,
     InvalidMessageType,
     InvalidGossipEvent,
+    UnsupportedVersion,
+    InvalidExtension,
 };
 
 /// Decoded message variant.
@@ -440,93 +459,122 @@ pub fn decode(data: []const u8) DecodeError!DecodedMessage {
 }
 
 fn decodePing(data: []const u8) DecodeError!DecodedPing {
-    if (data.len < 32 + 8 + 8 + 1) return error.BufferTooShort;
+    if (data.len < 1) return error.BufferTooShort;
+    if (data[0] != messages.WIRE_PROTOCOL_VERSION) return error.UnsupportedVersion;
+    if (data.len < PING_HEADER_SIZE - 1) return error.BufferTooShort;
 
     var result = DecodedPing{
         .sender_pubkey = undefined,
         .seq = undefined,
     };
 
-    @memcpy(&result.sender_pubkey, data[0..32]);
-    result.seq = std.mem.readInt(u64, data[32..40], .little);
-    result.incarnation = std.mem.readInt(u64, data[40..48], .little);
+    @memcpy(&result.sender_pubkey, data[1..33]);
+    result.seq = std.mem.readInt(u64, data[33..41], .little);
+    result.incarnation = std.mem.readInt(u64, data[41..49], .little);
 
-    result.gossip_count = decodeGossipEntries(data, &result.gossip_buf);
-    decodeExtensions(data, &result.org_cert, &result.has_org_cert, &result.wg_binding);
+    const gossip_end = try decodeGossipEntries(data, &result.gossip_buf, &result.gossip_count);
+    try decodeExtensions(data[gossip_end..], &result.org_cert, &result.has_org_cert, &result.wg_binding);
 
     return result;
 }
 
 fn decodeAck(data: []const u8) DecodeError!DecodedAck {
-    if (data.len < 32 + 8 + 8 + 1) return error.BufferTooShort;
+    if (data.len < 1) return error.BufferTooShort;
+    if (data[0] != messages.WIRE_PROTOCOL_VERSION) return error.UnsupportedVersion;
+    if (data.len < PING_HEADER_SIZE - 1) return error.BufferTooShort;
 
     var result = DecodedAck{
         .sender_pubkey = undefined,
         .seq = undefined,
     };
 
-    @memcpy(&result.sender_pubkey, data[0..32]);
-    result.seq = std.mem.readInt(u64, data[32..40], .little);
-    result.incarnation = std.mem.readInt(u64, data[40..48], .little);
+    @memcpy(&result.sender_pubkey, data[1..33]);
+    result.seq = std.mem.readInt(u64, data[33..41], .little);
+    result.incarnation = std.mem.readInt(u64, data[41..49], .little);
 
-    result.gossip_count = decodeGossipEntries(data, &result.gossip_buf);
-    decodeExtensions(data, &result.org_cert, &result.has_org_cert, &result.wg_binding);
+    const gossip_end = try decodeGossipEntries(data, &result.gossip_buf, &result.gossip_count);
+    try decodeExtensions(data[gossip_end..], &result.org_cert, &result.has_org_cert, &result.wg_binding);
 
     return result;
 }
 
-/// Decodes up to MAX_DECODED_GOSSIP entries that follow the Ping/Ack header.
-fn decodeGossipEntries(data: []const u8, out: *[MAX_DECODED_GOSSIP]messages.GossipEntry) u8 {
-    const advertised: usize = @min(data[48], MAX_DECODED_GOSSIP);
-    var pos: usize = PING_HEADER_SIZE - 1;
+/// Decodes up to MAX_DECODED_GOSSIP entries that follow the Ping/Ack header
+/// and returns the byte offset immediately after all advertised entries.
+fn decodeGossipEntries(
+    data: []const u8,
+    out: *[MAX_DECODED_GOSSIP]messages.GossipEntry,
+    parsed_out: *u8,
+) DecodeError!usize {
+    const advertised: usize = data[49];
+    const gossip_start: usize = PING_HEADER_SIZE - 1;
+    const gossip_bytes = advertised * GOSSIP_ENTRY_SIZE;
+    if (data.len - gossip_start < gossip_bytes) return error.BufferTooShort;
+
+    const to_decode = @min(advertised, MAX_DECODED_GOSSIP);
+    var pos: usize = gossip_start;
     var parsed: u8 = 0;
-    for (0..advertised) |i| {
-        if (pos + GOSSIP_ENTRY_SIZE > data.len) break;
-        out[i] = decodeGossipEntry(data[pos..]) catch break;
+    for (0..to_decode) |i| {
+        out[i] = try decodeGossipEntry(data[pos..]);
         pos += GOSSIP_ENTRY_SIZE;
         parsed += 1;
     }
-    return parsed;
+    parsed_out.* = parsed;
+    return gossip_start + gossip_bytes;
 }
 
-/// Reads the optional extensions after every advertised gossip entry. `data`
-/// excludes the type byte. A truncated or malformed extension never
-/// invalidates the packet: its liveness and gossip are already parsed.
+/// Decodes length-prefixed TLV extensions `[tlv_type: u8][tlv_len: u16 LE][value]`
+/// following the gossip entries. Unknown TLV types are skipped cleanly; truncated
+/// TLVs or invalid known-extension lengths are rejected cleanly.
 fn decodeExtensions(
-    data: []const u8,
+    trailer: []const u8,
     cert: *[messages.ORG_CERT_WIRE_SIZE]u8,
     has_cert: *bool,
     wg_binding: *?messages.WgBinding,
-) void {
-    var pos: usize = PING_HEADER_SIZE - 1 + @as(usize, data[48]) * GOSSIP_ENTRY_SIZE;
-    if (pos >= data.len) return;
-    if (data[pos] == EXT_ORG_CERT) {
-        // Accept legacy v1 186-byte certs and zero-fill the v2 fields.
-        if (pos + ORG_CERT_V1_EXTENSION_SIZE > data.len) return;
-        @memset(cert, 0);
-        const available = data.len - pos - 1;
-        const copy_len = @min(available, messages.ORG_CERT_WIRE_SIZE);
-        @memcpy(cert[0..copy_len], data[pos + 1 ..][0..copy_len]);
-        has_cert.* = true;
-        // Only a full-size certificate can be followed by another extension.
-        if (available < messages.ORG_CERT_WIRE_SIZE) return;
-        pos += ORG_CERT_EXTENSION_SIZE;
-    }
-    if (pos + WG_BINDING_EXTENSION_SIZE <= data.len and data[pos] == EXT_WG_BINDING) {
-        wg_binding.* = .{
-            .wg_pubkey = data[pos + 1 ..][0..32].*,
-            .signature = data[pos + 33 ..][0..64].*,
-        };
+) DecodeError!void {
+    var pos: usize = 0;
+    while (pos < trailer.len) {
+        if (trailer.len - pos < TLV_HEADER_SIZE) return error.BufferTooShort;
+        const ext_type: messages.SwimExtType = @fromBackingInt(@intCast(trailer[pos]));
+        const tlv_len: usize = std.mem.readInt(u16, trailer[pos + 1 ..][0..2], .little);
+        pos += TLV_HEADER_SIZE;
+        if (trailer.len - pos < tlv_len) return error.BufferTooShort;
+        const value = trailer[pos..][0..tlv_len];
+        pos += tlv_len;
+
+        switch (ext_type) {
+            .org_cert => {
+                if (tlv_len != ORG_CERT_V1_WIRE_SIZE and tlv_len != messages.ORG_CERT_WIRE_SIZE) {
+                    return error.InvalidExtension;
+                }
+                @memset(cert, 0);
+                @memcpy(cert[0..tlv_len], value);
+                has_cert.* = true;
+            },
+            .wg_binding => {
+                if (tlv_len != messages.WgBinding.WIRE_SIZE) {
+                    return error.InvalidExtension;
+                }
+                wg_binding.* = .{
+                    .wg_pubkey = value[0..32].*,
+                    .signature = value[32..96].*,
+                };
+            },
+            _ => {
+                // Unknown future TLV extension: skip cleanly.
+            },
+        }
     }
 }
 
 fn decodePingReq(data: []const u8) DecodeError!messages.PingReq {
-    if (data.len < 32 + 32 + 8) return error.BufferTooShort;
+    if (data.len < 1) return error.BufferTooShort;
+    if (data[0] != messages.WIRE_PROTOCOL_VERSION) return error.UnsupportedVersion;
+    if (data.len < PING_REQ_WIRE_SIZE - 1) return error.BufferTooShort;
 
     var result: messages.PingReq = undefined;
-    @memcpy(&result.sender_pubkey, data[0..32]);
-    @memcpy(&result.target_pubkey, data[32..64]);
-    result.seq = std.mem.readInt(u64, data[64..72], .little);
+    @memcpy(&result.sender_pubkey, data[1..33]);
+    @memcpy(&result.target_pubkey, data[33..65]);
+    result.seq = std.mem.readInt(u64, data[65..73], .little);
 
     return result;
 }
@@ -735,13 +783,17 @@ test "ack optional org cert extension roundtrip" {
     }
 }
 
-test "ack accepts legacy v1 org cert extension" {
+test "ack accepts 186-byte v1 org cert together with wg_binding TLV" {
     const pubkey = @as([32]u8, @splat(0xAA));
-    const legacy_cert = @as([186]u8, @splat(0xA1));
-    var buf: [1 + 32 + 8 + 8 + 1 + 1 + 186]u8 = undefined;
+    const legacy_cert = @as([ORG_CERT_V1_WIRE_SIZE]u8, @splat(0xA1));
+    const wg_pub = @as([32]u8, @splat(0x5B));
+    const wg_sig = @as([64]u8, @splat(0x7C));
+    var buf: [PING_HEADER_SIZE + TLV_HEADER_SIZE + ORG_CERT_V1_WIRE_SIZE + WG_BINDING_EXTENSION_SIZE]u8 = undefined;
     var pos: usize = 0;
 
     buf[pos] = @backingInt(messages.MessageType.ack);
+    pos += 1;
+    buf[pos] = messages.WIRE_PROTOCOL_VERSION;
     pos += 1;
     @memcpy(buf[pos..][0..32], &pubkey);
     pos += 32;
@@ -749,12 +801,26 @@ test "ack accepts legacy v1 org cert extension" {
     pos += 8;
     std.mem.writeInt(u64, buf[pos..][0..8], 0, .little);
     pos += 8;
-    buf[pos] = 0;
+    buf[pos] = 0; // gossip_count
     pos += 1;
-    buf[pos] = 1;
+
+    // TLV 1: 186-byte v1 org_cert
+    buf[pos] = @backingInt(messages.SwimExtType.org_cert);
     pos += 1;
+    std.mem.writeInt(u16, buf[pos..][0..2], ORG_CERT_V1_WIRE_SIZE, .little);
+    pos += 2;
     @memcpy(buf[pos..][0..legacy_cert.len], &legacy_cert);
     pos += legacy_cert.len;
+
+    // TLV 2: 96-byte wg_binding following the v1 cert
+    buf[pos] = @backingInt(messages.SwimExtType.wg_binding);
+    pos += 1;
+    std.mem.writeInt(u16, buf[pos..][0..2], messages.WgBinding.WIRE_SIZE, .little);
+    pos += 2;
+    @memcpy(buf[pos..][0..32], &wg_pub);
+    pos += 32;
+    @memcpy(buf[pos..][0..64], &wg_sig);
+    pos += 64;
 
     const decoded = try decode(buf[0..pos]);
     switch (decoded) {
@@ -762,6 +828,9 @@ test "ack accepts legacy v1 org cert extension" {
             try std.testing.expect(a.has_org_cert);
             try std.testing.expectEqualSlices(u8, &legacy_cert, a.org_cert[0..legacy_cert.len]);
             try std.testing.expect(std.mem.allEqual(u8, a.org_cert[legacy_cert.len..], 0));
+            try std.testing.expect(a.wg_binding != null);
+            try std.testing.expectEqualSlices(u8, &wg_pub, &a.wg_binding.?.wg_pubkey);
+            try std.testing.expectEqualSlices(u8, &wg_sig, &a.wg_binding.?.signature);
         },
         else => return error.InvalidMessageType,
     }
@@ -943,22 +1012,236 @@ test "org trust vouch roundtrip" {
     }
 }
 
-test "truncated trailing org-cert flag does not drop the whole packet (C4)" {
+test "truncated TLV header or payload is rejected cleanly" {
     const pubkey = @as([32]u8, @splat(0x01));
     const ping = messages.Ping{ .sender_pubkey = pubkey, .seq = 7, .gossip = &.{} };
 
     var buf: [600]u8 = undefined;
     const written = try encodePing(&buf, ping);
 
-    // Append a stray cert-present flag (0x01) with no room for a legacy 186-byte cert.
-    // Pre-fix this returned error.BufferTooShort and failed the ENTIRE decode,
-    // discarding otherwise-valid SWIM liveness + gossip.
-    buf[written] = 1;
-    const decoded = try decode(buf[0 .. written + 1]);
-    switch (decoded) {
-        .ping => |p| try std.testing.expect(!p.has_org_cert),
-        else => return error.InvalidMessageType,
+    // 1-byte and 2-byte truncated TLV headers
+    buf[written] = @backingInt(messages.SwimExtType.org_cert);
+    try std.testing.expectError(error.BufferTooShort, decode(buf[0 .. written + 1]));
+    buf[written + 1] = 0x10;
+    try std.testing.expectError(error.BufferTooShort, decode(buf[0 .. written + 2]));
+
+    // Complete TLV header claiming 16 bytes, but only 4 bytes follow
+    buf[written + 2] = 0x00;
+    @memset(buf[written + 3 .. written + 7], 0xEE);
+    try std.testing.expectError(error.BufferTooShort, decode(buf[0 .. written + 7]));
+
+    // Known org_cert TLV with invalid length (not 186 or 314)
+    std.mem.writeInt(u16, buf[written + 1 ..][0..2], 4, .little);
+    try std.testing.expectError(error.InvalidExtension, decode(buf[0 .. written + 7]));
+
+    // Known wg_binding TLV with invalid length (not 96)
+    buf[written] = @backingInt(messages.SwimExtType.wg_binding);
+    std.mem.writeInt(u16, buf[written + 1 ..][0..2], 4, .little);
+    try std.testing.expectError(error.InvalidExtension, decode(buf[0 .. written + 7]));
+
+    // Truncated encoded wg_binding (missing last byte)
+    const binding_len = try encodePing(&buf, .{
+        .sender_pubkey = pubkey,
+        .seq = 1,
+        .gossip = &.{},
+        .wg_binding = .{ .wg_pubkey = @as([32]u8, @splat(2)), .signature = @as([64]u8, @splat(3)) },
+    });
+    try std.testing.expectError(error.BufferTooShort, decode(buf[0 .. binding_len - 1]));
+}
+
+test "v2 cert and wg_binding decode in reversed TLV order" {
+    const pubkey = @as([32]u8, @splat(0x42));
+    const cert = @as([messages.ORG_CERT_WIRE_SIZE]u8, @splat(0xC7));
+    const binding = messages.WgBinding{
+        .wg_pubkey = @as([32]u8, @splat(0x5A)),
+        .signature = @as([64]u8, @splat(0xB5)),
+    };
+
+    var buf: [600]u8 = undefined;
+    var pos = try encodePing(&buf, .{ .sender_pubkey = pubkey, .seq = 42, .gossip = &.{} });
+
+    // Append wg_binding FIRST, then org_cert SECOND (reversed from default encoder order)
+    buf[pos] = @backingInt(messages.SwimExtType.wg_binding);
+    pos += 1;
+    std.mem.writeInt(u16, buf[pos..][0..2], messages.WgBinding.WIRE_SIZE, .little);
+    pos += 2;
+    @memcpy(buf[pos..][0..32], &binding.wg_pubkey);
+    pos += 32;
+    @memcpy(buf[pos..][0..64], &binding.signature);
+    pos += 64;
+
+    buf[pos] = @backingInt(messages.SwimExtType.org_cert);
+    pos += 1;
+    std.mem.writeInt(u16, buf[pos..][0..2], messages.ORG_CERT_WIRE_SIZE, .little);
+    pos += 2;
+    @memcpy(buf[pos..][0..messages.ORG_CERT_WIRE_SIZE], &cert);
+    pos += messages.ORG_CERT_WIRE_SIZE;
+
+    const decoded = (try decode(buf[0..pos])).ping;
+    try std.testing.expect(decoded.has_org_cert);
+    try std.testing.expectEqualSlices(u8, &cert, &decoded.org_cert);
+    try std.testing.expect(decoded.wg_binding != null);
+    try std.testing.expectEqualSlices(u8, &binding.wg_pubkey, &decoded.wg_binding.?.wg_pubkey);
+    try std.testing.expectEqualSlices(u8, &binding.signature, &decoded.wg_binding.?.signature);
+}
+
+test "unknown future TLV extensions are skipped cleanly" {
+    const pubkey = @as([32]u8, @splat(0x42));
+    const cert = @as([messages.ORG_CERT_WIRE_SIZE]u8, @splat(0xC7));
+    const binding = messages.WgBinding{
+        .wg_pubkey = @as([32]u8, @splat(0x5A)),
+        .signature = @as([64]u8, @splat(0xB5)),
+    };
+
+    var buf: [700]u8 = undefined;
+    var pos = try encodePing(&buf, .{ .sender_pubkey = pubkey, .seq = 77, .gossip = &.{} });
+
+    // Unknown TLV 0x7E (length 5) BEFORE known extensions
+    buf[pos] = 0x7E;
+    pos += 1;
+    std.mem.writeInt(u16, buf[pos..][0..2], 5, .little);
+    pos += 2;
+    @memcpy(buf[pos..][0..5], "hello");
+    pos += 5;
+
+    // Known org_cert
+    buf[pos] = @backingInt(messages.SwimExtType.org_cert);
+    pos += 1;
+    std.mem.writeInt(u16, buf[pos..][0..2], messages.ORG_CERT_WIRE_SIZE, .little);
+    pos += 2;
+    @memcpy(buf[pos..][0..messages.ORG_CERT_WIRE_SIZE], &cert);
+    pos += messages.ORG_CERT_WIRE_SIZE;
+
+    // Unknown TLV 0xFE (length 0) BETWEEN known extensions
+    buf[pos] = 0xFE;
+    pos += 1;
+    std.mem.writeInt(u16, buf[pos..][0..2], 0, .little);
+    pos += 2;
+
+    // Known wg_binding
+    buf[pos] = @backingInt(messages.SwimExtType.wg_binding);
+    pos += 1;
+    std.mem.writeInt(u16, buf[pos..][0..2], messages.WgBinding.WIRE_SIZE, .little);
+    pos += 2;
+    @memcpy(buf[pos..][0..32], &binding.wg_pubkey);
+    pos += 32;
+    @memcpy(buf[pos..][0..64], &binding.signature);
+    pos += 64;
+
+    // Unknown TLV 0x99 (length 12) AFTER known extensions
+    buf[pos] = 0x99;
+    pos += 1;
+    std.mem.writeInt(u16, buf[pos..][0..2], 12, .little);
+    pos += 2;
+    @memset(buf[pos..][0..12], 0xAB);
+    pos += 12;
+
+    const decoded = (try decode(buf[0..pos])).ping;
+    try std.testing.expectEqual(@as(u64, 77), decoded.seq);
+    try std.testing.expect(decoded.has_org_cert);
+    try std.testing.expectEqualSlices(u8, &cert, &decoded.org_cert);
+    try std.testing.expect(decoded.wg_binding != null);
+    try std.testing.expectEqualSlices(u8, &binding.wg_pubkey, &decoded.wg_binding.?.wg_pubkey);
+    try std.testing.expectEqualSlices(u8, &binding.signature, &decoded.wg_binding.?.signature);
+}
+
+test "unsupported SWIM protocol version is rejected cleanly" {
+    var buf: [256]u8 = undefined;
+
+    const ping_len = try encodePing(&buf, .{ .sender_pubkey = @as([32]u8, @splat(1)), .seq = 1, .gossip = &.{} });
+    for ([_]u8{ 0, 2, 255 }) |bad_ver| {
+        buf[1] = bad_ver;
+        try std.testing.expectError(error.UnsupportedVersion, decode(buf[0..ping_len]));
     }
+
+    const ack_len = try encodeAck(&buf, .{ .sender_pubkey = @as([32]u8, @splat(2)), .seq = 2, .gossip = &.{} });
+    for ([_]u8{ 0, 2, 255 }) |bad_ver| {
+        buf[1] = bad_ver;
+        try std.testing.expectError(error.UnsupportedVersion, decode(buf[0..ack_len]));
+    }
+
+    const req_len = try encodePingReq(&buf, .{
+        .sender_pubkey = @as([32]u8, @splat(1)),
+        .target_pubkey = @as([32]u8, @splat(2)),
+        .seq = 3,
+    });
+    for ([_]u8{ 0, 2, 255 }) |bad_ver| {
+        buf[1] = bad_ver;
+        try std.testing.expectError(error.UnsupportedVersion, decode(buf[0..req_len]));
+    }
+}
+
+test "org control signatures are domain-separated across message types" {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x37)));
+    const org_pk = kp.public_key.toBytes();
+    const shared_32 = @as([32]u8, @splat(0x55));
+    const lamport: u64 = 123456;
+
+    const vouch = messages.OrgTrustVouch{
+        .org_pubkey = org_pk,
+        .vouched_pubkey = shared_32,
+        .lamport = lamport,
+        .signature = undefined,
+    };
+    const alias = messages.OrgAliasAnnounce{
+        .org_pubkey = org_pk,
+        .alias = shared_32,
+        .lamport = lamport,
+        .signature = undefined,
+    };
+    const revoke = messages.OrgCertRevoke{
+        .org_pubkey = org_pk,
+        .node_pubkey = shared_32,
+        .reason = 1,
+        .lamport = lamport,
+        .signature = undefined,
+    };
+
+    const vouch_bytes = orgVouchSignedBytes(vouch);
+    const alias_bytes = orgAliasSignedBytes(alias);
+    const revoke_bytes = orgRevokeSignedBytes(revoke);
+
+    try std.testing.expect(std.mem.startsWith(u8, &vouch_bytes, ORG_VOUCH_SIGN_DOMAIN));
+    try std.testing.expect(std.mem.startsWith(u8, &alias_bytes, ORG_ALIAS_SIGN_DOMAIN));
+    try std.testing.expect(std.mem.startsWith(u8, &revoke_bytes, ORG_REVOKE_SIGN_DOMAIN));
+
+    const vouch_sig = try kp.sign(&vouch_bytes, null);
+    try vouch_sig.verify(&vouch_bytes, kp.public_key);
+    try std.testing.expectError(error.SignatureVerificationFailed, vouch_sig.verify(&alias_bytes, kp.public_key));
+    try std.testing.expectError(error.SignatureVerificationFailed, vouch_sig.verify(&revoke_bytes, kp.public_key));
+
+    const alias_sig = try kp.sign(&alias_bytes, null);
+    try alias_sig.verify(&alias_bytes, kp.public_key);
+    try std.testing.expectError(error.SignatureVerificationFailed, alias_sig.verify(&vouch_bytes, kp.public_key));
+    try std.testing.expectError(error.SignatureVerificationFailed, alias_sig.verify(&revoke_bytes, kp.public_key));
+
+    const revoke_sig = try kp.sign(&revoke_bytes, null);
+    try revoke_sig.verify(&revoke_bytes, kp.public_key);
+    try std.testing.expectError(error.SignatureVerificationFailed, revoke_sig.verify(&vouch_bytes, kp.public_key));
+    try std.testing.expectError(error.SignatureVerificationFailed, revoke_sig.verify(&alias_bytes, kp.public_key));
+}
+
+test "SWIM ping and ack with leading zero pubkey bytes never collide with WireGuard types" {
+    var zero_prefix_pk = @as([32]u8, @splat(0xAA));
+    zero_prefix_pk[0] = 0x00;
+    zero_prefix_pk[1] = 0x00;
+    zero_prefix_pk[2] = 0x00;
+
+    var buf: [256]u8 = undefined;
+    const ping_len = try encodePing(&buf, .{ .sender_pubkey = zero_prefix_pk, .seq = 1, .gossip = &.{} });
+    const ping_le32 = std.mem.readInt(u32, buf[0..4], .little);
+    try std.testing.expect(ping_le32 < 1 or ping_le32 > 4);
+    try std.testing.expectEqual(@as(u8, 0x60), buf[0]);
+    try std.testing.expectEqual(messages.WIRE_PROTOCOL_VERSION, buf[1]);
+    _ = try decode(buf[0..ping_len]);
+
+    const ack_len = try encodeAck(&buf, .{ .sender_pubkey = zero_prefix_pk, .seq = 1, .gossip = &.{} });
+    const ack_le32 = std.mem.readInt(u32, buf[0..4], .little);
+    try std.testing.expect(ack_le32 < 1 or ack_le32 > 4);
+    try std.testing.expectEqual(@as(u8, 0x62), buf[0]);
+    try std.testing.expectEqual(messages.WIRE_PROTOCOL_VERSION, buf[1]);
+    _ = try decode(buf[0..ack_len]);
 }
 
 fn testGossipEntry(i: u8) messages.GossipEntry {
@@ -1015,9 +1298,7 @@ test "packets without a binding decode as before" {
     try std.testing.expect(!ping.has_org_cert);
 }
 
-test "a legacy decoder reading the certificate ignores the binding behind it" {
-    // Pre-binding decoders copy at most 314 bytes after a 0x01 flag; the
-    // binding must start exactly there so they never mistake it for a cert.
+test "encoded TLV wire layout places org_cert and wg_binding with length prefixes" {
     const cert = @as([messages.ORG_CERT_WIRE_SIZE]u8, @splat(0xC7));
     var buf: [1500]u8 = undefined;
     const len = try encodePing(&buf, .{
@@ -1029,20 +1310,10 @@ test "a legacy decoder reading the certificate ignores the binding behind it" {
         .wg_binding = .{ .wg_pubkey = @as([32]u8, @splat(2)), .signature = @as([64]u8, @splat(3)) },
     });
     try std.testing.expectEqual(@as(usize, PING_HEADER_SIZE + ORG_CERT_EXTENSION_SIZE + WG_BINDING_EXTENSION_SIZE), len);
-    try std.testing.expectEqual(EXT_ORG_CERT, buf[PING_HEADER_SIZE]);
-    try std.testing.expectEqual(EXT_WG_BINDING, buf[PING_HEADER_SIZE + ORG_CERT_EXTENSION_SIZE]);
-}
-
-test "a truncated binding is ignored without dropping the packet" {
-    var buf: [1500]u8 = undefined;
-    const len = try encodePing(&buf, .{
-        .sender_pubkey = @as([32]u8, @splat(1)),
-        .seq = 1,
-        .gossip = &.{},
-        .wg_binding = .{ .wg_pubkey = @as([32]u8, @splat(2)), .signature = @as([64]u8, @splat(3)) },
-    });
-    const ping = (try decode(buf[0 .. len - 1])).ping;
-    try std.testing.expect(ping.wg_binding == null);
+    try std.testing.expectEqual(@backingInt(messages.SwimExtType.org_cert), buf[PING_HEADER_SIZE]);
+    try std.testing.expectEqual(@as(u16, messages.ORG_CERT_WIRE_SIZE), std.mem.readInt(u16, buf[PING_HEADER_SIZE + 1 ..][0..2], .little));
+    try std.testing.expectEqual(@backingInt(messages.SwimExtType.wg_binding), buf[PING_HEADER_SIZE + ORG_CERT_EXTENSION_SIZE]);
+    try std.testing.expectEqual(@as(u16, messages.WgBinding.WIRE_SIZE), std.mem.readInt(u16, buf[PING_HEADER_SIZE + ORG_CERT_EXTENSION_SIZE + 1 ..][0..2], .little));
 }
 
 test "maximum gossip with every extension stays within the datagram budget" {

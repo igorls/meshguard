@@ -193,9 +193,21 @@ export declare function authPayload(challenge: Uint8Array, publicKey: Uint8Array
 export declare function bindingPayload(publicKey: Uint8Array, wgPublicKey: Uint8Array): Uint8Array;
 /** Size of a pass on the wire (v2); v1 passes (186 bytes) are zero-padded to it. */
 export declare const PASS_SIZE: 314;
+/** SWIM wire protocol version byte carried on Ping, PingReq, and Ack. */
+export declare const WIRE_PROTOCOL_VERSION: 1;
+/** SWIM Ping message type tag (0x60). */
+export declare const SWIM_PING: 0x60;
+/** SWIM PingReq message type tag (0x61). */
+export declare const SWIM_PING_REQ: 0x61;
+/** SWIM Ack message type tag (0x62). */
+export declare const SWIM_ACK: 0x62;
+/** SWIM TLV extension tag for an organization certificate (0x01). */
+export declare const EXT_ORG_CERT: 0x01;
+/** SWIM TLV extension tag for a signed WireGuard key binding (0x02). */
+export declare const EXT_WG_BINDING: 0x02;
 /** Pads a 186- or 314-byte pass to `PASS_SIZE`. Throws on any other input. */
 export declare function padPass(pass: Uint8Array): Uint8Array;
-/** Encodes a SWIM ping (type 1) or ACK (type 3) carrying only this identity's self entry. */
+/** Encodes a v1.0 SWIM ping (0x60) or ACK (0x62) carrying only this identity's self entry and TLV extensions. */
 export declare function selfAdvertisement(
   identity: Pick<RelayIdentity, 'publicKey' | 'wgPublicKey'>,
   endpoint: GatewayEndpoint,

@@ -7,6 +7,18 @@ const std = @import("std");
 
 pub const ORG_CERT_WIRE_SIZE: usize = 314;
 
+/// Wire protocol version byte carried immediately after the type tag on SWIM
+/// Ping, PingReq, and Ack messages.
+pub const WIRE_PROTOCOL_VERSION: u8 = 1;
+
+/// Length-prefixed TLV extension tags appended after gossip entries on SWIM
+/// Ping and Ack: `[tlv_type: u8][tlv_len: u16 LE][value: tlv_len bytes]`.
+pub const SwimExtType = enum(u8) {
+    org_cert = 0x01,
+    wg_binding = 0x02,
+    _,
+};
+
 /// A node's WireGuard key with its own Ed25519 signature over it
 /// (see identity/binding.zig). Optional trailer on Ping and Ack.
 pub const WgBinding = struct {
@@ -19,9 +31,11 @@ pub const WgBinding = struct {
 /// Message type tag — first byte of every wire message.
 pub const MessageType = enum(u8) {
     // ─── SWIM protocol ───
-    ping = 0x01,
-    ping_req = 0x02,
-    ack = 0x03,
+    // Kept disjoint from WireGuard LE32 types (0x01..0x04), STUN (0x00..0x3F),
+    // Holepunch ("MGHP" = 0x4D), and other protocol tags (0x10..0x51).
+    ping = 0x60,
+    ping_req = 0x61,
+    ack = 0x62,
 
     // ─── Handshake ───
     handshake_init = 0x10,
@@ -245,7 +259,7 @@ pub const OrgAliasAnnounce = struct {
     org_pubkey: [32]u8,
     alias: [32]u8, // e.g. "acme", null-padded
     lamport: u64, // conflict resolution (earliest wins)
-    signature: [64]u8, // sign(alias ‖ lamport, org_privkey)
+    signature: [64]u8, // sign("meshguard-org-alias-v1\0" ‖ alias ‖ lamport, org_privkey)
 };
 
 /// Org certificate revocation — broadcast to invalidate a node cert.
@@ -254,7 +268,7 @@ pub const OrgCertRevoke = struct {
     node_pubkey: [32]u8,
     reason: u8, // 0=unspecified, 1=key_compromised, 2=admin_removed
     lamport: u64,
-    signature: [64]u8, // sign(node_pubkey ‖ reason ‖ lamport, org_privkey)
+    signature: [64]u8, // sign("meshguard-org-revoke-v1\0" ‖ node_pubkey ‖ reason ‖ lamport, org_privkey)
 };
 
 /// Org trust vouch — org admin vouches for an external standalone node.
@@ -264,11 +278,16 @@ pub const OrgTrustVouch = struct {
     org_pubkey: [32]u8,
     vouched_pubkey: [32]u8, // external node being vouched for
     lamport: u64,
-    signature: [64]u8, // sign(vouched_pubkey ‖ lamport, org_privkey)
+    signature: [64]u8, // sign("meshguard-org-vouch-v1\0" ‖ vouched_pubkey ‖ lamport, org_privkey)
 };
 
 test "message type values" {
-    try std.testing.expectEqual(@as(u8, 0x01), @backingInt(MessageType.ping));
+    try std.testing.expectEqual(@as(u8, 1), WIRE_PROTOCOL_VERSION);
+    try std.testing.expectEqual(@as(u8, 0x01), @backingInt(SwimExtType.org_cert));
+    try std.testing.expectEqual(@as(u8, 0x02), @backingInt(SwimExtType.wg_binding));
+    try std.testing.expectEqual(@as(u8, 0x60), @backingInt(MessageType.ping));
+    try std.testing.expectEqual(@as(u8, 0x61), @backingInt(MessageType.ping_req));
+    try std.testing.expectEqual(@as(u8, 0x62), @backingInt(MessageType.ack));
     try std.testing.expectEqual(@as(u8, 0x10), @backingInt(MessageType.handshake_init));
     try std.testing.expectEqual(@as(u8, 0x30), @backingInt(MessageType.relay_request));
     try std.testing.expectEqual(@as(u8, 0x31), @backingInt(MessageType.relay_data));

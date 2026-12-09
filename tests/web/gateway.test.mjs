@@ -4,7 +4,7 @@ import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { loadGateway, loadWeb, wasmBytes } from '../runtime.mjs';
 
 const { startGateway, validateOutbound, clientAddress, verifyPass } = await loadGateway();
-const { MeshguardWasm, authPayload, bindingPayload, b64, fromB64, selfAdvertisement, parseStatus, MeshguardRelayClient } = await loadWeb();
+const { MeshguardWasm, authPayload, bindingPayload, b64, fromB64, selfAdvertisement, gossipKeys, parseStatus, MeshguardRelayClient, SWIM_PING, SWIM_ACK } = await loadWeb();
 const core = new MeshguardWasm((await WebAssembly.instantiate(wasmBytes(), {})).instance);
 const a = core.createIdentity(new Uint8Array(32).fill(1));
 const b = core.createIdentity(new Uint8Array(32).fill(2));
@@ -80,9 +80,9 @@ test('packet gate rejects third-party sender, destination, gossip claims and inv
   const spoof = frame.slice(); spoof.set(bPeer.publicKey, 33); expect(validateOutbound(spoof, session, destinations)).toBe(false);
   expect(validateOutbound(frame, session, new Set())).toBe(false);
   expect(validateOutbound(frame.slice(0, 92), session, destinations)).toBe(false);
-  const gossip = selfAdvertisement(a, session.endpoint, 1, 1n, 1n);
+  const gossip = selfAdvertisement(a, session.endpoint, SWIM_PING, 1n, 1n);
   expect(validateOutbound(gossip, session, destinations)).toBe(true);
-  gossip.set(bPeer.publicKey, 50); expect(validateOutbound(gossip, session, destinations)).toBe(false);
+  gossip.set(bPeer.publicKey, 51); expect(validateOutbound(gossip, session, destinations)).toBe(false);
   expect(validateOutbound(new Uint8Array(1501), session, destinations)).toBe(false);
 });
 
@@ -102,11 +102,18 @@ test('client authenticates before remembering nonces and never changes pinned pe
   expect(() => client.packet(forged)).toThrow('Authentication');
   client.packet(valid); client.packet(valid);
   expect(received).toHaveLength(1); expect(client.stats.duplicates).toBe(1);
-  const gossip = selfAdvertisement(b, { address: '127.0.0.1', port: 51000 }, 3, 1n, 1n);
-  gossip.set(aPeer.wgPublicKey, 112);
+  const gossip = selfAdvertisement(b, { address: '127.0.0.1', port: 51000 }, SWIM_ACK, 1n, 1n);
+  gossip.set(aPeer.wgPublicKey, 113);
   client.packet(gossip);
   expect(Array.from(client.peers.get(b64(bPeer.publicKey)).wgPublicKey)).toEqual(Array.from(pinnedWg));
   expect(peerEvents).toHaveLength(0); // a gossip claim with a different WG key is not even surfaced
+  // v1.0 gossipKeys parses versioned 0x60/0x62 frames and rejects old 0x01/0x03 or wrong versions.
+  const validGossip = selfAdvertisement(b, { address: '127.0.0.1', port: 51000 }, SWIM_ACK, 1n, 1n);
+  expect(gossipKeys(validGossip)).toHaveLength(1);
+  const badVersion = validGossip.slice(); badVersion[1] = 2;
+  expect(gossipKeys(badVersion)).toHaveLength(0);
+  const oldTag = validGossip.slice(); oldTag[0] = 3;
+  expect(gossipKeys(oldTag)).toHaveLength(0);
 });
 
 const settle = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -217,14 +224,18 @@ test('authentication timeout closes silent sockets and a late signature is never
 test('truncated or extended gossip and app packets never reach the relay', async () => {
   const session = { ...aPeer, endpoint: { address: '127.0.0.1', port: 51000 } };
   const destinations = new Set([b64(bPeer.publicKey)]);
-  const gossip = selfAdvertisement(a, session.endpoint, 1, 1n, 1n);
+  const gossip = selfAdvertisement(a, session.endpoint, SWIM_PING, 1n, 1n);
   expect(validateOutbound(gossip, session, destinations)).toBe(true);
-  for (const length of [0, 1, 49, 148, 164]) expect(validateOutbound(gossip.slice(0, length), session, destinations)).toBe(false);
+  for (const length of [0, 1, 50, 148, 165]) expect(validateOutbound(gossip.slice(0, length), session, destinations)).toBe(false);
   expect(validateOutbound(Uint8Array.from([...gossip, 0]), session, destinations)).toBe(false);
+  const wrongVersion = gossip.slice(); wrongVersion[1] = 2;
+  expect(validateOutbound(wrongVersion, session, destinations)).toBe(false);
+  const oldType = gossip.slice(); oldType[0] = 1;
+  expect(validateOutbound(oldType, session, destinations)).toBe(false);
   const f = await fixture();
   try {
     const c = await admit(f.url); const closed = closing(c);
-    c.ws.send(gossip.slice(0, 164)); expect((await closed).code).toBe(1008);
+    c.ws.send(gossip.slice(0, 165)); expect((await closed).code).toBe(1008);
     expect(f.packets).toHaveLength(0); expect(f.gateway.counters.forwarded).toBe(0);
   } finally { f.stop(); }
 });
@@ -249,15 +260,15 @@ test('self-advertisements carry only the binding verified at authentication', ()
   const binding = bindingOf(a);
   const session = { ...aPeer, endpoint: { address: '127.0.0.1', port: 51000 }, binding };
   const destinations = new Set();
-  const frame = selfAdvertisement(a, session.endpoint, 1, 1n, 1n, binding);
-  expect(frame.length).toBe(262);
+  const frame = selfAdvertisement(a, session.endpoint, SWIM_PING, 1n, 1n, binding);
+  expect(frame.length).toBe(265);
   expect(validateOutbound(frame, session, destinations)).toBe(true);
   expect(validateOutbound(frame, { ...session, binding: null }, destinations)).toBe(false);
-  const otherSignature = frame.slice(); otherSignature.set(bindingOf(b), 198);
+  const otherSignature = frame.slice(); otherSignature.set(bindingOf(b), 201);
   expect(validateOutbound(otherSignature, session, destinations)).toBe(false);
-  const otherKey = frame.slice(); otherKey.set(b.wgPublicKey(), 166);
+  const otherKey = frame.slice(); otherKey.set(b.wgPublicKey(), 169);
   expect(validateOutbound(otherKey, session, destinations)).toBe(false);
-  const wrongTag = frame.slice(); wrongTag[165] = 1;
+  const wrongTag = frame.slice(); wrongTag[166] = 1;
   expect(validateOutbound(wrongTag, session, destinations)).toBe(false);
   expect(validateOutbound(frame.slice(0, 200), session, destinations)).toBe(false);
 });
@@ -268,7 +279,7 @@ test('gateway verifies the binding at authentication and forwards bound advertis
     const challenge = JSON.parse(await c.next());
     c.ws.send(JSON.stringify({ ...authentication(challenge.challenge), binding: b64(bindingOf(a)) }));
     const ready = JSON.parse(await c.next()); expect(ready.type).toBe('ready');
-    const frame = selfAdvertisement(a, ready.endpoint, 1, 1n, 1n, bindingOf(a));
+    const frame = selfAdvertisement(a, ready.endpoint, SWIM_PING, 1n, 1n, bindingOf(a));
     c.ws.send(frame); await settle(100);
     expect(f.packets.at(-1)).toEqual(frame);
   } finally { c.ws.close(); f.stop(); }
@@ -293,8 +304,8 @@ test('the relay client signs its binding once and sends it with every advertisem
   client.sendRaw = frame => { sent.push(frame); return true; };
   client.endpoint = { address: '127.0.0.1', port: 51000 };
   client.advertise();
-  expect(sent[0].length).toBe(262);
-  expect(Array.from(sent[0].slice(198))).toEqual(Array.from(client.binding));
+  expect(sent[0].length).toBe(265);
+  expect(Array.from(sent[0].slice(201))).toEqual(Array.from(client.binding));
 });
 
 test('binding signatures match the native core byte for byte', () => {
@@ -377,13 +388,13 @@ test('a gateway with no allowlist and no trusted org refuses to start', () => {
 test('self-advertisements carry only the session\'s own pass and binding', () => {
   const pass = issuePass(b), binding = bindingOf(b);
   const session = { ...bPeer, endpoint: { address: '127.0.0.1', port: 51000 }, binding, pass };
-  const both = selfAdvertisement(b, session.endpoint, 1, 1n, 1n, binding, pass);
-  expect(both.length).toBe(577);
+  const both = selfAdvertisement(b, session.endpoint, SWIM_PING, 1n, 1n, binding, pass);
+  expect(both.length).toBe(582);
   expect(validateOutbound(both, session, null)).toBe(true);
-  expect(validateOutbound(selfAdvertisement(b, session.endpoint, 1, 1n, 1n, null, pass), session, null)).toBe(true);
-  expect(validateOutbound(selfAdvertisement(b, session.endpoint, 1, 1n, 1n, binding, null), session, null)).toBe(true);
+  expect(validateOutbound(selfAdvertisement(b, session.endpoint, SWIM_PING, 1n, 1n, null, pass), session, null)).toBe(true);
+  expect(validateOutbound(selfAdvertisement(b, session.endpoint, SWIM_PING, 1n, 1n, binding, null), session, null)).toBe(true);
   // Laundering someone else's pass through this session is refused.
-  expect(validateOutbound(selfAdvertisement(b, session.endpoint, 1, 1n, 1n, binding, issuePass(a)), session, null)).toBe(false);
+  expect(validateOutbound(selfAdvertisement(b, session.endpoint, SWIM_PING, 1n, 1n, binding, issuePass(a)), session, null)).toBe(false);
   expect(validateOutbound(both, { ...session, pass: null }, null)).toBe(false);
   expect(validateOutbound(both.slice(0, 500), session, null)).toBe(false);
 });
@@ -400,8 +411,8 @@ test('a session ends when its pass expires and can renew before that', async () 
     const answer = JSON.parse(await c.next());
     expect(answer).toEqual({ type: 'renewed', passExpiresAt: now + 3600 });
     // The renewed pass is now the one self-advertisements must carry.
-    c.ws.send(selfAdvertisement(b, reply.endpoint, 1, 1n, 1n, null, renewed)); await settle(100);
-    expect(f.packets.at(-1).length).toBe(480);
+    c.ws.send(selfAdvertisement(b, reply.endpoint, SWIM_PING, 1n, 1n, null, renewed)); await settle(100);
+    expect(f.packets.at(-1).length).toBe(483);
 
     c.ws.send(JSON.stringify({ type: 'renew', pass: b64(issuePass(a)) }));
     expect(JSON.parse(await c.next())).toEqual({ type: 'renew-rejected', reason: 'wrong-identity' });
@@ -452,16 +463,16 @@ test('the relay client presents its pass and renews it in the live session', () 
   expect(JSON.parse(sent[0]).pass).toBe(b64(pass));
   client.endpoint = { address: '127.0.0.1', port: 51000 };
   client.advertise();
-  expect(sent[1].length).toBe(577);
+  expect(sent[1].length).toBe(582);
 
   const next = issuePass(a, { expiresAt: Math.floor(Date.now() / 1000) + 7200 });
   client.renewPass(next);
   expect(JSON.parse(sent[2])).toEqual({ type: 'renew', pass: b64(next) });
   client.advertise();
-  expect(Array.from(sent[3].slice(166, 166 + 314))).toEqual(Array.from(pass)); // old pass until accepted
+  expect(Array.from(sent[3].slice(169, 169 + 314))).toEqual(Array.from(pass)); // old pass until accepted
   client.control({ type: 'renewed', passExpiresAt: 0 });
   client.advertise();
-  expect(Array.from(sent[4].slice(166, 166 + 314))).toEqual(Array.from(next));
+  expect(Array.from(sent[4].slice(169, 169 + 314))).toEqual(Array.from(next));
   clearInterval(client.timer);
 });
 
