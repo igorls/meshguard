@@ -409,52 +409,69 @@ pub fn pseudoHeaderChecksumFolded(protocol: u8, src_addr: []const u8, dst_addr: 
 
 /// Accumulate `data` into a big-endian 16-bit ones-complement sum without final
 /// complement. Exploits RFC 1071 §2(B) endianness invariance: sums native-endian
-/// 32-byte SIMD chunks (`2 × @Vector(4, u32)` widened to `@Vector(4, u64)`) and
-/// performs a single fold + byte-swap on little-endian CPUs.
+/// 32-byte SIMD chunks (`2 × @Vector(4, u32)` widened to `@Vector(4, u64)`) via
+/// unaligned vector pointer loads and performs a single fold + byte-swap on
+/// little-endian CPUs.
 fn checksumNoFold(data: []const u8, initial: u64) u64 {
     const is_le = comptime builtin.target.cpu.arch.endian() == .little;
     var i: usize = 0;
     var sum: u64 = 0;
 
-    // Vectorized 32-byte loop (2x ILP, zero carry-chain stalls, unaligned-safe via @bitCast)
+    // Vectorized 32-byte loop (2x ILP, zero carry-chain stalls).
+    // Uses direct `*align(1) const @Vector(4, u32)` loads rather than
+    // `@bitCast([16]u8)` (which Zig 0.18 scalarizes into 200+ byte shifts),
+    // and wrapping `+%` to avoid per-iteration overflow traps in ReleaseSafe
+    // (each u64 lane accumulates u32s and cannot wrap below 128 GiB).
     if (data.len >= 32) {
         var vsum0: @Vector(4, u64) = @splat(0);
         var vsum1: @Vector(4, u64) = @splat(0);
-        while (i + 32 <= data.len) : (i += 32) {
-            const w0: @Vector(4, u32) = @bitCast(data[i..][0..16].*);
-            const w1: @Vector(4, u32) = @bitCast(data[i + 16 ..][0..16].*);
-            vsum0 += @as(@Vector(4, u64), w0);
-            vsum1 += @as(@Vector(4, u64), w1);
+        const vec_end = data.len & ~@as(usize, 31);
+        while (i < vec_end) : (i +%= 32) {
+            const w0 = @as(*align(1) const @Vector(4, u32), @ptrCast(data.ptr + i)).*;
+            const w1 = @as(*align(1) const @Vector(4, u32), @ptrCast(data.ptr + i + 16)).*;
+            vsum0 +%= @as(@Vector(4, u64), w0);
+            vsum1 +%= @as(@Vector(4, u64), w1);
         }
-        sum += @reduce(.Add, vsum0 + vsum1);
+        const total = vsum0 +% vsum1;
+        sum +%= total[0] +% total[1] +% total[2] +% total[3];
     }
 
-    // 8-byte chunks
-    while (i + 8 <= data.len) : (i += 8) {
-        const w: [2]u32 = @bitCast(data[i..][0..8].*);
-        sum += @as(u64, w[0]) + @as(u64, w[1]);
+    // 16-byte tail
+    if (i + 16 <= data.len) {
+        const w = @as(*align(1) const @Vector(4, u32), @ptrCast(data.ptr + i)).*;
+        const wide: @Vector(4, u64) = w;
+        sum +%= wide[0] +% wide[1] +% wide[2] +% wide[3];
+        i +%= 16;
+    }
+
+    // 8-byte tail
+    if (i + 8 <= data.len) {
+        const w0 = @as(*align(1) const u32, @ptrCast(data.ptr + i)).*;
+        const w1 = @as(*align(1) const u32, @ptrCast(data.ptr + i + 4)).*;
+        sum +%= @as(u64, w0) +% @as(u64, w1);
+        i +%= 8;
     }
 
     // 4-byte tail
     if (i + 4 <= data.len) {
-        const w: u32 = @bitCast(data[i..][0..4].*);
-        sum += @as(u64, w);
-        i += 4;
+        const w = @as(*align(1) const u32, @ptrCast(data.ptr + i)).*;
+        sum +%= @as(u64, w);
+        i +%= 4;
     }
 
     // 2-byte tail
     if (i + 2 <= data.len) {
-        const w: u16 = @bitCast(data[i..][0..2].*);
-        sum += @as(u64, w);
-        i += 2;
+        const w = @as(*align(1) const u16, @ptrCast(data.ptr + i)).*;
+        sum +%= @as(u64, w);
+        i +%= 2;
     }
 
     // Odd trailing byte: high byte in big-endian, which is low byte in little-endian
     if (i < data.len) {
         if (comptime is_le) {
-            sum += @as(u64, data[i]);
+            sum +%= @as(u64, data[i]);
         } else {
-            sum += @as(u64, data[i]) << 8;
+            sum +%= @as(u64, data[i]) << 8;
         }
     }
 

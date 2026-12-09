@@ -40,6 +40,10 @@ const Binding = @import("../identity/binding.zig");
 const Org = @import("../identity/org.zig");
 const AppStatus = @import("../protocol/app_status.zig");
 const BatchUdp = if (builtin.target.os.tag == .linux) @import("../net/batch_udp.zig") else struct {};
+const supports_handshake_pool = !builtin.single_threaded and
+    builtin.target.os.tag != .freestanding and
+    builtin.target.cpu.arch != .wasm32;
+const Udp = if (supports_handshake_pool) @import("../net/udp.zig") else struct {};
 const Blake2s256 = std.crypto.hash.blake2.Blake2s256;
 const Blake2s128 = std.crypto.hash.blake2.Blake2s128;
 const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
@@ -102,6 +106,10 @@ pub const Config = struct {
     legacy_wg_binding: bool = false,
     /// Clock difference tolerated with certificate issuers, in seconds.
     cert_skew_s: i64 = Org.DEFAULT_CERT_SKEW_S,
+    /// Worker threads for stateless Noise handshake X25519 offload on relays.
+    /// 0 = auto (`min(4, max(2, cpu_count / 4))` when `cpu_count > 1`, else 0).
+    /// 1 = disabled (synchronous on the event-loop thread).
+    handshake_workers: u32 = 0,
 };
 
 pub const DropReason = enum {
@@ -441,6 +449,421 @@ fn Lru(comptime T: type) type {
     };
 }
 
+const CACHE_LINE: usize = 64;
+pub const MAX_HANDSHAKE_WORKERS: usize = 8;
+pub const HANDSHAKE_JOB_QUEUE_SIZE: usize = 512;
+pub const HANDSHAKE_RESULT_QUEUE_SIZE: usize = 512;
+
+pub const CompletedResponse = struct {
+    response: Noise.HandshakeResponse,
+    src: messages.Endpoint,
+};
+
+pub const SubmitOutcome = union(enum) {
+    /// Rejected (malformed, bad MAC1, rate-limited, or worker queue full).
+    rejected,
+    /// Enqueued to the background X25519 worker pool.
+    queued,
+    /// Processed synchronously (single-core / disabled / fallback).
+    immediate: Noise.HandshakeResponse,
+};
+
+pub fn resolvedHandshakeWorkers(configured: u32) usize {
+    if (comptime !supports_handshake_pool) return 0;
+    if (configured == 1) return 0;
+    if (configured >= 2) return @min(@as(usize, configured), MAX_HANDSHAKE_WORKERS);
+    const cpus = std.Thread.getCpuCount() catch 1;
+    if (cpus <= 1) return 0;
+    return @min(@as(usize, 4), @max(@as(usize, 2), cpus / 4));
+}
+
+fn fillSecureEntropy(out: *[32]u8) bool {
+    if (builtin.target.os.tag.isDarwin()) {
+        std.c.arc4random_buf(out, out.len);
+        return true;
+    }
+    zio().randomSecure(out) catch return false;
+    return true;
+}
+
+fn decryptInitiatorStaticFromState(
+    static_private: [32]u8,
+    init_chaining_key: [32]u8,
+    init_hash: [32]u8,
+    msg: *const Noise.HandshakeInitiation,
+) !Noise.NoisePreamble {
+    var chaining_key = init_chaining_key;
+    var hash = init_hash;
+
+    // e: Extract ephemeral
+    const e = msg.ephemeral;
+    wg_crypto.mixHash(&hash, &e);
+    chaining_key = wg_crypto.kdf1(chaining_key, &e).ck;
+
+    // es: DH(our_static_private, initiator_ephemeral)
+    var dh_es = try std.crypto.dh.X25519.scalarmult(static_private, e);
+    defer std.crypto.secureZero(u8, &dh_es);
+    const ck_es = wg_crypto.kdf2(chaining_key, &dh_es);
+    chaining_key = ck_es.ck;
+    var key = ck_es.key;
+    defer std.crypto.secureZero(u8, &key);
+
+    // s: Decrypt initiator's static public key
+    var initiator_static: [32]u8 = undefined;
+    const nonce: [12]u8 = @splat(0);
+    ChaCha20Poly1305.decrypt(
+        &initiator_static,
+        msg.encrypted_static[0..32],
+        msg.encrypted_static[32..48].*,
+        &hash,
+        nonce,
+        key,
+    ) catch return error.DecryptionFailed;
+    wg_crypto.mixHash(&hash, &msg.encrypted_static);
+
+    return .{
+        .initiator_static = initiator_static,
+        .chaining_key = chaining_key,
+        .hash = hash,
+        .ephemeral = e,
+    };
+}
+
+/// Bounded worker-thread pool for stateless relay Noise IK initiation X25519 crypto (R-5).
+///
+/// Main thread validates MAC1 and per-source/global rate limits before enqueueing
+/// value-copied jobs. Workers hold only immutable static responder state and
+/// per-worker OS-seeded ChaCha CSPRNGs; `RelayCore` state remains 100% single-threaded
+/// with zero locks on `decide()`.
+const HandshakePool = if (supports_handshake_pool) struct {
+    const JOB_MASK: usize = HANDSHAKE_JOB_QUEUE_SIZE - 1;
+    const RES_MASK: usize = HANDSHAKE_RESULT_QUEUE_SIZE - 1;
+
+    comptime {
+        std.debug.assert(std.math.isPowerOfTwo(HANDSHAKE_JOB_QUEUE_SIZE));
+        std.debug.assert(std.math.isPowerOfTwo(HANDSHAKE_RESULT_QUEUE_SIZE));
+    }
+
+    const Job = struct {
+        msg: Noise.HandshakeInitiation,
+        src: messages.Endpoint,
+        now_ns: i128,
+        sender_index: u32,
+        has_hint: bool,
+        hint_wg: [32]u8,
+        hint_ss: [32]u8,
+    };
+
+    const Result = struct {
+        initiator_static: [32]u8,
+        precomputed_ss: [32]u8,
+        timestamp: [12]u8,
+        response: Noise.HandshakeResponse,
+        src: messages.Endpoint,
+        now_ns: i128,
+    };
+
+    // Immutable responder Noise state copied once at pool init; zeroized in deinit().
+    static_private: [32]u8 = undefined,
+    static_public: [32]u8 = undefined,
+    init_chaining_key: [32]u8 = undefined,
+    init_hash: [32]u8 = undefined,
+
+    // Self-UDP wakeup target to unblock the event loop's poll()/WSAPoll()/io_uring
+    // immediately (<50 us) when a worker completes while the main loop is sleeping.
+    wake_target: ?messages.Endpoint = null,
+    wake_sock: ?Udp.UdpSocket = null,
+
+    // Job ring (SPMC: main thread -> workers). Uses usize/u32/bool atomics only (ARMv7-safe).
+    job_seqs: [HANDSHAKE_JOB_QUEUE_SIZE]std.atomic.Value(usize) = undefined,
+    jobs: [HANDSHAKE_JOB_QUEUE_SIZE]Job = undefined,
+    job_head: std.atomic.Value(usize) align(CACHE_LINE) = std.atomic.Value(usize).init(0),
+    job_tail: std.atomic.Value(usize) align(CACHE_LINE) = std.atomic.Value(usize).init(0),
+
+    // Worker sleep/shutdown synchronization (seq_cst waiter-count Dekker protocol).
+    closed: std.atomic.Value(bool) align(CACHE_LINE) = std.atomic.Value(bool).init(false),
+    job_waiters: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    job_mutex: std.Io.Mutex = .init,
+    job_not_empty: std.Io.Condition = .init,
+
+    // Result ring (MPSC: workers -> main thread).
+    res_seqs: [HANDSHAKE_RESULT_QUEUE_SIZE]std.atomic.Value(usize) = undefined,
+    results: [HANDSHAKE_RESULT_QUEUE_SIZE]Result = undefined,
+    res_head: std.atomic.Value(usize) align(CACHE_LINE) = std.atomic.Value(usize).init(0),
+    res_tail: std.atomic.Value(usize) align(CACHE_LINE) = std.atomic.Value(usize).init(0),
+
+    // Main-loop wakeup coordination (seq_cst Dekker protocol — zero lost wakeups).
+    main_active: std.atomic.Value(bool) align(CACHE_LINE) = std.atomic.Value(bool).init(false),
+    wakeup_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    // Per-worker startup entropy seeds (wiped by each worker immediately on entry).
+    worker_seeds: [MAX_HANDSHAKE_WORKERS][32]u8 = undefined,
+    threads: [MAX_HANDSHAKE_WORKERS]std.Thread = undefined,
+    worker_count: usize = 0,
+
+    fn initInPlace(
+        self: *HandshakePool,
+        static_private: [32]u8,
+        static_public: [32]u8,
+        init_chaining_key: [32]u8,
+        init_hash: [32]u8,
+        wake_target: ?messages.Endpoint,
+    ) void {
+        self.static_private = static_private;
+        self.static_public = static_public;
+        self.init_chaining_key = init_chaining_key;
+        self.init_hash = init_hash;
+        self.wake_target = wake_target;
+        self.wake_sock = if (wake_target) |ep|
+            (if (ep.addr6 != null)
+                Udp.UdpSocket.bindAddr6(@splat(0), 0) catch null
+            else
+                Udp.UdpSocket.bind(0) catch null)
+        else
+            null;
+
+        for (&self.job_seqs, 0..) |*s, i| s.* = std.atomic.Value(usize).init(i);
+        for (&self.jobs) |*j| {
+            j.has_hint = false;
+            j.hint_ss = std.mem.zeroes([32]u8);
+        }
+        self.job_head = std.atomic.Value(usize).init(0);
+        self.job_tail = std.atomic.Value(usize).init(0);
+        self.closed = std.atomic.Value(bool).init(false);
+        self.job_waiters = std.atomic.Value(u32).init(0);
+        self.job_mutex = .init;
+        self.job_not_empty = .init;
+
+        for (&self.res_seqs, 0..) |*s, i| s.* = std.atomic.Value(usize).init(i);
+        for (&self.results) |*r| {
+            r.precomputed_ss = std.mem.zeroes([32]u8);
+        }
+        self.res_head = std.atomic.Value(usize).init(0);
+        self.res_tail = std.atomic.Value(usize).init(0);
+        self.main_active = std.atomic.Value(bool).init(false);
+        self.wakeup_pending = std.atomic.Value(bool).init(false);
+        for (&self.worker_seeds) |*seed| seed.* = std.mem.zeroes([32]u8);
+        self.worker_count = 0;
+    }
+
+    fn spawnWorkers(self: *HandshakePool, target_count: usize) usize {
+        const count = @min(target_count, MAX_HANDSHAKE_WORKERS);
+        var spawned: usize = 0;
+        for (0..count) |idx| {
+            if (!fillSecureEntropy(&self.worker_seeds[idx])) break;
+            self.threads[spawned] = std.Thread.spawn(.{}, workerLoop, .{ self, idx }) catch {
+                std.crypto.secureZero(u8, &self.worker_seeds[idx]);
+                break;
+            };
+            spawned += 1;
+        }
+        self.worker_count = spawned;
+        return spawned;
+    }
+
+    fn deinit(self: *HandshakePool, allocator: std.mem.Allocator) void {
+        self.job_mutex.lockUncancelable(zio());
+        self.closed.store(true, .release);
+        self.job_not_empty.broadcast(zio());
+        self.job_mutex.unlock(zio());
+
+        for (self.threads[0..self.worker_count]) |t| {
+            t.join();
+        }
+        self.worker_count = 0;
+
+        if (self.wake_sock) |*sock| {
+            sock.close();
+            self.wake_sock = null;
+        }
+        std.crypto.secureZero(u8, &self.static_private);
+        for (&self.worker_seeds) |*seed| std.crypto.secureZero(u8, seed);
+        for (&self.jobs) |*j| std.crypto.secureZero(u8, &j.hint_ss);
+        for (&self.results) |*r| std.crypto.secureZero(u8, &r.precomputed_ss);
+        allocator.destroy(self);
+    }
+
+    fn tryEnqueue(self: *HandshakePool, job: *const Job) bool {
+        const pos = self.job_tail.load(.monotonic);
+        const idx = pos & JOB_MASK;
+        const seq = self.job_seqs[idx].load(.acquire);
+        const diff: isize = @bitCast(seq -% pos);
+        if (diff != 0) return false; // bounded queue full
+
+        self.job_tail.store(pos +% 1, .monotonic);
+        self.jobs[idx] = job.*;
+        // seq_cst publish pairs with workerLoop's seq_cst waiters.fetchAdd + tryDequeue.
+        self.job_seqs[idx].store(pos +% 1, .seq_cst);
+        if (self.job_waiters.load(.seq_cst) > 0) {
+            self.job_mutex.lockUncancelable(zio());
+            self.job_not_empty.signal(zio());
+            self.job_mutex.unlock(zio());
+        }
+        return true;
+    }
+
+    fn tryDequeue(self: *HandshakePool, out: *Job) bool {
+        var pos = self.job_head.load(.monotonic);
+        while (true) {
+            const idx = pos & JOB_MASK;
+            // seq_cst pairs with dequeueBlocking's seq_cst job_waiters.fetchAdd +
+            // tryEnqueue's seq_cst job_seqs.store (formal Dekker on ARMv8/RCpc).
+            const seq = self.job_seqs[idx].load(.seq_cst);
+            const diff: isize = @bitCast(seq -% (pos +% 1));
+            if (diff == 0) {
+                if (self.job_head.cmpxchgWeak(pos, pos +% 1, .monotonic, .monotonic)) |actual| {
+                    pos = actual;
+                    continue;
+                }
+                out.* = self.jobs[idx];
+                std.crypto.secureZero(u8, &self.jobs[idx].hint_ss);
+                self.job_seqs[idx].store(pos +% HANDSHAKE_JOB_QUEUE_SIZE, .release);
+                return true;
+            } else if (diff < 0) {
+                return false; // empty
+            } else {
+                pos = self.job_head.load(.monotonic);
+            }
+        }
+    }
+
+    fn dequeueBlocking(self: *HandshakePool, out: *Job) bool {
+        while (true) {
+            if (self.closed.load(.acquire)) return false;
+            if (self.tryDequeue(out)) return true;
+
+            self.job_mutex.lockUncancelable(zio());
+            _ = self.job_waiters.fetchAdd(1, .seq_cst);
+            if (self.closed.load(.seq_cst)) {
+                _ = self.job_waiters.fetchSub(1, .acq_rel);
+                self.job_mutex.unlock(zio());
+                return false;
+            }
+            if (self.tryDequeue(out)) {
+                _ = self.job_waiters.fetchSub(1, .acq_rel);
+                self.job_mutex.unlock(zio());
+                return true;
+            }
+            self.job_not_empty.waitUncancelable(zio(), &self.job_mutex);
+            _ = self.job_waiters.fetchSub(1, .acq_rel);
+            self.job_mutex.unlock(zio());
+        }
+    }
+
+    fn sendWakeup(self: *const HandshakePool) void {
+        const sock = self.wake_sock orelse return;
+        const target = self.wake_target orelse return;
+        const sentinel = [1]u8{0};
+        _ = sock.sendToEndpoint(&sentinel, target) catch {};
+    }
+
+    fn tryPushResult(self: *HandshakePool, res: *const Result) bool {
+        var pos = self.res_tail.load(.monotonic);
+        while (true) {
+            const idx = pos & RES_MASK;
+            const seq = self.res_seqs[idx].load(.acquire);
+            const diff: isize = @bitCast(seq -% pos);
+            if (diff == 0) {
+                if (self.res_tail.cmpxchgWeak(pos, pos +% 1, .monotonic, .monotonic)) |actual| {
+                    pos = actual;
+                    continue;
+                }
+                self.results[idx] = res.*;
+                // seq_cst publish pairs with main thread's seq_cst main_active=false + hasCompleted().
+                self.res_seqs[idx].store(pos +% 1, .seq_cst);
+                if (!self.main_active.load(.seq_cst)) {
+                    if (!self.wakeup_pending.swap(true, .seq_cst)) {
+                        self.sendWakeup();
+                    }
+                }
+                return true;
+            } else if (diff < 0) {
+                return false; // full — never block workers
+            } else {
+                pos = self.res_tail.load(.monotonic);
+            }
+        }
+    }
+
+    fn hasCompleted(self: *const HandshakePool) bool {
+        const pos = self.res_head.load(.monotonic);
+        const seq = self.res_seqs[pos & RES_MASK].load(.seq_cst);
+        const diff: isize = @bitCast(seq -% (pos +% 1));
+        return diff == 0;
+    }
+
+    fn tryPopResult(self: *HandshakePool, out: *Result) bool {
+        const pos = self.res_head.load(.monotonic);
+        const idx = pos & RES_MASK;
+        const seq = self.res_seqs[idx].load(.acquire);
+        const diff: isize = @bitCast(seq -% (pos +% 1));
+        if (diff != 0) return false;
+        out.* = self.results[idx];
+        std.crypto.secureZero(u8, &self.results[idx].precomputed_ss);
+        self.res_head.store(pos +% 1, .monotonic);
+        self.res_seqs[idx].store(pos +% HANDSHAKE_RESULT_QUEUE_SIZE, .release);
+        return true;
+    }
+
+    fn processJob(self: *const HandshakePool, job: *const Job, csprng: *std.Random.DefaultCsprng) ?Result {
+        const preamble = decryptInitiatorStaticFromState(
+            self.static_private,
+            self.init_chaining_key,
+            self.init_hash,
+            &job.msg,
+        ) catch return null;
+
+        var precomputed_ss: [32]u8 = if (job.has_hint and
+            std.crypto.timing_safe.eql([32]u8, preamble.initiator_static, job.hint_wg))
+            job.hint_ss
+        else
+            Noise.precomputeStaticStatic(self.static_private, preamble.initiator_static) catch return null;
+        defer std.crypto.secureZero(u8, &precomputed_ss);
+
+        var hs = Noise.Handshake{
+            .static_private = self.static_private,
+            .static_public = self.static_public,
+            .remote_static = preamble.initiator_static,
+            .precomputed_ss = precomputed_ss,
+            .latest_timestamp = std.mem.zeroes([12]u8),
+        };
+        defer hs.deinit();
+        hs.consumeInitiationFast(&job.msg, preamble) catch return null;
+
+        var ephemeral_secret: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &ephemeral_secret);
+        csprng.fill(&ephemeral_secret);
+        const response = hs.createResponseWithEntropy(job.sender_index, ephemeral_secret) catch return null;
+
+        return .{
+            .initiator_static = preamble.initiator_static,
+            .precomputed_ss = precomputed_ss,
+            .timestamp = hs.latest_timestamp,
+            .response = response,
+            .src = job.src,
+            .now_ns = job.now_ns,
+        };
+    }
+
+    fn workerLoop(self: *HandshakePool, worker_idx: usize) void {
+        var seed = self.worker_seeds[worker_idx];
+        std.crypto.secureZero(u8, &self.worker_seeds[worker_idx]);
+        var csprng = std.Random.DefaultCsprng.init(seed);
+        std.crypto.secureZero(u8, &seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&csprng));
+
+        var job: Job = undefined;
+        while (self.dequeueBlocking(&job)) {
+            defer std.crypto.secureZero(u8, &job.hint_ss);
+            if (self.processJob(&job, &csprng)) |res_val| {
+                var res = res_val;
+                defer std.crypto.secureZero(u8, &res.precomputed_ss);
+                _ = self.tryPushResult(&res);
+            }
+        }
+    }
+} else struct {};
+
 pub const RelayCore = struct {
     allocator: std.mem.Allocator,
     config: Config,
@@ -476,6 +899,14 @@ pub const RelayCore = struct {
     stats: Stats = .{},
     /// Lazily allocated Linux recvmmsg/sendmmsg buffers owned by this RelayCore.
     batch_io: if (builtin.target.os.tag == .linux) ?*BatchUdp.RelayBatchIo else void = if (builtin.target.os.tag == .linux) null else {},
+    /// Lazily allocated stateless Noise initiation worker pool (R-5).
+    handshake_pool: if (supports_handshake_pool) ?*HandshakePool else void = if (supports_handshake_pool) null else {},
+    handshake_pool_attempted: bool = false,
+    wake_target: ?messages.Endpoint = null,
+    /// Main-thread diagnostics for R-5 async offload verification.
+    async_enqueued: u64 = 0,
+    async_queue_full_drops: u64 = 0,
+    async_ss_hint_hits: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -581,6 +1012,12 @@ pub const RelayCore = struct {
     }
 
     pub fn deinit(self: *RelayCore) void {
+        if (comptime supports_handshake_pool) {
+            if (self.handshake_pool) |pool| {
+                pool.deinit(self.allocator);
+                self.handshake_pool = null;
+            }
+        }
         if (comptime builtin.target.os.tag == .linux) {
             if (self.batch_io) |io| {
                 self.allocator.destroy(io);
@@ -889,41 +1326,7 @@ pub const RelayCore = struct {
     }
 
     fn decryptInitiatorStaticCached(self: *const RelayCore, msg: *const Noise.HandshakeInitiation) !Noise.NoisePreamble {
-        var chaining_key = self.init_chaining_key;
-        var hash = self.init_hash;
-
-        // e: Extract ephemeral
-        const e = msg.ephemeral;
-        wg_crypto.mixHash(&hash, &e);
-        chaining_key = wg_crypto.kdf1(chaining_key, &e).ck;
-
-        // es: DH(our_static_private, initiator_ephemeral)
-        var dh_es = try std.crypto.dh.X25519.scalarmult(self.static_private, e);
-        defer std.crypto.secureZero(u8, &dh_es);
-        const ck_es = wg_crypto.kdf2(chaining_key, &dh_es);
-        chaining_key = ck_es.ck;
-        var key = ck_es.key;
-        defer std.crypto.secureZero(u8, &key);
-
-        // s: Decrypt initiator's static public key
-        var initiator_static: [32]u8 = undefined;
-        const nonce: [12]u8 = @splat(0);
-        ChaCha20Poly1305.decrypt(
-            &initiator_static,
-            msg.encrypted_static[0..32],
-            msg.encrypted_static[32..48].*,
-            &hash,
-            nonce,
-            key,
-        ) catch return error.DecryptionFailed;
-        wg_crypto.mixHash(&hash, &msg.encrypted_static);
-
-        return .{
-            .initiator_static = initiator_static,
-            .chaining_key = chaining_key,
-            .hash = hash,
-            .ephemeral = e,
-        };
+        return decryptInitiatorStaticFromState(self.static_private, self.init_chaining_key, self.init_hash, msg);
     }
 
     fn getOrComputePrecomputedSS(self: *const RelayCore, conn: *Conn) ![32]u8 {
@@ -942,21 +1345,31 @@ pub const RelayCore = struct {
         return computed;
     }
 
-    /// Answers a Noise initiation, proving the source endpoint for the
-    /// initiator's WireGuard key. Returns the response to send back, or null
-    /// when the packet is not a valid, fresh initiation for a claimed key.
-    pub fn handleInitiation(self: *RelayCore, packet: []const u8, src: messages.Endpoint, now_ns: i128) ?Noise.HandshakeResponse {
-        if (packet.len != @sizeOf(Noise.HandshakeInitiation)) return null;
-        if (std.mem.readInt(u32, packet[0..4], .little) != 1) return null;
-        var msg: Noise.HandshakeInitiation = undefined;
-        @memcpy(std.mem.asBytes(&msg), packet);
-        if (!self.verifyMac1Cached(&msg)) return null;
+    fn admitInitiation(
+        self: *RelayCore,
+        packet: []const u8,
+        src: messages.Endpoint,
+        now_ns: i128,
+        out_msg: *Noise.HandshakeInitiation,
+    ) bool {
+        if (packet.len != @sizeOf(Noise.HandshakeInitiation)) return false;
+        if (std.mem.readInt(u32, packet[0..4], .little) != 1) return false;
+        @memcpy(std.mem.asBytes(out_msg), packet);
+        if (!self.verifyMac1Cached(out_msg)) return false;
         if (!self.handshake_sources.allow(self.allocator, self.epCtx(), src, now_ns)) {
             self.stats.handshakes_refused += 1;
-            return null;
+            return false;
         }
+        return true;
+    }
 
-        const preamble = self.decryptInitiatorStaticCached(&msg) catch return null;
+    fn finishInitiationSync(
+        self: *RelayCore,
+        msg: *const Noise.HandshakeInitiation,
+        src: messages.Endpoint,
+        now_ns: i128,
+    ) ?Noise.HandshakeResponse {
+        const preamble = self.decryptInitiatorStaticCached(msg) catch return null;
         const i = self.by_wg.getContext(preamble.initiator_static, self.keyCtx()) orelse return null;
         const conn = &self.conns.items[i];
 
@@ -969,13 +1382,171 @@ pub const RelayCore = struct {
             .latest_timestamp = conn.latest_tai64n,
         };
         defer hs.deinit();
-        hs.consumeInitiationFast(&msg, preamble) catch return null;
+        hs.consumeInitiationFast(msg, preamble) catch return null;
         self.next_index +%= 1;
         const response = hs.createResponse(self.next_index) catch return null;
 
         conn.latest_tai64n = hs.latest_timestamp;
         self.prove(i, src, now_ns);
         return response;
+    }
+
+    /// Configures the local UDP wakeup endpoint used by the R-5 handshake pool
+    /// to wake the event loop when a worker finishes while the loop is polling.
+    /// Must be called before the first `submitInitiation` (lazily before spawn).
+    pub fn setWakeupTarget(self: *RelayCore, target: ?messages.Endpoint) void {
+        self.wake_target = target;
+    }
+
+    pub fn hasHandshakePool(self: *const RelayCore) bool {
+        if (comptime !supports_handshake_pool) return false;
+        return self.handshake_pool != null;
+    }
+
+    pub fn handshakeWorkerCount(self: *const RelayCore) usize {
+        if (comptime !supports_handshake_pool) return 0;
+        const pool = self.handshake_pool orelse return 0;
+        return pool.worker_count;
+    }
+
+    pub fn markMainActive(self: *RelayCore) void {
+        if (comptime !supports_handshake_pool) return;
+        const pool = self.handshake_pool orelse return;
+        pool.main_active.store(true, .seq_cst);
+    }
+
+    pub fn disarmAndMarkIdle(self: *RelayCore) void {
+        if (comptime !supports_handshake_pool) return;
+        const pool = self.handshake_pool orelse return;
+        pool.wakeup_pending.store(false, .seq_cst);
+        pool.main_active.store(false, .seq_cst);
+    }
+
+    pub fn hasCompletedInitiations(self: *const RelayCore) bool {
+        if (comptime !supports_handshake_pool) return false;
+        const pool = self.handshake_pool orelse return false;
+        return pool.hasCompleted();
+    }
+
+    fn ensureHandshakePool(self: *RelayCore) if (supports_handshake_pool) ?*HandshakePool else void {
+        if (comptime !supports_handshake_pool) return;
+        if (self.handshake_pool) |p| return p;
+        if (self.handshake_pool_attempted) return null;
+        self.handshake_pool_attempted = true;
+
+        const target_workers = resolvedHandshakeWorkers(self.config.handshake_workers);
+        if (target_workers == 0) return null;
+
+        const pool = self.allocator.create(HandshakePool) catch return null;
+        pool.initInPlace(
+            self.static_private,
+            self.static_public,
+            self.init_chaining_key,
+            self.init_hash,
+            self.wake_target,
+        );
+        // ensureHandshakePool runs on the main thread during active packet
+        // processing; mark active before spawning so the first completion does
+        // not emit a redundant self-wakeup while the batch is still draining.
+        pool.main_active.store(true, .seq_cst);
+        if (pool.spawnWorkers(target_workers) == 0) {
+            pool.deinit(self.allocator);
+            return null;
+        }
+        self.handshake_pool = pool;
+        return pool;
+    }
+
+    /// Validates MAC1 and rate limits on the main thread, then offloads Noise IK
+    /// X25519 crypto to the bounded worker pool (or runs synchronously when
+    /// single-core / disabled). Never blocks and never allocates on queue full.
+    pub fn submitInitiation(self: *RelayCore, packet: []const u8, src: messages.Endpoint, now_ns: i128) SubmitOutcome {
+        var msg: Noise.HandshakeInitiation = undefined;
+        if (!self.admitInitiation(packet, src, now_ns, &msg)) return .rejected;
+
+        if (comptime supports_handshake_pool) {
+            if (self.ensureHandshakePool()) |pool| {
+                self.next_index +%= 1;
+                var job = HandshakePool.Job{
+                    .msg = msg,
+                    .src = src,
+                    .now_ns = now_ns,
+                    .sender_index = self.next_index,
+                    .has_hint = false,
+                    .hint_wg = std.mem.zeroes([32]u8),
+                    .hint_ss = std.mem.zeroes([32]u8),
+                };
+                defer std.crypto.secureZero(u8, &job.hint_ss);
+                if (self.by_endpoint.getContext(EndpointKey.of(src), self.epCtx())) |ci| {
+                    const conn = &self.conns.items[ci];
+                    if (conn.precomputed_ss) |ss| {
+                        job.has_hint = true;
+                        job.hint_wg = conn.wg;
+                        job.hint_ss = ss;
+                        self.async_ss_hint_hits += 1;
+                    }
+                }
+                if (pool.tryEnqueue(&job)) {
+                    self.async_enqueued += 1;
+                    return .queued;
+                }
+                self.async_queue_full_drops += 1;
+                self.stats.handshakes_refused += 1;
+                self.stats.dropped[@backingInt(DropReason.overloaded)] += 1;
+                return .rejected;
+            }
+        }
+
+        if (self.finishInitiationSync(&msg, src, now_ns)) |response| {
+            return .{ .immediate = response };
+        }
+        return .rejected;
+    }
+
+    /// Drains completed worker handshakes on the main thread, enforcing claimed-key
+    /// lookup and monotonic TAI64N anti-replay before committing endpoint proof.
+    /// Returns the number of verified responses written to `out`.
+    pub fn drainInitiationResults(self: *RelayCore, now_ns: i128, out: []CompletedResponse) usize {
+        if (comptime !supports_handshake_pool) return 0;
+        const pool = self.handshake_pool orelse return 0;
+        var count: usize = 0;
+        var res: HandshakePool.Result = undefined;
+        while (count < out.len and pool.tryPopResult(&res)) {
+            if (self.commitInitiationResult(&res, now_ns)) |completed| {
+                out[count] = completed;
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    fn commitInitiationResult(
+        self: *RelayCore,
+        res: *HandshakePool.Result,
+        now_ns: i128,
+    ) ?CompletedResponse {
+        defer std.crypto.secureZero(u8, &res.precomputed_ss);
+        const i = self.by_wg.getContext(res.initiator_static, self.keyCtx()) orelse return null;
+        const conn = &self.conns.items[i];
+        if (std.mem.order(u8, &res.timestamp, &conn.latest_tai64n) != .gt) return null;
+        if (conn.precomputed_ss == null) {
+            conn.precomputed_ss = res.precomputed_ss;
+        }
+        conn.latest_tai64n = res.timestamp;
+        self.prove(i, res.src, @max(res.now_ns, now_ns));
+        return .{
+            .response = res.response,
+            .src = res.src,
+        };
+    }
+
+    /// Answers a Noise initiation synchronously, proving the source endpoint for
+    /// the initiator's WireGuard key. Returns the response to send back, or null
+    /// when the packet is not a valid, fresh initiation for a claimed key.
+    pub fn handleInitiation(self: *RelayCore, packet: []const u8, src: messages.Endpoint, now_ns: i128) ?Noise.HandshakeResponse {
+        var msg: Noise.HandshakeInitiation = undefined;
+        if (!self.admitInitiation(packet, src, now_ns, &msg)) return null;
+        return self.finishInitiationSync(&msg, src, now_ns);
     }
 
     /// Marks a WireGuard key proven at an endpoint after a handshake another
@@ -2041,4 +2612,164 @@ test "P0-9 forged non-delegated cert copy cannot strip cert_issuer_pubkey or byp
     var carol_wire: [messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
     carol_cert.serialize(&carol_wire);
     try testing.expect(!core.claim(.{ .identity = carol.identity, .org_cert = &carol_wire }, 3));
+}
+
+fn drainAllForTest(core: *RelayCore, expected: usize, now_ns: i128, out: []CompletedResponse) usize {
+    var total: usize = 0;
+    for (0..500) |_| {
+        if (total >= expected) break;
+        const n = core.drainInitiationResults(now_ns, out[total..]);
+        total += n;
+        if (total >= expected) break;
+        std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
+    }
+    return total;
+}
+
+test "R-5: parallel Noise worker pool completes handshakes, caches precomputed_ss, rejects replays, and shuts down cleanly" {
+    if (comptime !supports_handshake_pool) return;
+    var relay = try TestRelay.init();
+    var config = smallConfig();
+    config.handshake_workers = 4;
+    config.handshake_pps = 10_000;
+    config.handshake_burst = 100;
+    var core = try relay.core(config);
+    defer core.deinit();
+
+    const N = 16;
+    var clients: [N]TestClient = undefined;
+    var handshakes: [N]Noise.Handshake = undefined;
+    var first_inits: [N][@sizeOf(Noise.HandshakeInitiation)]u8 = undefined;
+    for (0..N) |i| {
+        clients[i] = try TestClient.init(@intCast(i + 1));
+        try testing.expect(core.claim(clients[i].claimInput(), 0));
+        handshakes[i] = try Noise.Handshake.init(clients[i].wg_private, clients[i].wg_public, relay.public);
+        var eph: [32]u8 = undefined;
+        zio().random(&eph);
+        var ts = std.mem.zeroes([12]u8);
+        std.mem.writeInt(u64, ts[0..8], 0x4000000000000001 + @as(u64, @intCast(i)), .big);
+        const msg = try handshakes[i].createInitiationWithEntropy(@intCast(100 + i), eph, ts);
+        first_inits[i] = std.mem.toBytes(msg);
+        const outcome = core.submitInitiation(&first_inits[i], addr(@intCast(i + 1), 4000), 10);
+        try testing.expectEqual(SubmitOutcome.queued, outcome);
+    }
+    defer for (&handshakes) |*hs| hs.deinit();
+
+    try testing.expectEqual(@as(usize, 4), core.handshakeWorkerCount());
+    try testing.expectEqual(@as(u64, N), core.async_enqueued);
+
+    var responses: [N]CompletedResponse = undefined;
+    const got = drainAllForTest(&core, N, 20, &responses);
+    try testing.expectEqual(@as(usize, N), got);
+    try testing.expectEqual(@as(u32, N), core.provenCount());
+
+    // Every response must complete the corresponding client's Noise IK session.
+    for (responses[0..got]) |*item| {
+        const recv_idx = std.mem.readInt(u32, std.mem.asBytes(&item.response)[8..12], .little);
+        const idx = recv_idx - 100;
+        try handshakes[idx].consumeResponse(&item.response);
+        try testing.expect(core.connOf(clients[idx].wg_public).?.precomputed_ss != null);
+    }
+
+    // Re-proof from proven endpoint reuses cached precomputed_ss hint on worker.
+    var hs_reproof = try Noise.Handshake.init(clients[0].wg_private, clients[0].wg_public, relay.public);
+    defer hs_reproof.deinit();
+    var eph_r: [32]u8 = undefined;
+    zio().random(&eph_r);
+    var ts_r = std.mem.zeroes([12]u8);
+    std.mem.writeInt(u64, ts_r[0..8], 0x4000000000000100, .big);
+    const reproof_msg = try hs_reproof.createInitiationWithEntropy(999, eph_r, ts_r);
+    try testing.expectEqual(SubmitOutcome.queued, core.submitInitiation(std.mem.asBytes(&reproof_msg), addr(1, 4000), 30));
+    try testing.expectEqual(@as(u64, 1), core.async_ss_hint_hits);
+    var single: [1]CompletedResponse = undefined;
+    try testing.expectEqual(@as(usize, 1), drainAllForTest(&core, 1, 40, &single));
+    try hs_reproof.consumeResponse(&single[0].response);
+
+    // Replaying an earlier initiation from an attacker address must NEVER commit or move proof.
+    try testing.expectEqual(SubmitOutcome.queued, core.submitInitiation(&first_inits[0], addr(99, 5555), 50));
+    // Give workers time to process and ensure commitInitiationResult rejects the stale TAI64N.
+    std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(30 * std.time.ns_per_ms), .awake) catch {};
+    try testing.expectEqual(@as(usize, 0), core.drainInitiationResults(60, &single));
+    try testing.expect(core.endpointOf(clients[0].identity).?.eql(addr(1, 4000)));
+}
+
+test "R-5: bad MAC1, malformed packets, and rate-limited floods are rejected BEFORE enqueue" {
+    if (comptime !supports_handshake_pool) return;
+    var relay = try TestRelay.init();
+    var config = smallConfig();
+    config.handshake_workers = 2;
+    config.handshakes_per_source_per_s = 1;
+    config.handshake_source_burst = 2;
+    var core = try relay.core(config);
+    defer core.deinit();
+
+    var client = try TestClient.init(7);
+    try testing.expect(core.claim(client.claimInput(), 0));
+
+    // Malformed length and wrong type never enqueue or spawn workers.
+    var short_pkt: [32]u8 = @splat(0);
+    std.mem.writeInt(u32, short_pkt[0..4], 1, .little);
+    try testing.expectEqual(SubmitOutcome.rejected, core.submitInitiation(&short_pkt, addr(7, 4000), 0));
+
+    var wrong_type: [@sizeOf(Noise.HandshakeInitiation)]u8 = @splat(0);
+    std.mem.writeInt(u32, wrong_type[0..4], 2, .little);
+    try testing.expectEqual(SubmitOutcome.rejected, core.submitInitiation(&wrong_type, addr(7, 4000), 0));
+
+    // Bad MAC1 (corrupted last byte of mac1) rejected BEFORE rate limiter and BEFORE enqueue.
+    var bad_mac1 = try client.initiation(relay.public);
+    bad_mac1[116] ^= 0xFF;
+    for (0..20) |_| {
+        try testing.expectEqual(SubmitOutcome.rejected, core.submitInitiation(&bad_mac1, addr(7, 4000), 0));
+    }
+    try testing.expectEqual(@as(u64, 0), core.async_enqueued);
+    try testing.expectEqual(@as(u64, 0), core.stats.handshakes_refused);
+    try testing.expect(!core.hasHandshakePool());
+
+    // Valid MAC1 obeys per-source burst (2), rejecting flood attempts BEFORE enqueue.
+    for (0..2) |_| {
+        const pkt = try client.initiation(relay.public);
+        try testing.expectEqual(SubmitOutcome.queued, core.submitInitiation(&pkt, addr(7, 4000), 0));
+    }
+    for (0..10) |_| {
+        const pkt = try client.initiation(relay.public);
+        try testing.expectEqual(SubmitOutcome.rejected, core.submitInitiation(&pkt, addr(7, 4000), 0));
+    }
+    try testing.expectEqual(@as(u64, 2), core.async_enqueued);
+    try testing.expectEqual(@as(u64, 10), core.stats.handshakes_refused);
+}
+
+test "R-5: bounded job queue drops cleanly when full without blocking or leaking" {
+    if (comptime !supports_handshake_pool) return;
+    var relay = try TestRelay.init();
+    var config = smallConfig();
+    config.handshake_workers = 2;
+    config.handshakes_per_source_per_s = 100_000;
+    config.handshake_source_burst = 10_000;
+    config.handshake_pps = 100_000;
+    config.handshake_burst = 10_000;
+    var core = try relay.core(config);
+    defer core.deinit();
+
+    // Allocate a dormant pool (0 active worker threads) to fill all 512 slots deterministically.
+    core.handshake_pool_attempted = true;
+    const pool = try testing.allocator.create(HandshakePool);
+    pool.initInPlace(core.static_private, core.static_public, core.init_chaining_key, core.init_hash, null);
+    core.handshake_pool = pool;
+
+    var client = try TestClient.init(9);
+    try testing.expect(core.claim(client.claimInput(), 0));
+    const valid_init = try client.initiation(relay.public);
+
+    for (0..HANDSHAKE_JOB_QUEUE_SIZE) |_| {
+        try testing.expectEqual(SubmitOutcome.queued, core.submitInitiation(&valid_init, addr(9, 4000), 0));
+    }
+    try testing.expectEqual(@as(u64, HANDSHAKE_JOB_QUEUE_SIZE), core.async_enqueued);
+    try testing.expectEqual(@as(u64, 0), core.async_queue_full_drops);
+
+    for (0..10) |_| {
+        try testing.expectEqual(SubmitOutcome.rejected, core.submitInitiation(&valid_init, addr(9, 4000), 0));
+    }
+    try testing.expectEqual(@as(u64, 10), core.async_queue_full_drops);
+    try testing.expectEqual(@as(u64, 10), core.stats.handshakes_refused);
+    try testing.expectEqual(@as(u64, 10), core.stats.droppedFor(.overloaded));
 }

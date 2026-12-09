@@ -70,6 +70,7 @@ const usage =
     \\  --no-delivery-status      Do not tell senders why a frame was not forwarded
     \\  --reply-pps <n>           Answers to pings per second (default 5000)
     \\  --gossip-port <port>      Override gossip/listen UDP port (default 51821)
+    \\  --encrypt-workers <n|auto> Parallel TX encrypt workers on Linux (default: auto, 0 = serial)
     \\  --control-path <path>     Override control socket path for this daemon
     \\  -h, --help               Show this help
     \\
@@ -1010,7 +1011,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
     var use_kernel_wg: bool = false;
     var dns_domain: []const u8 = "";
     var use_mdns: bool = false;
-    var encrypt_workers: usize = 0; // 0 = auto (CPU count)
+    var encrypt_workers: ?usize = null; // null = auto (multi-core pipeline, 1-core serial)
     var open_mode: bool = false; // --open: skip trust, accept any peer
     var gossip_only: bool = false; // --gossip-only/--no-tun: seed/rendezvous mode
     var relay_flags = RelayFlags{};
@@ -1058,7 +1059,13 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
                 use_mdns = true;
             } else if (std.mem.eql(u8, extra_args[i], "--encrypt-workers") and i + 1 < extra_args.len) {
                 i += 1;
-                encrypt_workers = std.fmt.parseInt(usize, extra_args[i], 10) catch 0;
+                if (std.mem.eql(u8, extra_args[i], "auto")) {
+                    encrypt_workers = null;
+                } else if (std.fmt.parseInt(usize, extra_args[i], 10)) |n| {
+                    encrypt_workers = n;
+                } else |_| {
+                    try writeFormatted(stderr, "warning: ignoring invalid --encrypt-workers value '{s}'\n", .{extra_args[i]});
+                }
             } else if (std.mem.eql(u8, extra_args[i], "--open")) {
                 open_mode = true;
             } else if (std.mem.eql(u8, extra_args[i], "--gossip-only") or std.mem.eql(u8, extra_args[i], "--no-tun")) {
@@ -2512,15 +2519,58 @@ const MAX_WORKERS: usize = 8;
 const MAX_RX_WORKERS: usize = 8; // Parallel UDP RX + decrypt workers
 const MAX_ENCRYPT_WORKERS: usize = 16;
 
+/// Max packets in an idle partial TUN batch eligible for inline TX encryption
+/// directly on the TUN reader thread (W4-DP2 low-PPS ping latency recovery).
+/// Avoids waking a sleeping crypto worker thread over a futex for 1–2 interactive
+/// packets when `peer.tx_ring` is empty and uncontended, while bulk bursts still
+/// dispatch straight to parallel crypto workers.
+const INLINE_TX_MAX_PACKETS: u16 = 2;
+
+/// Resolve the number of Linux userspace parallel TX encrypt workers (W4-DP2).
+/// - Explicit `--encrypt-workers <n>` is honored verbatim (clamped to MAX_ENCRYPT_WORKERS;
+///   explicit `0` selects legacy serial mode).
+/// - When omitted (`null`), multi-core hosts auto-select `min(4, max(2, cpu_count / 2))`
+///   and single-core hosts stay in serial mode (`0`) to avoid extra threads/pool overhead.
+fn resolveEncryptWorkers(explicit: ?usize, cpu_count: usize) usize {
+    if (explicit) |n| return @min(n, MAX_ENCRYPT_WORKERS);
+    if (cpu_count <= 1) return 0;
+    return @min(@as(usize, 4), @max(@as(usize, 2), cpu_count / 2));
+}
+
+/// Send one encrypted UDP datagram non-blockingly on `udp_fd` (Linux inline fast path).
+inline fn sendDirectUdpDatagram(
+    udp_fd: posix.fd_t,
+    data: []const u8,
+    dest_addr: [4]u8,
+    dest_port: u16,
+) void {
+    var addr = posix.sockaddr.in{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, dest_port),
+        .addr = @bitCast(dest_addr),
+        .zero = @splat(0),
+    };
+    _ = linux.sendto(
+        udp_fd,
+        data.ptr,
+        data.len,
+        linux.MSG.DONTWAIT,
+        @ptrCast(&addr),
+        @sizeOf(posix.sockaddr.in),
+    );
+}
+
 // ── Zero-copy parallel encryption pipeline ──────────────────────────────
 
 /// Stage 1: TUN reader pipeline — reads from TUN, builds PacketBatches per-peer,
 /// assigns nonces in bulk, pushes batch indices to CryptoQueue + PeerTxRing.
-/// Does NOT encrypt — leaves that to the crypto workers.
+/// For tiny idle partial batches (<= INLINE_TX_MAX_PACKETS) with an empty,
+/// uncontended PeerTxRing, encrypts & sends inline to eliminate futex wakeup latency.
 fn tunReaderPipeline(
     running: *const std.atomic.Value(bool),
     wg_dev: *lib.wireguard.Device.WgDevice,
     tun_fd: posix.fd_t,
+    udp_fd: posix.fd_t,
     vnet_hdr: bool,
     pool: *lib.net.Pipeline.DataPlanePool,
     crypto_q: *lib.net.Pipeline.CryptoQueue,
@@ -2537,13 +2587,6 @@ fn tunReaderPipeline(
     const BUF_CACHE_SIZE: usize = 128;
     var buf_cache: [BUF_CACHE_SIZE]u16 = undefined;
     var buf_cache_count: usize = 0;
-
-    // GSO segment buffers
-    var seg_bufs: [64][1500]u8 = undefined;
-    var seg_slices: [64][]u8 = undefined;
-    for (0..64) |i| {
-        seg_slices[i] = &seg_bufs[i];
-    }
 
     while (running.load(.acquire)) {
         var fds = [_]posix.pollfd{
@@ -2636,7 +2679,7 @@ fn tunReaderPipeline(
                         batch.count += 1;
 
                         if (batch.count >= Pipeline.BATCH_SIZE) {
-                            dispatchBatch(wg_dev, pool, crypto_q, @intCast(peer_slot), batch_idx);
+                            dispatchBatch(wg_dev, pool, crypto_q, udp_fd, @intCast(peer_slot), batch_idx, false);
                             local_batches[peer_slot] = pool.allocBatch();
                         }
                     }
@@ -2644,19 +2687,19 @@ fn tunReaderPipeline(
                     if (ip_data.len < 20) continue;
                     const mutable_data = tun_buf[Offload.VNET_HDR_LEN..n];
                     Offload.completeChecksum(vhdr.*, mutable_data);
-                    stageSegment(wg_dev, pool, crypto_q, mutable_data, &local_batches, &touched_peers, &buf_cache, &buf_cache_count);
+                    stageSegment(wg_dev, pool, crypto_q, udp_fd, mutable_data, &local_batches, &touched_peers, &buf_cache, &buf_cache_count);
                 }
             } else {
                 if (n < 20) continue;
-                stageSegment(wg_dev, pool, crypto_q, tun_buf[0..n], &local_batches, &touched_peers, &buf_cache, &buf_cache_count);
+                stageSegment(wg_dev, pool, crypto_q, udp_fd, tun_buf[0..n], &local_batches, &touched_peers, &buf_cache, &buf_cache_count);
             }
         }
 
-        // Flush partial batches for all touched peers (bound latency)
+        // Flush partial batches for all touched peers (bound latency; allow inline TX for 1–2 pkt interactive bursts)
         for (0..MAX_PEERS) |slot| {
             if (touched_peers[slot]) {
                 if (local_batches[slot]) |batch_idx| {
-                    dispatchBatch(wg_dev, pool, crypto_q, @intCast(slot), batch_idx);
+                    dispatchBatch(wg_dev, pool, crypto_q, udp_fd, @intCast(slot), batch_idx, true);
                     local_batches[slot] = null;
                 }
             }
@@ -2672,6 +2715,7 @@ fn tunReaderIoUring(
     running: *const std.atomic.Value(bool),
     wg_dev: *lib.wireguard.Device.WgDevice,
     tun_fd: posix.fd_t,
+    udp_fd: posix.fd_t,
     vnet_hdr: bool,
     pool: *lib.net.Pipeline.DataPlanePool,
     crypto_q: *lib.net.Pipeline.CryptoQueue,
@@ -2684,7 +2728,7 @@ fn tunReaderIoUring(
     // Initialize io_uring reader — if this fails, fall back to poll+read
     var reader = IoUringReader.init(tun_fd) catch {
         // Fallback to legacy poll+read path
-        tunReaderPipeline(running, wg_dev, tun_fd, vnet_hdr, pool, crypto_q);
+        tunReaderPipeline(running, wg_dev, tun_fd, udp_fd, vnet_hdr, pool, crypto_q);
         return;
     };
     defer reader.deinit();
@@ -2801,7 +2845,7 @@ fn tunReaderIoUring(
                         batch.count += 1;
 
                         if (batch.count >= Pipeline.BATCH_SIZE) {
-                            dispatchBatch(wg_dev, pool, crypto_q, @intCast(peer_slot), batch_idx);
+                            dispatchBatch(wg_dev, pool, crypto_q, udp_fd, @intCast(peer_slot), batch_idx, false);
                             local_batches[peer_slot] = pool.allocBatch();
                         }
                     }
@@ -2816,14 +2860,14 @@ fn tunReaderIoUring(
                     const pkt_len = ip_data.len;
                     @memcpy(mutable_buf[0..pkt_len], ip_data);
                     Offload.completeChecksum(vhdr.*, mutable_buf[0..pkt_len]);
-                    stageSegment(wg_dev, pool, crypto_q, mutable_buf[0..pkt_len], &local_batches, &touched_peers, &buf_cache, &buf_cache_count);
+                    stageSegment(wg_dev, pool, crypto_q, udp_fd, mutable_buf[0..pkt_len], &local_batches, &touched_peers, &buf_cache, &buf_cache_count);
                 }
             } else {
                 if (n < 20) {
                     reader.resubmit(slot, tun_fd) catch {};
                     continue;
                 }
-                stageSegment(wg_dev, pool, crypto_q, data[0..n], &local_batches, &touched_peers, &buf_cache, &buf_cache_count);
+                stageSegment(wg_dev, pool, crypto_q, udp_fd, data[0..n], &local_batches, &touched_peers, &buf_cache, &buf_cache_count);
             }
 
             // Resubmit read SQE for this slot
@@ -2834,7 +2878,7 @@ fn tunReaderIoUring(
         for (0..MAX_PEERS) |slot_idx| {
             if (touched_peers[slot_idx]) {
                 if (local_batches[slot_idx]) |batch_idx| {
-                    dispatchBatch(wg_dev, pool, crypto_q, @intCast(slot_idx), batch_idx);
+                    dispatchBatch(wg_dev, pool, crypto_q, udp_fd, @intCast(slot_idx), batch_idx, true);
                     local_batches[slot_idx] = null;
                 }
             }
@@ -2871,6 +2915,7 @@ fn stageSegment(
     wg_dev: *lib.wireguard.Device.WgDevice,
     pool: *lib.net.Pipeline.DataPlanePool,
     crypto_q: *lib.net.Pipeline.CryptoQueue,
+    udp_fd: posix.fd_t,
     ip_packet: []const u8,
     local_batches: *[lib.wireguard.Device.MAX_PEERS]?u16,
     touched_peers: *[lib.wireguard.Device.MAX_PEERS]bool,
@@ -2916,18 +2961,47 @@ fn stageSegment(
 
     // If batch is full, dispatch immediately
     if (batch.count >= Pipeline.BATCH_SIZE) {
-        dispatchBatch(wg_dev, pool, crypto_q, @intCast(peer_slot), batch_idx);
+        dispatchBatch(wg_dev, pool, crypto_q, udp_fd, @intCast(peer_slot), batch_idx, false);
         local_batches[peer_slot] = null;
     }
 }
 
+/// Drain Ready batches from `peer.tx_ring` while closing the post-unlock
+/// missed-flush race (if another worker marked the head batch Ready right
+/// before we released `send_lock`, re-acquire once and flush it).
+/// Never reads non-atomic `PeerTxRing.ring[]` or `.monotonic` `isEmpty()`
+/// outside `send_lock`: `blocked_head` is captured while holding `send_lock`
+/// and post-unlock re-checks only inspect atomic `.state` / `head` / `tail`.
+fn drainPeerTxRingOpportunistic(
+    peer: *lib.wireguard.Device.WgPeer,
+    pool: *lib.net.Pipeline.DataPlanePool,
+    udp_fd: posix.fd_t,
+) void {
+    const Pipeline = lib.net.Pipeline;
+    while (peer.tx_ring.send_lock.tryLock()) {
+        const blocked_head = flushPeerTxRing(peer, pool, udp_fd);
+        peer.tx_ring.send_lock.unlock(zio());
+        if (blocked_head) |head_idx| {
+            if (pool.batches[head_idx].state.load(.acquire) != @backingInt(Pipeline.BatchState.Ready)) break;
+        } else {
+            if (peer.tx_ring.head.load(.acquire) == peer.tx_ring.tail.load(.acquire)) break;
+        }
+    }
+}
+
 /// Dispatch a complete batch: assign nonces, push to CryptoQueue + PeerTxRing.
+/// When `allow_inline` is true and the batch is tiny (<= INLINE_TX_MAX_PACKETS)
+/// on an idle, empty `peer.tx_ring`, encrypts & sends directly on the calling
+/// thread while holding `send_lock` (preserving strict nonce order on the wire
+/// while avoiding a cross-core futex wake to a sleeping crypto worker).
 fn dispatchBatch(
     wg_dev: *lib.wireguard.Device.WgDevice,
     pool: *lib.net.Pipeline.DataPlanePool,
     crypto_q: *lib.net.Pipeline.CryptoQueue,
+    udp_fd: posix.fd_t,
     peer_slot: u16,
     batch_idx: u16,
+    allow_inline: bool,
 ) void {
     const Pipeline = lib.net.Pipeline;
     var batch = &pool.batches[batch_idx];
@@ -2951,6 +3025,42 @@ fn dispatchBatch(
 
     // 1. Lock per-peer push_lock briefly for bounded ring check + nonce assignment
     peer.tx_ring.push_lock.lockUncancelable(zio());
+
+    // Low-PPS inline fast path (W4-DP2): holding push_lock + send_lock on an
+    // empty ring proves zero earlier batches are in flight. We reserve nonces
+    // first, release push_lock immediately so parallel readers stay unblocked,
+    // encrypt + send directly under send_lock (preventing any newer batch from
+    // overtaking us), and flush any batch that became Ready meanwhile.
+    if (allow_inline and batch.count > 0 and batch.count <= INLINE_TX_MAX_PACKETS) {
+        if (peer.tx_ring.send_lock.tryLock()) {
+            if (peer.tx_ring.isEmpty()) {
+                const start_nonce = tun.send_counter.reserve(batch.count);
+                peer.tx_ring.push_lock.unlock(zio());
+
+                const now_ns = nowAwakeNs();
+                for (0..batch.count) |i| {
+                    var pkt = &pool.buffers[batch.buf_indices[i]];
+                    if (tun.encryptPreassignedWithTime(&pkt.data, batch.lengths[i], start_nonce + i, now_ns)) |enc_len| {
+                        sendDirectUdpDatagram(udp_fd, pkt.data[0..enc_len], peer.endpoint_addr, peer.endpoint_port);
+                    }
+                }
+                pool.freeBuffers(batch.buf_indices[0..batch.count]);
+                pool.freeBatch(batch_idx);
+
+                const blocked_head: ?u16 = if (!peer.tx_ring.isEmpty()) flushPeerTxRing(peer, pool, udp_fd) else null;
+                peer.tx_ring.send_lock.unlock(zio());
+                if (blocked_head) |head_idx| {
+                    if (pool.batches[head_idx].state.load(.acquire) == @backingInt(Pipeline.BatchState.Ready)) {
+                        drainPeerTxRingOpportunistic(peer, pool, udp_fd);
+                    }
+                } else if (peer.tx_ring.head.load(.acquire) != peer.tx_ring.tail.load(.acquire)) {
+                    drainPeerTxRingOpportunistic(peer, pool, udp_fd);
+                }
+                return;
+            }
+            peer.tx_ring.send_lock.unlock(zio());
+        }
+    }
 
     // Reject before reserving nonces if the peer's TxRing is full (no overwrite/leak)
     if (peer.tx_ring.isFull()) {
@@ -3029,22 +3139,23 @@ fn cryptoWorkerPipeline(
         // STAGE 3: Opportunistic Tx flush
         // If another crypto worker is already sending for this peer, tryLock fails
         // and we safely go back to encrypting. They will drain our Ready batch.
-        if (!peer.tx_ring.send_lock.tryLock()) continue;
-        defer peer.tx_ring.send_lock.unlock(zio());
-
-        flushPeerTxRing(peer, pool, udp_fd);
+        drainPeerTxRingOpportunistic(peer, pool, udp_fd);
     }
 }
 
 /// Drain all Ready batches from a peer's TxRing in strict nonce order.
 /// Called while holding peer.tx_ring.send_lock.
+/// Returns the head batch index if draining stopped on a non-Ready batch
+/// (captured while holding `send_lock` so callers can re-check its atomic
+/// `.state` post-unlock without reading `ring[]` locklessly), or `null` if
+/// the ring drained empty.
 /// Uses zero-copy GSO (iovec into pool buffers) with flush-and-continue;
 /// falls back to sendmmsg only if the kernel rejects GSO.
 fn flushPeerTxRing(
     peer: *lib.wireguard.Device.WgPeer,
     pool: *lib.net.Pipeline.DataPlanePool,
     udp_fd: posix.fd_t,
-) void {
+) ?u16 {
     const Pipeline = lib.net.Pipeline;
     const BatchUdp = lib.net.BatchUdp;
 
@@ -3074,13 +3185,17 @@ fn flushPeerTxRing(
     var gso_tx = BatchUdp.ZeroCopyGSOSender{};
     // Sendmmsg fallback — only used if GSO fails
     var mmsg_tx = BatchUdp.BatchSender{};
+    var blocked_head: ?u16 = null;
 
     while (!peer.tx_ring.isEmpty()) {
         const head_idx = peer.tx_ring.peekHead();
         var head_batch = &pool.batches[head_idx];
 
         // Strict ROB: if next sequential batch isn't Ready, stop!
-        if (head_batch.state.load(.acquire) != @backingInt(Pipeline.BatchState.Ready)) break;
+        if (head_batch.state.load(.acquire) != @backingInt(Pipeline.BatchState.Ready)) {
+            blocked_head = head_idx;
+            break;
+        }
 
         var fallback_start: usize = 0;
         var gso_ok = GsoState.available.load(.acquire);
@@ -3162,6 +3277,7 @@ fn flushPeerTxRing(
     if (mmsg_tx.count > 0) {
         _ = mmsg_tx.flush(udp_fd);
     }
+    return blocked_head;
 }
 
 /// Legacy data-plane worker: reads TUN, encrypts, sends UDP (serial).
@@ -4091,10 +4207,19 @@ fn processGroDatagram(
         const first_pkt = data[offset..][0..pkt_len];
 
         // Fast path: WireGuard Type 4 transport packet batch under ONE shared wg_dev.lock
+        // and ONE post-AEAD replay_lock per contiguous same-tunnel run (DP-2 + W4-DP3).
         if (first_pkt.len >= 32 and std.mem.readInt(u32, first_pkt[0..4], .little) == 4) {
             if (n_decrypted.* >= decrypt_storage.len) {
                 flushDecryptedToTun(tun_dev, decrypt_storage, decrypt_lens, n_decrypted);
             }
+
+            const StagedPkt = struct {
+                counter: u64,
+                len: u16,
+                storage_idx: u16, // sentinel 0xFFFF if keepalive / source-spoofed / filtered
+                can_promote: bool,
+            };
+            const MAX_REPLAY_RUN: usize = 64;
 
             var n_promotions: usize = 0;
             var need_fallback = false;
@@ -4103,42 +4228,121 @@ fn processGroDatagram(
                 defer wg_dev.lock.unlockShared(zio());
 
                 while (offset < total_bytes and n_decrypted.* < decrypt_storage.len) {
-                    const rem = total_bytes - offset;
-                    const len = @min(seg_size, rem);
-                    const pkt = data[offset..][0..len];
+                    const rem0 = total_bytes - offset;
+                    const len0 = @min(seg_size, rem0);
+                    const pkt0 = data[offset..][0..len0];
 
-                    if (pkt.len < 32 or std.mem.readInt(u32, pkt[0..4], .little) != 4) {
+                    if (pkt0.len < 32 or std.mem.readInt(u32, pkt0[0..4], .little) != 4) {
                         need_fallback = true;
                         break;
                     }
 
-                    if (wg_dev.decryptTransportLocked(pkt, &decrypt_storage[n_decrypted.*], batch_now_ns)) |res| {
-                        // Track responder `next_tunnel` confirmation before skipping
-                        // 0-byte keepalives so WireGuard §6.2 keepalive packets promote.
-                        if (res.promote_index != 0) {
+                    const run_recv_idx = std.mem.readInt(u32, pkt0[4..8], .little);
+                    const resolved = wg_dev.resolveTransportTunnelLocked(run_recv_idx) catch {
+                        offset += len0;
+                        continue;
+                    };
+
+                    var staged: [MAX_REPLAY_RUN]StagedPkt = undefined;
+                    var n_staged: usize = 0;
+                    const base_slot = n_decrypted.*;
+                    var next_slot = base_slot;
+
+                    // Stage 1: AEAD authenticate + decrypt contiguous same-recv_idx segments
+                    // without acquiring replay_lock (W1: invalid-MAC packets never enter `staged`).
+                    while (offset < total_bytes and next_slot < decrypt_storage.len and n_staged < MAX_REPLAY_RUN) {
+                        const rem = total_bytes - offset;
+                        const len = @min(seg_size, rem);
+                        const pkt = data[offset..][0..len];
+
+                        if (pkt.len < 32 or std.mem.readInt(u32, pkt[0..4], .little) != 4) {
+                            need_fallback = true;
+                            break;
+                        }
+                        if (std.mem.readInt(u32, pkt[4..8], .little) != run_recv_idx) {
+                            break;
+                        }
+                        offset += len;
+
+                        const dec = resolved.tun.decryptWithoutReplayLock(pkt, &decrypt_storage[next_slot], batch_now_ns) catch continue;
+                        const source_ok = lib.wireguard.Device.WgDevice.innerSourceAllowedForPeer(
+                            resolved.peer,
+                            decrypt_storage[next_slot][0..dec.len],
+                        );
+                        const keep_for_tun = dec.len > 0 and source_ok and
+                            serviceFilterAllowsPacket(
+                                service_filter,
+                                swim.membership,
+                                resolved.peer.identity_key,
+                                decrypt_storage[next_slot][0..dec.len],
+                            );
+
+                        if (keep_for_tun) {
+                            staged[n_staged] = .{
+                                .counter = dec.counter,
+                                .len = @intCast(dec.len),
+                                .storage_idx = @intCast(next_slot),
+                                .can_promote = true,
+                            };
+                            next_slot += 1;
+                        } else {
+                            staged[n_staged] = .{
+                                .counter = dec.counter,
+                                .len = 0,
+                                .storage_idx = 0xFFFF,
+                                .can_promote = source_ok,
+                            };
+                        }
+                        n_staged += 1;
+                    }
+
+                    // Stage 2: Commit all AEAD-authenticated counters under ONE replay_lock.
+                    if (n_staged > 0) {
+                        var write_slot = base_slot;
+                        var any_accepted = false;
+                        var should_promote = false;
+                        {
+                            resolved.tun.replay_lock.lockUncancelable(zio());
+                            defer resolved.tun.replay_lock.unlock(zio());
+
+                            for (staged[0..n_staged]) |s| {
+                                if (!resolved.tun.commitReplayLocked(s.counter)) continue;
+                                any_accepted = true;
+                                if (resolved.matched_next and s.can_promote) {
+                                    should_promote = true;
+                                }
+                                if (s.storage_idx != 0xFFFF) {
+                                    const src_slot: usize = s.storage_idx;
+                                    if (write_slot != src_slot) {
+                                        @memcpy(decrypt_storage[write_slot][0..s.len], decrypt_storage[src_slot][0..s.len]);
+                                    }
+                                    decrypt_lens[write_slot] = s.len;
+                                    write_slot += 1;
+                                }
+                            }
+                        }
+
+                        if (any_accepted) {
+                            resolved.tun.touchRecv(batch_now_ns);
+                        }
+                        n_decrypted.* = write_slot;
+
+                        if (should_promote) {
                             var seen = false;
                             for (promotions[0..n_promotions]) |p| {
-                                if (p.slot == res.slot and p.index == res.promote_index) {
+                                if (p.slot == resolved.slot and p.index == run_recv_idx) {
                                     seen = true;
                                     break;
                                 }
                             }
                             if (!seen and n_promotions < promotions.len) {
-                                promotions[n_promotions] = .{ .slot = res.slot, .index = res.promote_index };
+                                promotions[n_promotions] = .{ .slot = resolved.slot, .index = run_recv_idx };
                                 n_promotions += 1;
                             }
                         }
+                    }
 
-                        if (res.len > 0) {
-                            const plaintext = decrypt_storage[n_decrypted.*][0..res.len];
-                            if (serviceFilterAllowsPacket(service_filter, swim.membership, res.identity_key, plaintext)) {
-                                decrypt_lens[n_decrypted.*] = res.len;
-                                n_decrypted.* += 1;
-                            }
-                        }
-                    } else |_| {}
-
-                    offset += len;
+                    if (need_fallback) break;
                 }
             }
 
@@ -4508,7 +4712,7 @@ fn userspaceEventLoop(
     udp_sock: *lib.net.Udp.UdpSocket,
     tun_dev: lib.net.Tun.TunDevice,
     stdout: std.Io.File,
-    encrypt_workers_arg: usize,
+    encrypt_workers_arg: ?usize,
     service_filter: *const lib.services.Policy.ServiceFilter,
     control_socket: *lib.services.Control.ControlSocket,
 ) !void {
@@ -4518,16 +4722,14 @@ fn userspaceEventLoop(
     const cpu_count = std.Thread.getCpuCount() catch 1;
     const n_tun_readers = @min(cpu_count, MAX_WORKERS);
 
-    // Determine encrypt worker count
-    const n_encrypt = if (encrypt_workers_arg > 0)
-        @min(encrypt_workers_arg, MAX_ENCRYPT_WORKERS)
-    else
-        0; // 0 = legacy serial mode
+    // Determine encrypt worker count (auto-selects parallel pipeline on multi-core hosts)
+    const n_encrypt = resolveEncryptWorkers(encrypt_workers_arg, cpu_count);
+    const mode_label = if (encrypt_workers_arg == null) "auto" else "explicit";
 
     if (n_encrypt > 0) {
-        writeFormatted(stdout, "  pipeline: {d} TUN readers + {d} encrypt workers (on {d} CPUs)\n", .{ n_tun_readers, n_encrypt, cpu_count }) catch {};
+        writeFormatted(stdout, "  pipeline: {d} TUN readers + {d} encrypt workers ({s}, on {d} CPUs)\n", .{ n_tun_readers, n_encrypt, mode_label, cpu_count }) catch {};
     } else {
-        writeFormatted(stdout, "  data-plane workers: {d} (on {d} CPUs, serial mode)\n", .{ n_tun_readers, cpu_count }) catch {};
+        writeFormatted(stdout, "  data-plane workers: {d} ({s} serial mode, on {d} CPUs)\n", .{ n_tun_readers, mode_label, cpu_count }) catch {};
     }
 
     // Open additional TUN queue fds for workers
@@ -4589,7 +4791,13 @@ fn userspaceEventLoop(
             writeFormatted(stdout, "  error: failed to allocate data plane pool\n", .{}) catch {};
             return error.OutOfMemory;
         };
-        data_pool.* = .{};
+        // Initialize scalar/lock fields in-place rather than `data_pool.* = .{}` so
+        // Zig does not materialize a ~35 MiB constant in `.rodata` or fault in all
+        // 16,384 packet buffer pages at startup (keeps binary ~2 MiB and RSS crisp).
+        data_pool.buf_lock = .init;
+        data_pool.free_buf_count = Pipeline.MAX_BUFFERS;
+        data_pool.batch_lock = .init;
+        data_pool.free_batch_count = Pipeline.MAX_BATCHES;
         data_pool.init();
         data_pool_opt = data_pool;
         errdefer page_alloc.destroy(data_pool);
@@ -4629,6 +4837,7 @@ fn userspaceEventLoop(
                 &swim.running,
                 wg_dev,
                 tun_fds[w],
+                gso_fd,
                 tun_dev.vnet_hdr,
                 data_pool,
                 crypto_queue,
@@ -6422,6 +6631,129 @@ test "DP-2 & P0-5 processGroDatagram promotes next_tunnel on keepalive and decry
     try std.testing.expectEqual(@as(usize, 0), n_decrypted);
     try std.testing.expect(bob_dev.peers[bob_slot].?.next_tunnel == null);
     try std.testing.expectEqual(new_bob_idx2, bob_dev.peers[bob_slot].?.active_tunnel.?.keys.sending_index);
+}
+
+test "W4-DP3 processGroDatagram batches replay_lock safely: W1 bad-MAC isolation, duplicate rejection, out-of-order acceptance" {
+    if (comptime @import("builtin").target.os.tag != .linux) return;
+    const prev_io = runtime_io;
+    runtime_io = std.Io.Threaded.global_single_threaded.io();
+    defer runtime_io = prev_io;
+
+    const X = std.crypto.dh.X25519;
+    const Endpoint = @import("protocol/messages.zig").Endpoint;
+
+    var dummy_sock = try lib.net.Udp.UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer dummy_sock.close();
+
+    const alice_priv: [32]u8 = @splat(0x55);
+    const alice_pub = X.recoverPublicKey(alice_priv);
+    const bob_priv: [32]u8 = @splat(0x66);
+    const bob_pub = X.recoverPublicKey(bob_priv);
+    const alice_id: [32]u8 = @splat(0xE5);
+    const bob_id: [32]u8 = @splat(0xF6);
+    const alice_ip = [4]u8{ 10, 99, 8, 1 };
+    const bob_ip = [4]u8{ 10, 99, 8, 2 };
+    const ep = Endpoint.initV4(.{ 127, 0, 0, 1 }, dummy_sock.port);
+
+    var alice_dev = lib.wireguard.Device.WgDevice.init(alice_priv, alice_pub);
+    defer alice_dev.deinit();
+    var bob_dev = lib.wireguard.Device.WgDevice.init(bob_priv, bob_pub);
+    defer bob_dev.deinit();
+
+    const alice_slot = try alice_dev.addPeerWithEndpoint(bob_id, bob_pub, ep, bob_ip, @splat(0));
+    const bob_slot = try bob_dev.addPeerWithEndpoint(alice_id, alice_pub, ep, alice_ip, @splat(0));
+
+    const t0: i128 = 3_000_000 * std.time.ns_per_s;
+    const init0 = try alice_dev.initiateHandshakeAt(alice_slot, t0);
+    const resp0 = try bob_dev.handleInitiationFromEndpointAt(&init0, ep, t0);
+    _ = try alice_dev.handleResponseFromEndpointAt(&resp0.response, ep, t0);
+
+    // Encrypt 4 equal-sized 48B IPv4 packets (counters 0..3) so they pack into one GRO buffer
+    var cts: [4][128]u8 = undefined;
+    var seg_len: usize = 0;
+    for (0..4) |i| {
+        var ip: [48]u8 = @splat(0);
+        ip[0] = 0x45;
+        std.mem.writeInt(u16, ip[2..4], 48, .big);
+        ip[12..16].* = alice_ip;
+        ip[16..20].* = bob_ip;
+        ip[20] = @intCast(0xA0 + i);
+        seg_len = try alice_dev.encryptForPeerWithTime(alice_slot, &ip, &cts[i], t0 + 1);
+    }
+
+    // Forged high-counter packet with invalid MAC
+    var forged = cts[0];
+    std.mem.writeInt(u64, forged[8..16], 777_777, .little);
+    forged[seg_len - 1] ^= 0x55;
+
+    // Pack 6 equal-size GRO segments: [forged(777k), pkt2, pkt0, dup(pkt2), pkt3, pkt1]
+    const segs = [_][]const u8{
+        forged[0..seg_len],
+        cts[2][0..seg_len],
+        cts[0][0..seg_len],
+        cts[2][0..seg_len], // duplicate counter 2 inside the SAME GRO burst
+        cts[3][0..seg_len],
+        cts[1][0..seg_len],
+    };
+    var gro_buf: [6 * 128]u8 = undefined;
+    for (segs, 0..) |s, idx| {
+        @memcpy(gro_buf[idx * seg_len ..][0..seg_len], s);
+    }
+
+    var membership = lib.discovery.Membership.MembershipTable.init(std.testing.allocator, 5000);
+    defer membership.deinit();
+    var swim = lib.discovery.Swim.SwimProtocol.init(&membership, dummy_sock, .{}, bob_id, bob_pub, bob_ip, dummy_sock.port, null);
+    defer swim.deinit();
+    const dummy_tun = lib.net.Tun.TunDevice{ .fd = -1, .name = @splat(0), .name_len = 0, .vnet_hdr = false };
+    var decrypt_storage: [8][1500]u8 = undefined;
+    var decrypt_lens: [8]usize = undefined;
+    var n_decrypted: usize = 0;
+    const sf = lib.services.Policy.ServiceFilter{};
+
+    processGroDatagram(
+        gro_buf[0 .. segs.len * seg_len],
+        @intCast(seg_len),
+        .{ 127, 0, 0, 1 },
+        dummy_sock.port,
+        &bob_dev,
+        &swim,
+        &dummy_sock,
+        &dummy_tun,
+        std.Io.File.stdout(),
+        &decrypt_storage,
+        &decrypt_lens,
+        &n_decrypted,
+        &sf,
+        t0 + 2,
+    );
+
+    // Expect 4 compacted valid packets in order [pkt2, pkt0, pkt3, pkt1]
+    try std.testing.expectEqual(@as(usize, 4), n_decrypted);
+    const expected_markers = [_]u8{ 0xA2, 0xA0, 0xA3, 0xA1 };
+    for (expected_markers, 0..) |marker, idx| {
+        try std.testing.expectEqual(@as(usize, 48), decrypt_lens[idx]);
+        try std.testing.expectEqual(marker, decrypt_storage[idx][20]);
+    }
+    // Replay window advanced to counter 3, NOT forged 777_777!
+    try std.testing.expectEqual(@as(u64, 3), bob_dev.peers[bob_slot].?.active_tunnel.?.replay_window.counter);
+}
+
+test "W4-DP2 resolveEncryptWorkers auto-selects safe multi-core default and honors explicit overrides" {
+    // Omitted (auto): serial on 1-core hosts, min(4, max(2, cpu/2)) on multi-core hosts
+    try std.testing.expectEqual(@as(usize, 0), resolveEncryptWorkers(null, 0));
+    try std.testing.expectEqual(@as(usize, 0), resolveEncryptWorkers(null, 1));
+    try std.testing.expectEqual(@as(usize, 2), resolveEncryptWorkers(null, 2));
+    try std.testing.expectEqual(@as(usize, 2), resolveEncryptWorkers(null, 4));
+    try std.testing.expectEqual(@as(usize, 3), resolveEncryptWorkers(null, 6));
+    try std.testing.expectEqual(@as(usize, 4), resolveEncryptWorkers(null, 8));
+    try std.testing.expectEqual(@as(usize, 4), resolveEncryptWorkers(null, 16));
+    try std.testing.expectEqual(@as(usize, 4), resolveEncryptWorkers(null, 32));
+
+    // Explicit overrides (including 0 = serial mode and clamping above MAX_ENCRYPT_WORKERS)
+    try std.testing.expectEqual(@as(usize, 0), resolveEncryptWorkers(0, 32));
+    try std.testing.expectEqual(@as(usize, 1), resolveEncryptWorkers(1, 32));
+    try std.testing.expectEqual(@as(usize, 8), resolveEncryptWorkers(8, 32));
+    try std.testing.expectEqual(MAX_ENCRYPT_WORKERS, resolveEncryptWorkers(99, 32));
 }
 
 test "DP-3 prepareCoalescedHeader preserves final TCP PSH flag and updates IP/GSO headers" {

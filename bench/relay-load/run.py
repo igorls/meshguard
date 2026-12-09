@@ -63,6 +63,8 @@ def main():
     parser.add_argument("--clients", type=int, default=1000)
     parser.add_argument("--relay-flag", action="append", default=[],
                         help="extra flag for meshguard up, e.g. --relay-flag=--client-pps=100")
+    parser.add_argument("--reprove-mode", choices=["periodic", "event"], default=None,
+                        help="client re-proof strategy forwarded to relay-loadgen (default: periodic)")
     parser.add_argument("--max-loss", type=float, default=None,
                         help="exit non-zero when honest loss exceeds this fraction or any spoofed frame arrives")
     args, passthrough = parser.parse_known_args()
@@ -92,10 +94,16 @@ def main():
                     time.sleep(0.05)
                 cpu_before = cpu_seconds(relay.pid)
                 started = time.monotonic()
+                loadgen_args = [
+                    args.loadgen, "--relay", f"127.0.0.1:{port}",
+                    "--relay-key", base64.b64encode(relay_key).decode(),
+                    "--clients", str(args.clients),
+                ]
+                if args.reprove_mode is not None:
+                    loadgen_args.extend(["--reprove-mode", args.reprove_mode])
+                loadgen_args.extend(passthrough)
                 result = subprocess.run(
-                    [args.loadgen, "--relay", f"127.0.0.1:{port}",
-                     "--relay-key", base64.b64encode(relay_key).decode(),
-                     "--clients", str(args.clients), *passthrough],
+                    loadgen_args,
                     capture_output=True, text=True, timeout=3600)
                 wall = time.monotonic() - started
                 if result.returncode != 0:

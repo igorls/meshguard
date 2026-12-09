@@ -35,6 +35,10 @@ export interface MeshguardRelayClientOptions {
   trustedPeers?: MeshguardPeer[];
   /** A pass (organization certificate, 186 or 314 bytes) for gateways and relays that admit by pass. */
   pass?: Uint8Array | null;
+  /** Background safety re-proof interval once proven (default 55000 ms, < relay 120s idle timeout / 2). */
+  proofIntervalMs?: number;
+  /** Per-relay cooldown between `0x51 handshake-again`-triggered re-proofs (default 1500 ms). */
+  handshakeAgainCooldownMs?: number;
 }
 
 export type RelayConnectionState =
@@ -219,6 +223,12 @@ export declare function selfAdvertisement(
 ): Uint8Array;
 /** Delivery status codes (1 to 6) and their reasons; other codes are not listed. */
 export declare const STATUS_CODES: Readonly<{ [code: number]: Exclude<DeliveryStatusReason, 'unknown'> | undefined }>;
+/** Default background safety re-proof interval once proven (55000 ms). */
+export declare const DEFAULT_RELAY_PROOF_MS: 55000;
+/** Retry interval while waiting for the relay's Noise handshake response (4000 ms). */
+export declare const UNPROVEN_RELAY_PROOF_MS: 4000;
+/** Per-relay cooldown between `0x51 handshake-again`-triggered re-proofs (1500 ms). */
+export declare const HANDSHAKE_AGAIN_COOLDOWN_MS: 1500;
 /** Parses a relay delivery status frame, or returns null for any other frame. */
 export declare function parseStatus(frame: Uint8Array): DeliveryStatus | null;
 /** The peers (with WireGuard keys) a SWIM ping or ACK describes. */

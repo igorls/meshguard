@@ -13,6 +13,7 @@ const UDP_TIMEOUT_USER_DATA: u64 = 0x4000_0000_0000_0000;
 const UDP_WAKE_USER_DATA: u64 = 0x8000_0000_0000_0000;
 const UDP_POLL_USER_DATA: u64 = 0x0800_0000_0000_0000;
 const UDP_SLOT_MASK: u64 = 0x0000_0000_0000_ffff;
+const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << @backingInt(linux.IOSQE_BIT.CQE_SKIP_SUCCESS);
 
 const UDP_GRO = 104;
 const SOL_UDP = 17;
@@ -264,6 +265,11 @@ pub const UdpRing = struct {
     registered_buffers: bool,
     /// The wait's own socket poll, timeout, and wake-up poll, while armed in the ring.
     udp_poll_armed: bool,
+    /// True when the kernel supports linked POLL_ADD (IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS)
+    /// -> RECVMSG(slot 0, MSG_DONTWAIT), receiving single packets in 1 io_uring_enter syscall.
+    linked_recv_supported: bool,
+    /// True while a linked POLL_ADD -> RECVMSG(slot 0) pair is currently armed.
+    linked_recv_armed: bool,
     timeout_armed: bool,
     timeout_ts: linux.kernel_timespec,
     wake_armed: bool,
@@ -274,6 +280,32 @@ pub const UdpRing = struct {
     /// True when the previous drainRecv filled its batch without hitting EAGAIN.
     udp_more_data: bool,
 
+    fn probeLinkedCqeSkip(ring: *IoUring) bool {
+        const sqe0 = ring.nop(0xDEAD_0001) catch return false;
+        sqe0.flags |= linux.IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS;
+        _ = ring.nop(0xDEAD_0002) catch return false;
+        _ = ring.submit_and_wait(1) catch return false;
+
+        var cqes: [4]linux.io_uring_cqe = undefined;
+        const n = ring.copy_cqes(&cqes, 0) catch return false;
+        var saw_first = false;
+        var saw_second_ok = false;
+        var saw_second = false;
+        for (cqes[0..n]) |cqe| {
+            if (cqe.user_data == 0xDEAD_0001) saw_first = true;
+            if (cqe.user_data == 0xDEAD_0002) {
+                saw_second = true;
+                saw_second_ok = (cqe.res == 0);
+            }
+        }
+        // On kernels < 5.17 where CQE_SKIP_SUCCESS returns -EINVAL on sqe0, drain the
+        // canceled sqe1 CQE so the ring starts completely clean.
+        if (saw_first and !saw_second) {
+            _ = ring.copy_cqes(&cqes, 1) catch {};
+        }
+        return !saw_first and saw_second_ok;
+    }
+
     pub fn init(self: *UdpRing, fd: posix.fd_t) !void {
         self.* = UdpRing{
             .ring = try initRing(RING_DEPTH),
@@ -283,6 +315,8 @@ pub const UdpRing = struct {
             .fd = fd,
             .registered_buffers = false,
             .udp_poll_armed = false,
+            .linked_recv_supported = false,
+            .linked_recv_armed = false,
             .timeout_armed = false,
             .timeout_ts = .{ .sec = 0, .nsec = 0 },
             .wake_armed = false,
@@ -291,6 +325,8 @@ pub const UdpRing = struct {
             .udp_more_data = false,
         };
         errdefer self.ring.deinit();
+
+        self.linked_recv_supported = probeLinkedCqeSkip(&self.ring);
 
         // Keep fd's O_NONBLOCK flag intact: we use single-SQE POLL_ADD to sleep
         // and batched MSG_DONTWAIT recvmsg to drain, completely avoiding iou-wrk
@@ -356,17 +392,49 @@ pub const UdpRing = struct {
         return self.udp_more_data;
     }
 
+    /// Arm UDP socket readiness wait. On Linux 5.17+ links POLL_ADD (with
+    /// IOSQE_CQE_SKIP_SUCCESS) directly to a non-blocking RECVMSG(slot 0) so
+    /// single low-PPS packets (e.g. ICMP ping) arrive in ONE io_uring_enter
+    /// syscall with zero iou-wrk threads. Falls back to unlinked POLL_ADD on
+    /// older kernels.
+    fn armUdpWait(self: *UdpRing) !void {
+        if (self.udp_poll_armed) return;
+        if (self.linked_recv_supported and (self.recv_in_flight & 1) == 0) {
+            const poll_sqe = try self.ring.poll_add(
+                UDP_POLL_USER_DATA,
+                self.fd,
+                linux.POLL.IN | linux.POLL.ERR | linux.POLL.HUP,
+            );
+            poll_sqe.flags |= linux.IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS;
+            try self.queueRecv(0, self.fd);
+            self.udp_poll_armed = true;
+            self.linked_recv_armed = true;
+        } else {
+            _ = try self.ring.poll_add(
+                UDP_POLL_USER_DATA,
+                self.fd,
+                linux.POLL.IN | linux.POLL.ERR | linux.POLL.HUP,
+            );
+            self.udp_poll_armed = true;
+            self.linked_recv_armed = false;
+        }
+    }
+
     /// Submit a single batched burst of MSG_DONTWAIT recvmsg SQEs and collect all
     /// completed datagrams into `cqes`. Filters internal EAGAIN and poll CQEs while
     /// preserving any wake/timeout/send completions.
     pub fn drainRecv(self: *UdpRing, cqes: []linux.io_uring_cqe) !u32 {
+        return self.drainRecvWithSkip(cqes, 0);
+    }
+
+    fn drainRecvWithSkip(self: *UdpRing, cqes: []linux.io_uring_cqe, skip_mask: u32) !u32 {
         if (cqes.len == 0) return 0;
         const limit: u16 = @intCast(@min(cqes.len, @as(usize, self.recv_batch_size)));
         var queued: u16 = 0;
         var slot: u16 = 0;
         while (slot < RECV_DEPTH and queued < limit) : (slot += 1) {
             const bit: u32 = @as(u32, 1) << @intCast(slot);
-            if ((self.recv_in_flight & bit) != 0) continue;
+            if (((self.recv_in_flight | skip_mask) & bit) != 0) continue;
             try self.queueRecv(slot, self.fd);
             queued += 1;
         }
@@ -390,10 +458,19 @@ pub const UdpRing = struct {
             for (raw[0..n]) |cqe| {
                 if (cqe.user_data == UDP_POLL_USER_DATA) {
                     self.udp_poll_armed = false;
+                    if (self.linked_recv_armed) self.linked_recv_armed = false;
+                    continue;
+                }
+                if (cqe.user_data == UDP_TIMEOUT_USER_DATA and cqe.err() != .TIME) {
+                    self.timeout_armed = false;
                     continue;
                 }
                 if (recvSlotFromUserData(cqe.user_data)) |rslot| {
                     self.recv_in_flight &= ~(@as(u32, 1) << @intCast(rslot));
+                    if (rslot == 0 and self.linked_recv_armed) {
+                        self.linked_recv_armed = false;
+                        self.udp_poll_armed = false;
+                    }
                     if (cqe.res > 0) {
                         got_data += 1;
                         if (out_n < cqes.len) {
@@ -438,6 +515,10 @@ pub const UdpRing = struct {
         for (cqes[0..n]) |cqe| {
             if (recvSlotFromUserData(cqe.user_data)) |rslot| {
                 self.recv_in_flight &= ~(@as(u32, 1) << @intCast(rslot));
+                if (rslot == 0 and self.linked_recv_armed) {
+                    self.linked_recv_armed = false;
+                    self.udp_poll_armed = false;
+                }
             }
         }
         return n;
@@ -445,9 +526,10 @@ pub const UdpRing = struct {
 
     /// Waits until at least one datagram arrives, `timeout_ns` passes, or
     /// `wake_fd` (-1 for none) becomes readable, so an idle loop sleeps in the
-    /// kernel instead of spinning. Uses a single IORING_OP_POLL_ADD on the
-    /// non-blocking UDP socket, then drains datagrams via batched MSG_DONTWAIT
-    /// recvmsg. Pass each returned CQE to `noteWaitCompletion` first.
+    /// kernel instead of spinning. On Linux 5.17+, links POLL_ADD directly to a
+    /// non-blocking RECVMSG(slot 0) so low-PPS packets complete in a single
+    /// syscall; bulk MTU/GRO datagrams immediately trigger batched `drainRecv`.
+    /// Pass each returned CQE to `noteWaitCompletion` first.
     pub fn waitCompletions(
         self: *UdpRing,
         cqes: []linux.io_uring_cqe,
@@ -461,18 +543,36 @@ pub const UdpRing = struct {
 
         var out_n: u32 = 0;
         var udp_ready = false;
+        var used_slots_mask: u32 = 0;
         {
             var raw: [RECV_DEPTH + SEND_DEPTH + 4]linux.io_uring_cqe = undefined;
             const ready = try self.ring.copy_cqes(&raw, 0);
             for (raw[0..ready]) |cqe| {
                 if (cqe.user_data == UDP_POLL_USER_DATA) {
                     self.udp_poll_armed = false;
-                    udp_ready = true;
+                    if (self.linked_recv_armed) {
+                        self.linked_recv_armed = false;
+                    } else if (cqe.res >= 0) {
+                        udp_ready = true;
+                    }
+                    continue;
+                }
+                if (cqe.user_data == UDP_TIMEOUT_USER_DATA and cqe.err() != .TIME) {
+                    self.timeout_armed = false;
                     continue;
                 }
                 if (recvSlotFromUserData(cqe.user_data)) |rslot| {
                     self.recv_in_flight &= ~(@as(u32, 1) << @intCast(rslot));
+                    const was_linked = (rslot == 0 and self.linked_recv_armed);
+                    if (was_linked) {
+                        self.linked_recv_armed = false;
+                        self.udp_poll_armed = false;
+                    }
                     if (cqe.res <= 0) continue;
+                    used_slots_mask |= @as(u32, 1) << @intCast(rslot);
+                    if (was_linked and (self.recv_slots[0].segmentSize() > 0 or cqe.res >= 1400)) {
+                        udp_ready = true;
+                    }
                 }
                 if (out_n < cqes.len) {
                     cqes[out_n] = cqe;
@@ -483,19 +583,12 @@ pub const UdpRing = struct {
                 }
             }
             if (udp_ready and out_n < cqes.len) {
-                out_n += try self.drainRecv(cqes[out_n..]);
+                out_n += try self.drainRecvWithSkip(cqes[out_n..], used_slots_mask);
             }
             if (out_n > 0) return out_n;
         }
 
-        if (!self.udp_poll_armed) {
-            _ = try self.ring.poll_add(
-                UDP_POLL_USER_DATA,
-                self.fd,
-                linux.POLL.IN | linux.POLL.ERR | linux.POLL.HUP,
-            );
-            self.udp_poll_armed = true;
-        }
+        try self.armUdpWait();
         if (!self.timeout_armed) {
             self.timeout_ts = .{
                 .sec = @intCast(timeout_ns / std.time.ns_per_s),
@@ -518,12 +611,29 @@ pub const UdpRing = struct {
         for (raw[0..n_raw]) |cqe| {
             if (cqe.user_data == UDP_POLL_USER_DATA) {
                 self.udp_poll_armed = false;
-                udp_ready = true;
+                if (self.linked_recv_armed) {
+                    self.linked_recv_armed = false;
+                } else if (cqe.res >= 0) {
+                    udp_ready = true;
+                }
+                continue;
+            }
+            if (cqe.user_data == UDP_TIMEOUT_USER_DATA and cqe.err() != .TIME) {
+                self.timeout_armed = false;
                 continue;
             }
             if (recvSlotFromUserData(cqe.user_data)) |rslot| {
                 self.recv_in_flight &= ~(@as(u32, 1) << @intCast(rslot));
+                const was_linked = (rslot == 0 and self.linked_recv_armed);
+                if (was_linked) {
+                    self.linked_recv_armed = false;
+                    self.udp_poll_armed = false;
+                }
                 if (cqe.res <= 0) continue;
+                used_slots_mask |= @as(u32, 1) << @intCast(rslot);
+                if (was_linked and (self.recv_slots[0].segmentSize() > 0 or cqe.res >= 1400)) {
+                    udp_ready = true;
+                }
             }
             if (out_n < cqes.len) {
                 cqes[out_n] = cqe;
@@ -535,7 +645,7 @@ pub const UdpRing = struct {
         }
 
         if (udp_ready and out_n < cqes.len) {
-            out_n += try self.drainRecv(cqes[out_n..]);
+            out_n += try self.drainRecvWithSkip(cqes[out_n..], used_slots_mask);
         }
 
         return out_n;
@@ -563,6 +673,7 @@ pub const UdpRing = struct {
         }
         if (cqe.user_data == UDP_POLL_USER_DATA) {
             self.udp_poll_armed = false;
+            self.linked_recv_armed = false;
             return true;
         }
         return false;
@@ -847,4 +958,65 @@ test "UdpRing wakes when the wake descriptor becomes readable" {
     }
     try std.testing.expect(woke);
     try std.testing.expect(!ring.wake_armed);
+}
+
+test "UdpRing linked POLL_ADD->RECVMSG handles single small packet and large bulk burst without slot overwrite" {
+    if (!isUdpRingAvailable()) return;
+
+    var rx = try Udp.UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer rx.close();
+    var tx = try Udp.UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer tx.close();
+
+    var ring: UdpRing = undefined;
+    ring.init(rx.fd) catch return;
+    defer ring.deinit();
+
+    var cqes: [UdpRing.RECV_DEPTH + UdpRing.SEND_DEPTH + 4]linux.io_uring_cqe = undefined;
+
+    // 1. Single small ping-sized datagram completes cleanly in one waitCompletions call.
+    const small = "ping-echo-64b-payload";
+    try std.testing.expectEqual(small.len, try tx.sendTo(small, .{ 127, 0, 0, 1 }, rx.port));
+    const n1 = try ring.waitCompletions(&cqes, 200 * std.time.ns_per_ms, -1);
+    var got_small = false;
+    for (cqes[0..n1]) |cqe| {
+        if (ring.noteWaitCompletion(cqe)) continue;
+        if (ring.recvCompletion(cqe)) |recv| {
+            try std.testing.expectEqualSlices(u8, small, recv.data);
+            got_small = true;
+        }
+    }
+    try std.testing.expect(got_small);
+    try std.testing.expectEqual(@as(u32, 0), ring.recv_in_flight);
+
+    // 2. Burst of 4 MTU-sized (>= 1400B) uniquely tagged datagrams triggers drainRecvWithSkip
+    //    after linked slot 0 without overwriting slot 0's payload.
+    var big_pkts: [4][1440]u8 = undefined;
+    for (0..4) |i| {
+        @memset(&big_pkts[i], @intCast(0x30 + i));
+        try std.testing.expectEqual(big_pkts[i].len, try tx.sendTo(&big_pkts[i], .{ 127, 0, 0, 1 }, rx.port));
+    }
+
+    var seen = [_]bool{ false, false, false, false };
+    var total: usize = 0;
+    var attempts: usize = 0;
+    while (total < 4 and attempts < 16) : (attempts += 1) {
+        const n = if (ring.hasMoreRecv())
+            try ring.drainRecv(&cqes)
+        else
+            try ring.waitCompletions(&cqes, 200 * std.time.ns_per_ms, -1);
+        for (cqes[0..n]) |cqe| {
+            if (ring.noteWaitCompletion(cqe)) continue;
+            const recv = ring.recvCompletion(cqe) orelse continue;
+            try std.testing.expectEqual(@as(usize, 1440), recv.data.len);
+            const idx: usize = recv.data[0] - 0x30;
+            try std.testing.expect(idx < 4);
+            try std.testing.expect(!seen[idx]);
+            try std.testing.expectEqualSlices(u8, &big_pkts[idx], recv.data);
+            seen[idx] = true;
+            total += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), total);
+    try std.testing.expectEqual(@as(u32, 0), ring.recv_in_flight);
 }

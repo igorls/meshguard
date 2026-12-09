@@ -298,10 +298,28 @@ pub const Tunnel = struct {
         return self.decryptWithTime(packet, out, nowNs());
     }
 
-    /// Decrypt an incoming WG transport message using a caller-supplied monotonic
-    /// timestamp (zero clock syscalls) and a single authoritative post-AEAD
-    /// `replay_lock` acquisition (W1 + DP-2).
-    pub fn decryptWithTime(self: *Tunnel, packet: []const u8, out: []u8, now_ns: i128) !usize {
+    /// Result of AEAD-authenticating and decrypting a transport packet without
+    /// acquiring `replay_lock` or mutating `replay_window`.
+    ///
+    /// SECURITY (W1): Callers MUST pass `counter` to `commitReplayLocked` or
+    /// `commitReplayBatch` and discard the plaintext if rejected before delivery.
+    pub const AuthenticatedDecrypt = struct {
+        len: usize,
+        counter: u64,
+    };
+
+    /// Authenticate and decrypt an incoming WG transport packet WITHOUT acquiring
+    /// `replay_lock` or mutating `replay_window` (W4-DP3).
+    ///
+    /// Validates header, counter limit, key expiry, and AEAD authentication tag,
+    /// then strips IP padding. If authentication fails, returns
+    /// `error.DecryptionFailed` without ever touching replay state (W1 invariant).
+    pub fn decryptWithoutReplayLock(
+        self: *const Tunnel,
+        packet: []const u8,
+        out: []u8,
+        now_ns: i128,
+    ) !AuthenticatedDecrypt {
         if (packet.len < TRANSPORT_HEADER_LEN + AUTHTAG_LEN) return error.PacketTooShort;
 
         // Parse header
@@ -336,33 +354,80 @@ pub const Tunnel = struct {
             self.keys.receiving_key,
         ) catch return error.DecryptionFailed;
 
-        // Authoritative anti-replay (W1 + DP-2): single locked check()+update()
-        // AFTER AEAD authentication succeeds. Eliminates the redundant pre-AEAD
-        // lock acquisition while remaining 100% atomic across parallel RX workers.
-        {
-            self.replay_lock.lockUncancelable(zio());
-            defer self.replay_lock.unlock(zio());
-            if (!self.replay_window.check(counter)) return error.ReplayedPacket;
-            self.replay_window.update(counter);
-        }
-        recordTimestamp(&self.last_recv_ns, now_ns);
-
         // Strip padding: parse IP header to get real packet length
         // Without this, padded bytes written to TUN may be rejected by the kernel
         if (plaintext_len >= 20) {
             const version = out[0] >> 4;
             var real_len: usize = plaintext_len;
-            if (version == 4 and plaintext_len >= 20) {
+            if (version == 4) {
                 // IPv4: total length is at bytes 2-3 (big-endian)
                 real_len = std.mem.readInt(u16, out[2..4], .big);
             } else if (version == 6 and plaintext_len >= 40) {
                 // IPv6: payload length at bytes 4-5 + 40 byte header
                 real_len = @as(usize, std.mem.readInt(u16, out[4..6], .big)) + 40;
             }
-            return @min(plaintext_len, real_len);
+            return .{ .len = @min(plaintext_len, real_len), .counter = counter };
         }
 
-        return plaintext_len;
+        return .{ .len = plaintext_len, .counter = counter };
+    }
+
+    /// Atomically check and update `replay_window` for one ALREADY-AUTHENTICATED
+    /// counter. Caller MUST hold `self.replay_lock`. Returns `false` if replayed
+    /// or older than `COUNTER_WINDOW_SIZE`.
+    pub inline fn commitReplayLocked(self: *Tunnel, counter: u64) bool {
+        if (!self.replay_window.check(counter)) return false;
+        self.replay_window.update(counter);
+        return true;
+    }
+
+    /// Commit a batch of ALREADY-AUTHENTICATED counters under a single
+    /// `replay_lock` acquisition and single `last_recv_ns` update (W4-DP3).
+    /// Sets `accepted[i]` for each counter; duplicate counters within the same
+    /// batch are rejected because each accepted counter updates the window before
+    /// the next entry is checked.
+    pub fn commitReplayBatch(
+        self: *Tunnel,
+        counters: []const u64,
+        accepted: []bool,
+        now_ns: i128,
+    ) usize {
+        std.debug.assert(counters.len == accepted.len);
+        if (counters.len == 0) return 0;
+
+        var ok_count: usize = 0;
+        {
+            self.replay_lock.lockUncancelable(zio());
+            defer self.replay_lock.unlock(zio());
+            for (counters, 0..) |c, i| {
+                const ok = self.commitReplayLocked(c);
+                accepted[i] = ok;
+                if (ok) ok_count += 1;
+            }
+        }
+        if (ok_count > 0) {
+            recordTimestamp(&self.last_recv_ns, now_ns);
+        }
+        return ok_count;
+    }
+
+    /// Decrypt an incoming WG transport message using a caller-supplied monotonic
+    /// timestamp (zero clock syscalls) and a single authoritative post-AEAD
+    /// `replay_lock` acquisition (W1 + DP-2).
+    pub fn decryptWithTime(self: *Tunnel, packet: []const u8, out: []u8, now_ns: i128) !usize {
+        const dec = try self.decryptWithoutReplayLock(packet, out, now_ns);
+
+        // Authoritative anti-replay (W1 + DP-2): single locked check()+update()
+        // AFTER AEAD authentication succeeds. Eliminates the redundant pre-AEAD
+        // lock acquisition while remaining 100% atomic across parallel RX workers.
+        {
+            self.replay_lock.lockUncancelable(zio());
+            defer self.replay_lock.unlock(zio());
+            if (!self.commitReplayLocked(dec.counter)) return error.ReplayedPacket;
+        }
+        recordTimestamp(&self.last_recv_ns, now_ns);
+
+        return dec.len;
     }
 
     /// Check if this tunnel's keys are still valid.
@@ -860,4 +925,101 @@ test "Tunnel needsRekey triggers at 120s or REKEY_AFTER_MESSAGES and encryptWith
     try std.testing.expect(dec_pre >= payload.len);
     try std.testing.expectEqualSlices(u8, payload, out[0..payload.len]);
     try std.testing.expectEqual(@as(?usize, null), pre_sender.encryptPreassignedWithTime(&pre_buf, payload.len, 1, t_expire));
+}
+
+test "W4-DP3 decryptWithoutReplayLock + commitReplayBatch: W1 invalid-MAC isolation, duplicate rejection, and out-of-order acceptance" {
+    const t0: i128 = 5_000_000 * std.time.ns_per_s;
+    const keys = noise.TransportKeys{
+        .sending_key = @splat(0x5A),
+        .receiving_key = @splat(0xA5),
+        .sending_index = 101,
+        .receiving_index = 202,
+        .is_initiator = true,
+        .birthdate_ns = t0,
+    };
+    var sender = Tunnel.init(keys, 1);
+    var receiver = Tunnel.init(.{
+        .sending_key = keys.receiving_key,
+        .receiving_key = keys.sending_key,
+        .sending_index = keys.receiving_index,
+        .receiving_index = keys.sending_index,
+        .is_initiator = false,
+        .birthdate_ns = t0,
+    }, 1);
+
+    // Produce 6 valid packets with counters 0..5
+    var pkts: [6][128]u8 = undefined;
+    var pkt_lens: [6]usize = undefined;
+    for (0..6) |i| {
+        var msg: [24]u8 = undefined;
+        @memset(&msg, @intCast('A' + i));
+        pkt_lens[i] = try sender.encryptWithTime(&msg, &pkts[i], t0 + 1);
+    }
+
+    // Craft a forged packet with a huge counter (999_999) and invalid MAC tag:
+    // if W1 were violated, it would advance the replay window and kill counters 0..5!
+    var forged = pkts[0];
+    std.mem.writeInt(u64, forged[8..16], 999_999, .little);
+    forged[pkt_lens[0] - 1] ^= 0xFF; // corrupt auth tag
+
+    // Also tamper a valid packet's ciphertext (counter 2)
+    var tampered = pkts[2];
+    tampered[TRANSPORT_HEADER_LEN] ^= 0x01;
+
+    // Batch contains:
+    //   [forged(999_999), valid(4), valid(1), dup(4), tampered(2), valid(3), valid(0), valid(2)]
+    // Out-of-order: 4 -> 1 -> 3 -> 0 -> 2 (all within COUNTER_WINDOW_SIZE).
+    const batch = [_][]const u8{
+        forged[0..pkt_lens[0]],
+        pkts[4][0..pkt_lens[4]],
+        pkts[1][0..pkt_lens[1]],
+        pkts[4][0..pkt_lens[4]], // duplicate of counter 4 within SAME batch
+        tampered[0..pkt_lens[2]], // bad MAC on counter 2 — must NOT mark counter 2 seen!
+        pkts[3][0..pkt_lens[3]],
+        pkts[0][0..pkt_lens[0]],
+        pkts[2][0..pkt_lens[2]], // authentic counter 2 — must STILL succeed!
+    };
+
+    var dec_bufs: [8][128]u8 = undefined;
+    var auth_counters: [8]u64 = undefined;
+    var auth_orig_idx: [8]usize = undefined;
+    var n_auth: usize = 0;
+
+    for (batch, 0..) |pkt, idx| {
+        if (receiver.decryptWithoutReplayLock(pkt, &dec_bufs[idx], t0 + 2)) |dec| {
+            auth_counters[n_auth] = dec.counter;
+            auth_orig_idx[n_auth] = idx;
+            n_auth += 1;
+        } else |err| {
+            try std.testing.expectEqual(error.DecryptionFailed, err);
+        }
+    }
+
+    // Forged (0) and tampered (4) failed AEAD; 6 authenticated packets (including duplicate of 4) staged.
+    try std.testing.expectEqual(@as(usize, 6), n_auth);
+    // Replay window MUST still be untouched (W1) before commitReplayBatch!
+    try std.testing.expectEqual(@as(u64, 0), receiver.replay_window.counter);
+    try std.testing.expectEqual(@as(i128, 0), receiver.lastRecvNs());
+
+    var accepted: [8]bool = @splat(false);
+    const n_ok = receiver.commitReplayBatch(auth_counters[0..n_auth], accepted[0..n_auth], t0 + 50);
+
+    // 5 unique valid counters accepted (4, 1, 3, 0, 2); in-batch duplicate (auth idx 2 -> orig idx 3) rejected!
+    try std.testing.expectEqual(@as(usize, 5), n_ok);
+    try std.testing.expectEqual(true, accepted[0]); // counter 4
+    try std.testing.expectEqual(true, accepted[1]); // counter 1 (out-of-order)
+    try std.testing.expectEqual(false, accepted[2]); // duplicate counter 4 in same batch
+    try std.testing.expectEqual(true, accepted[3]); // counter 3 (out-of-order)
+    try std.testing.expectEqual(true, accepted[4]); // counter 0 (out-of-order)
+    try std.testing.expectEqual(true, accepted[5]); // counter 2 (after tampered(2) failed AEAD)
+
+    // Replay window advanced ONLY to highest authentic counter (4), NOT forged 999_999!
+    try std.testing.expectEqual(@as(u64, 4), receiver.replay_window.counter);
+    try std.testing.expectEqual(t0 + 50, receiver.lastRecvNs());
+
+    // Subsequent authentic counter 5 still decrypts cleanly via single-packet decryptWithTime;
+    // replaying counter 1 is rejected.
+    var out: [128]u8 = undefined;
+    _ = try receiver.decryptWithTime(pkts[5][0..pkt_lens[5]], &out, t0 + 60);
+    try std.testing.expectError(error.ReplayedPacket, receiver.decryptWithTime(pkts[1][0..pkt_lens[1]], &out, t0 + 60));
 }

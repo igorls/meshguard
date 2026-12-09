@@ -204,6 +204,8 @@ pub const MeshguardContext = struct {
     app_relay_key: ?[32]u8,
     force_app_relay: bool,
     last_relay_auth_ns: i128,
+    last_status_reproof_ns: i128,
+    relay_proven: bool,
     app_direct_sent: atomic64.Value(u64),
     app_relay_sent: atomic64.Value(u64),
     app_route_failed: atomic64.Value(u64),
@@ -283,6 +285,8 @@ fn initContextStorage(ctx: *MeshguardContext, allocator: std.mem.Allocator) void
     ctx.app_relay_key = null;
     ctx.force_app_relay = false;
     ctx.last_relay_auth_ns = 0;
+    ctx.last_status_reproof_ns = 0;
+    ctx.relay_proven = false;
     ctx.app_direct_sent = atomic64.Value(u64).init(0);
     ctx.app_relay_sent = atomic64.Value(u64).init(0);
     ctx.app_route_failed = atomic64.Value(u64).init(0);
@@ -355,7 +359,16 @@ const SentFrame = struct {
 };
 
 const MAX_CONTACTS: u32 = 4096;
-const DEFAULT_RELAY_PROOF_MS: u32 = 15_000;
+/// Relaxed background safety refresh once the pinned relay has proven our
+/// endpoint (`< RelayCore.Config.client_idle_timeout_ns / 2` = 60s).
+/// Event-driven `0x51 handshake_again` handles relay restarts/NAT changes immediately.
+const DEFAULT_RELAY_PROOF_MS: u32 = 55_000;
+/// Fast retry interval before the pinned relay has answered our initiation
+/// (matches `WgDevice.HANDSHAKE_RATE_LIMIT_NS`).
+const UNPROVEN_RELAY_PROOF_MS: u32 = 5_000;
+/// Per-relay cooldown on `0x51 handshake_again`-triggered re-proofs so a burst
+/// or malicious status stream cannot cause a handshake storm.
+const RELAY_STATUS_REPROOF_COOLDOWN_NS: i128 = 1_500 * std.time.ns_per_ms;
 
 /// Application-level encrypted message in the inbox.
 const AppMessage = struct {
@@ -590,6 +603,8 @@ fn applyPendingOrgCert(c: *MeshguardContext, swim: *SwimProtocol) void {
     // Present it now, and prove the relay endpoint again under it.
     swim.pingAllAlive();
     c.last_relay_auth_ns = 0;
+    c.last_status_reproof_ns = 0;
+    c.relay_proven = false;
 }
 
 /// Pin a relay identity and optionally require app messages to use it exclusively.
@@ -600,6 +615,9 @@ export fn meshguard_set_app_relay(ctx: ?*MeshguardContext, relay_pubkey: ?[*]con
     if (force and relay_pubkey == null) return -3;
     c.app_relay_key = if (relay_pubkey) |key| key[0..32].* else null;
     c.force_app_relay = force;
+    c.last_relay_auth_ns = 0;
+    c.last_status_reproof_ns = 0;
+    c.relay_proven = false;
     return 0;
 }
 
@@ -1066,6 +1084,8 @@ fn forgetNetwork(c: *MeshguardContext) void {
     }
     c.membership.clear();
     c.last_relay_auth_ns = 0;
+    c.last_status_reproof_ns = 0;
+    c.relay_proven = false;
     c.last_recv_epoch_ms.store(0, .release);
     c.dbg_has_swim.store(0, .release);
     c.dbg_swim_gossip_port.store(0, .release);
@@ -1315,9 +1335,15 @@ fn takeSentFrame(c: *MeshguardContext, destination: [32]u8, nonce: [12]u8) bool 
 
 /// Delivery statuses are accepted only from the pinned relay's endpoint and
 /// only for a frame we sent through it. "Handshake again" re-proves our relay
-/// endpoint at once; the host hears about every accepted status.
+/// endpoint at once (bounded by a per-relay cooldown); the host hears about
+/// every accepted status.
 fn onAppStatusCallback(raw_ctx: *anyopaque, data: []const u8, src: messages.Endpoint) void {
     const ctx: *MeshguardContext = @ptrCast(@alignCast(raw_ctx));
+    const now_ns: i128 = @intCast(std.Io.Timestamp.now(zio(), .awake).toNanoseconds());
+    onAppStatusCallbackAt(ctx, data, src, now_ns);
+}
+
+fn onAppStatusCallbackAt(ctx: *MeshguardContext, data: []const u8, src: messages.Endpoint, now_ns: i128) void {
     const status = AppStatus.decode(data) orelse return;
     const pin = ctx.app_relay_key orelse return;
     const relay_ep = blk: {
@@ -1329,7 +1355,13 @@ fn onAppStatusCallback(raw_ctx: *anyopaque, data: []const u8, src: messages.Endp
     if (!relay_ep.eql(src)) return;
     if (!takeSentFrame(ctx, status.destination, status.nonce)) return;
     recordPacketRecv(ctx);
-    if (status.code == .handshake_again) ctx.last_relay_auth_ns = 0;
+    if (status.code == .handshake_again) {
+        if (ctx.last_status_reproof_ns == 0 or now_ns - ctx.last_status_reproof_ns >= RELAY_STATUS_REPROOF_COOLDOWN_NS) {
+            ctx.last_status_reproof_ns = now_ns;
+            ctx.relay_proven = false;
+            ctx.last_relay_auth_ns = 0;
+        }
+    }
     enqueueStatus(ctx, status);
     const cb = @atomicLoad(?*const fn ([*]const u8, [*]const u8, u8) callconv(.c) void, &ctx.on_delivery_status_cb, .acquire);
     if (cb) |callback| callback(&status.destination, &status.nonce, @backingInt(status.code));
@@ -1401,8 +1433,8 @@ export fn meshguard_set_keepalive_interval(ctx: ?*MeshguardContext, ms: u32) i32
     return 0;
 }
 
-/// Interval between proofs of our endpoint to the pinned relay (default
-/// 15000 ms). Returns 0 or -3.
+/// Interval between background safety proofs of our endpoint to the pinned relay
+/// (default 55000 ms; `0x51 handshake_again` re-proves immediately). Returns 0 or -3.
 export fn meshguard_set_relay_proof_interval(ctx: ?*MeshguardContext, ms: u32) i32 {
     const c = ctx orelse return -1;
     if (ms != 0 and (ms < 5000 or ms > 3_600_000)) return -3;
@@ -1875,6 +1907,10 @@ fn eventLoop(ctx: *MeshguardContext) void {
                 // state, so it can't race tick().
                 if (ctx.resume_requested.swap(false, .acq_rel)) {
                     swim.pingAllAlive();
+                    ctx.relay_proven = false;
+                    ctx.last_relay_auth_ns = 0;
+                    ctx.last_status_reproof_ns = 0;
+                    maintainPinnedRelayAuthentication(ctx);
                     if (ctx.lan_discovery) |*lan| lan.sendBeacon();
                 }
             }
@@ -1918,16 +1954,19 @@ fn autoRegisterWgKey(c: *MeshguardContext, peer: Membership.Peer) ?[32]u8 {
     return vouchedWgKey(peer.pubkey, peer);
 }
 
-/// A pinned public relay needs a fresh authenticated source endpoint after
-/// restart/network change. A bounded control handshake uses the existing WG
-/// protocol; it carries no app data and never counts as a direct app send.
+/// A pinned public relay needs a fresh authenticated source endpoint on join,
+/// resume, relay switch, or `0x51 handshake_again` (plus a relaxed background
+/// safety refresh within half the relay's 120s idle timeout). A bounded control
+/// handshake uses the existing WG protocol; it carries no app data and never
+/// counts as a direct app send.
 fn maintainPinnedRelayAuthentication(ctx: *MeshguardContext) void {
     const pin = ctx.app_relay_key orelse return;
     const now: i128 = @intCast(std.Io.Timestamp.now(zio(), .awake).toNanoseconds());
-    const proof_ms: i128 = switch (ctx.relay_proof_ms.load(.acquire)) {
+    const configured_ms: i128 = switch (ctx.relay_proof_ms.load(.acquire)) {
         0 => DEFAULT_RELAY_PROOF_MS,
         else => |ms| ms,
     };
+    const proof_ms: i128 = if (ctx.relay_proven) configured_ms else @min(configured_ms, UNPROVEN_RELAY_PROOF_MS);
     if (ctx.last_relay_auth_ns != 0 and now - ctx.last_relay_auth_ns < proof_ms * std.time.ns_per_ms) return;
     const peer = blk: {
         ctx.membership.lock.lockSharedUncancelable(zio());
@@ -1937,12 +1976,12 @@ fn maintainPinnedRelayAuthentication(ctx: *MeshguardContext) void {
     if (peer.state != .alive) return;
     const wg_key = contactKey(ctx, pin) orelse vouchedWgKey(pin, peer) orelse return;
     const ep = peer.gossip_endpoint orelse peer.public_endpoint orelse return;
-    ctx.last_relay_auth_ns = now;
     ctx.wg_lock.lockUncancelable(zio());
     defer ctx.wg_lock.unlock(zio());
     if (ctx.wg_device) |*dev| {
         const slot = dev.addPeerWithEndpoint(pin, wg_key, ep, peer.mesh_ip, peer.mesh_ip6) catch return;
         const initiation = dev.initiateHandshake(slot) catch return;
+        ctx.last_relay_auth_ns = now;
         if (ctx.socket) |socket| _ = socket.sendToEndpoint(std.mem.asBytes(&initiation), ep) catch return;
     }
 }
@@ -2312,6 +2351,11 @@ fn handleWgPacket(ctx: *MeshguardContext, data: []const u8, sender_addr: [4]u8, 
             if (dev.peers[slot]) |*peer| {
                 peer.endpoint_addr = sender_addr;
                 peer.endpoint_port = sender_port;
+                if (ctx.app_relay_key) |pin| {
+                    if (std.mem.eql(u8, &pin, &peer.identity_key)) {
+                        ctx.relay_proven = true;
+                    }
+                }
             }
             recordPacketRecv(ctx);
 
@@ -3580,4 +3624,54 @@ test "FFI retries pending tunnel handshakes after REKEY_TIMEOUT" {
         std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
     }
     try std.testing.expect(got_init);
+}
+
+test "W4-R2: event-driven 0x51 handshake_again triggers immediate re-proof with cooldown and safe TTL margin" {
+    // Background safety refresh must remain strictly below half of RelayCore's idle TTL (120s).
+    const relay_ttl_ms: u64 = @intCast(@divTrunc((lib.relay.Core.Config{}).client_idle_timeout_ns, std.time.ns_per_ms));
+    try std.testing.expect(@as(u64, DEFAULT_RELAY_PROOF_MS) < relay_ttl_ms / 2);
+    try std.testing.expect(DEFAULT_RELAY_PROOF_MS >= 30_000);
+
+    var seed = @as([32]u8, @splat(0x81));
+    const ctx = meshguard_init(&seed, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(ctx);
+    const relay = routeTestPeer(0x82);
+    try ctx.membership.upsert(relay);
+    ctx.app_relay_key = relay.pubkey;
+    const relay_ep = relay.gossip_endpoint.?;
+
+    const dest = @as([32]u8, @splat(0x83));
+    const nonce1 = @as([12]u8, @splat(1));
+    const nonce2 = @as([12]u8, @splat(2));
+    const nonce3 = @as([12]u8, @splat(3));
+    rememberSentFrame(ctx, dest, nonce1);
+    rememberSentFrame(ctx, dest, nonce2);
+    rememberSentFrame(ctx, dest, nonce3);
+
+    const t0: i128 = 100 * std.time.ns_per_s;
+    ctx.relay_proven = true;
+    ctx.last_relay_auth_ns = t0 - 10 * std.time.ns_per_s;
+
+    var status1: [AppStatus.SIZE]u8 = undefined;
+    AppStatus.encode(&status1, .{ .destination = dest, .nonce = nonce1, .code = .handshake_again });
+    onAppStatusCallbackAt(ctx, &status1, relay_ep, t0);
+    // First 0x51 handshake_again triggers re-proof immediately.
+    try std.testing.expectEqual(@as(i128, 0), ctx.last_relay_auth_ns);
+    try std.testing.expect(!ctx.relay_proven);
+
+    // Simulate a re-proof sent right after t0; a second 0x51 within the cooldown must NOT re-trigger.
+    ctx.last_relay_auth_ns = t0 + 10 * std.time.ns_per_ms;
+    ctx.relay_proven = true;
+    var status2: [AppStatus.SIZE]u8 = undefined;
+    AppStatus.encode(&status2, .{ .destination = dest, .nonce = nonce2, .code = .handshake_again });
+    onAppStatusCallbackAt(ctx, &status2, relay_ep, t0 + RELAY_STATUS_REPROOF_COOLDOWN_NS - 1);
+    try std.testing.expectEqual(t0 + 10 * std.time.ns_per_ms, ctx.last_relay_auth_ns);
+    try std.testing.expect(ctx.relay_proven);
+
+    // Once the cooldown elapses, a fresh 0x51 handshake_again triggers re-proof again.
+    var status3: [AppStatus.SIZE]u8 = undefined;
+    AppStatus.encode(&status3, .{ .destination = dest, .nonce = nonce3, .code = .handshake_again });
+    onAppStatusCallbackAt(ctx, &status3, relay_ep, t0 + RELAY_STATUS_REPROOF_COOLDOWN_NS);
+    try std.testing.expectEqual(@as(i128, 0), ctx.last_relay_auth_ns);
+    try std.testing.expect(!ctx.relay_proven);
 }
