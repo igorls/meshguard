@@ -1259,7 +1259,11 @@ html.mg-scrolled .Layout:has(.mg-home) .VPNav .VPNavBar {
 
 /* ── RESPONSIVE ── */
 
-@media (max-width: 960px) {
+@media (max-width: 959px) {
+  .mg-hero {
+    padding: 36px 0 60px;
+  }
+
   .mg-ledger-layout {
     grid-template-columns: 1fr;
     gap: 36px;
@@ -1309,7 +1313,7 @@ html.mg-scrolled .Layout:has(.mg-home) .VPNav .VPNavBar {
   }
 
   .mg-hero {
-    padding: 84px 0 56px;
+    padding: 28px 0 52px;
   }
 
   .mg-section {

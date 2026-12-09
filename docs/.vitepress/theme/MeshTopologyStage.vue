@@ -373,67 +373,67 @@ const current = computed(
         <!-- BROWSER WASM MODE -->
         <g v-else>
           <!-- Hop 1: Browser -> Gateway (WSS) -->
-          <path d="M 222 134 L 266 134" class="edge-relay-base" />
-          <path d="M 222 134 L 266 134" class="edge-relay-flow" />
-          <text x="244" y="120" text-anchor="middle" class="svg-edge-muted">WSS</text>
+          <path d="M 212 134 L 252 134" class="edge-relay-base" />
+          <path d="M 212 134 L 252 134" class="edge-relay-flow" />
+          <text x="232" y="120" text-anchor="middle" class="svg-edge-muted">WSS</text>
 
           <!-- Hop 2: Gateway -> Native Relay (Loopback UDP) -->
-          <path d="M 454 134 L 498 134" class="edge-relay-base" />
-          <path d="M 454 134 L 498 134" class="edge-relay-flow" />
-          <text x="476" y="120" text-anchor="middle" class="svg-edge-muted">UDP</text>
+          <path d="M 438 134 L 478 134" class="edge-relay-base" />
+          <path d="M 438 134 L 478 134" class="edge-relay-flow" />
+          <text x="458" y="120" text-anchor="middle" class="svg-edge-muted">UDP</text>
 
           <!-- Hop 3: Native Relay -> Native Peer -->
-          <path d="M 676 134 L 716 134" class="edge-tunnel-base" />
-          <path d="M 676 134 L 716 134" class="edge-tunnel-flow" />
-          <text x="696" y="120" text-anchor="middle" class="svg-edge-muted">0x50</text>
+          <path d="M 672 134 L 712 134" class="edge-tunnel-base" />
+          <path d="M 672 134 L 712 134" class="edge-tunnel-flow" />
+          <text x="692" y="120" text-anchor="middle" class="svg-edge-muted">0x50</text>
 
           <!-- End-to-end boundary -->
-          <path d="M 122 208 L 122 246 L 806 246 L 806 208" class="edge-e2e-bracket" />
+          <path d="M 115 208 L 115 246 L 807 246 L 807 208" class="edge-e2e-bracket" />
           <rect x="248" y="232" width="424" height="26" rx="4" class="svg-pill-bg" />
           <text x="460" y="249" text-anchor="middle" class="svg-edge-tunnel">
             Private keys never leave browser · E2E ciphertext
           </text>
 
           <!-- Node 1: Browser WASM -->
-          <g transform="translate(22, 74)">
-            <rect width="200" height="122" rx="6" class="node-box node-peer" />
+          <g transform="translate(18, 74)">
+            <rect width="194" height="122" rx="6" class="node-box node-peer" />
             <circle cx="16" cy="24" r="4.5" class="node-indicator-teal" />
             <text x="29" y="28" class="svg-node-name">@meshguard/web</text>
             <text x="14" y="50" class="svg-node-role">meshguard.wasm in page</text>
-            <line x1="14" y1="66" x2="186" y2="66" class="node-divider" />
+            <line x1="14" y1="66" x2="180" y2="66" class="node-divider" />
             <text x="14" y="86" class="svg-node-mono">Ed25519 + X25519</text>
             <text x="14" y="104" class="svg-node-mono-muted">Seals 0x50 packets</text>
           </g>
 
           <!-- Node 2: Gateway -->
-          <g transform="translate(266, 74)">
-            <rect width="188" height="122" rx="6" class="node-box node-relay" />
+          <g transform="translate(252, 74)">
+            <rect width="186" height="122" rx="6" class="node-box node-relay" />
             <circle cx="16" cy="24" r="4.5" class="node-indicator-copper" />
             <text x="29" y="28" class="svg-node-name">gateway</text>
             <text x="14" y="50" class="svg-node-role">Bun WSS-to-UDP bridge</text>
-            <line x1="14" y1="66" x2="174" y2="66" class="node-divider" />
+            <line x1="14" y1="66" x2="172" y2="66" class="node-divider" />
             <text x="14" y="86" class="svg-node-mono">Verifies org pass</text>
             <text x="14" y="104" class="svg-node-mono-muted">1 UDP socket / session</text>
           </g>
 
           <!-- Node 3: Native Relay -->
-          <g transform="translate(498, 74)">
-            <rect width="178" height="122" rx="6" class="node-box node-muted" />
+          <g transform="translate(478, 74)">
+            <rect width="194" height="122" rx="6" class="node-box node-muted" />
             <circle cx="16" cy="24" r="4" class="node-indicator-muted" />
             <text x="29" y="28" class="svg-node-name">native relay</text>
-            <text x="14" y="50" class="svg-node-role">meshguard --opaque</text>
-            <line x1="14" y1="66" x2="164" y2="66" class="node-divider" />
+            <text x="14" y="50" class="svg-node-role">meshguard up --opaque</text>
+            <line x1="14" y1="66" x2="180" y2="66" class="node-divider" />
             <text x="14" y="86" class="svg-node-mono">Routes by pubkey</text>
             <text x="14" y="104" class="svg-node-mono-muted">Ciphertext only</text>
           </g>
 
           <!-- Node 4: Native Peer -->
-          <g transform="translate(716, 74)">
-            <rect width="182" height="122" rx="6" class="node-box node-peer" />
+          <g transform="translate(712, 74)">
+            <rect width="190" height="122" rx="6" class="node-box node-peer" />
             <circle cx="16" cy="24" r="4.5" class="node-indicator-teal" />
             <text x="29" y="28" class="svg-node-name">native-peer</text>
             <text x="14" y="50" class="svg-node-role">Daemon or mobile FFI</text>
-            <line x1="14" y1="66" x2="168" y2="66" class="node-divider" />
+            <line x1="14" y1="66" x2="176" y2="66" class="node-divider" />
             <text x="14" y="86" class="svg-node-mono">10.99.189.145</text>
             <text x="14" y="104" class="svg-node-mono-muted">Decrypts payload</text>
           </g>

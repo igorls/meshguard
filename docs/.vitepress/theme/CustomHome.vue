@@ -15,11 +15,18 @@ interface InstallTarget {
   note: string
 }
 
+interface WorkflowLine {
+  kind: 'comment' | 'cmd' | 'out' | 'accent' | 'blank'
+  text?: string
+  copy?: boolean
+}
+
 interface WorkflowStep {
   id: WorkflowId
   label: string
   filename: string
-  lines: Array<{ kind: 'comment' | 'cmd' | 'out' | 'accent' | 'blank'; text?: string }>
+  copyLabel: string
+  lines: WorkflowLine[]
   notes: Array<{ title: string; body: string }>
   docLabel: string
   docPath: string
@@ -119,18 +126,19 @@ const workflows: WorkflowStep[] = [
     id: 'peer',
     label: 'Peer mesh',
     filename: 'bootstrap-node.sh',
+    copyLabel: 'Copy commands',
     lines: [
       { kind: 'comment', text: '# 1. Generate an Ed25519 node identity (0600 permissions)' },
-      { kind: 'cmd', text: 'meshguard keygen' },
+      { kind: 'cmd', text: 'meshguard keygen', copy: true },
       { kind: 'out', text: 'Identity keypair generated in ~/.config/meshguard/' },
       { kind: 'blank' },
       { kind: 'comment', text: '# 2. Export your public key and trust a peer' },
-      { kind: 'cmd', text: 'meshguard export > my-node.pub' },
-      { kind: 'cmd', text: 'meshguard trust /path/to/peer.pub --name validator-3' },
+      { kind: 'cmd', text: 'meshguard export > my-node.pub', copy: true },
+      { kind: 'cmd', text: 'meshguard trust /path/to/peer.pub --name validator-3', copy: true },
       { kind: 'out', text: 'Peer trusted: validator-3' },
       { kind: 'blank' },
       { kind: 'comment', text: '# 3. Join the mesh (add --kernel on Linux for kernel WireGuard)' },
-      { kind: 'cmd', text: 'sudo meshguard up --seed 1.2.3.4:51821' },
+      { kind: 'cmd', text: 'sudo meshguard up --seed 1.2.3.4:51821', copy: true },
       { kind: 'accent', text: 'mesh IPs: 10.99.189.145, fd99:6d67::bd91 (mg0, mtu 1420)' },
       { kind: 'accent', text: 'peer joined: 10.99.42.17 validator-3 [Noise_IKpsk2 complete]' },
     ],
@@ -151,23 +159,29 @@ const workflows: WorkflowStep[] = [
     id: 'org',
     label: 'Org fleet',
     filename: 'org-pki.sh',
+    copyLabel: 'Copy commands',
     lines: [
       { kind: 'comment', text: '# 1. Create an offline organization signing key' },
-      { kind: 'cmd', text: 'meshguard org-keygen' },
+      { kind: 'cmd', text: 'meshguard org-keygen', copy: true },
       { kind: 'blank' },
       { kind: 'comment', text: '# 2. Issue a v2 certificate binding the node WireGuard key' },
       {
         kind: 'cmd',
         text: 'meshguard org-sign ./node.pub --name node-1 --wg-pubkey ./node.wg.pub',
+        copy: true,
       },
-      { kind: 'out', text: 'Wrote signed v2 node.cert (314 bytes)' },
+      { kind: 'out', text: "Certificate signed for 'node-1' (version v2)." },
+      {
+        kind: 'out',
+        text: '  saved to: ~/.config/meshguard/node-1.cert (copy to node as node.cert)',
+      },
       { kind: 'blank' },
       { kind: 'comment', text: '# 3. Trust the org public key once across your fleet' },
-      { kind: 'cmd', text: 'meshguard trust ./org.pub --org --name example-org' },
+      { kind: 'cmd', text: 'meshguard trust ./org.pub --org --name example-org', copy: true },
       { kind: 'accent', text: 'Trusted organization: example-org (auto-admits valid certs)' },
       { kind: 'blank' },
       { kind: 'comment', text: '# 4. Revoke a compromised node across SWIM gossip' },
-      { kind: 'cmd', text: 'meshguard org-revoke ./node.pub' },
+      { kind: 'cmd', text: 'meshguard org-revoke ./node.pub', copy: true },
     ],
     notes: [
       {
@@ -186,20 +200,22 @@ const workflows: WorkflowStep[] = [
     id: 'relay',
     label: 'Opaque relay',
     filename: 'opaque-relay.sh',
+    copyLabel: 'Copy commands',
     lines: [
       { kind: 'comment', text: '# 1. Admit only trusted org certificates or authorized keys' },
-      { kind: 'cmd', text: 'meshguard trust ./org.pub --org --name example-org' },
+      { kind: 'cmd', text: 'meshguard trust ./org.pub --org --name example-org', copy: true },
       { kind: 'blank' },
       { kind: 'comment', text: '# 2. Start a gossip-only opaque relay (no TUN or root needed)' },
       {
         kind: 'cmd',
         text: 'meshguard up --gossip-only --opaque --reply-pps 5000',
+        copy: true,
       },
       { kind: 'accent', text: 'opaque relay active: zero client gossip, Noise proof required' },
       { kind: 'out', text: 'per-client cap: 50 pps / 256 KiB/s · global cap: 20,000 pps' },
       { kind: 'blank' },
       { kind: 'comment', text: '# 3. Live-reload keys and org certs without dropping sessions' },
-      { kind: 'cmd', text: 'kill -HUP $(pidof meshguard)' },
+      { kind: 'cmd', text: 'kill -HUP $(pidof meshguard)', copy: true },
     ],
     notes: [
       {
@@ -218,23 +234,40 @@ const workflows: WorkflowStep[] = [
     id: 'browser',
     label: 'Browser WASM',
     filename: 'browser-client.mjs',
+    copyLabel: 'Copy snippet',
     lines: [
-      { kind: 'cmd', text: "import { MeshguardWasm } from '@meshguard/web';" },
+      { kind: 'cmd', text: "import { MeshguardWasm } from '@meshguard/web';", copy: true },
       {
         kind: 'cmd',
         text: "import { MeshguardRelayClient } from '@meshguard/web/relay-protocol';",
+        copy: true,
       },
-      { kind: 'blank' },
-      { kind: 'cmd', text: 'const core = await MeshguardWasm.load();' },
-      { kind: 'cmd', text: 'const identity = core.createIdentity(seed32);' },
-      { kind: 'blank' },
-      { kind: 'cmd', text: 'const client = new MeshguardRelayClient({' },
-      { kind: 'out', text: "  identity, url: 'wss://app.example.com/meshguard-web/ws'," },
-      { kind: 'out', text: '  relay: { publicKey: relayKey, wgPublicKey: relayWgKey }, pass,' },
-      { kind: 'cmd', text: '});' },
-      { kind: 'cmd', text: 'const peer = client.addContact(peerKey, peerWgKey);' },
-      { kind: 'accent', text: "client.addEventListener('message', (e) => handle(e.detail.data));" },
-      { kind: 'accent', text: "client.connect(); client.send(peer, 'hello from wasm');" },
+      { kind: 'blank', copy: true },
+      { kind: 'cmd', text: 'const core = await MeshguardWasm.load();', copy: true },
+      { kind: 'cmd', text: 'const identity = core.createIdentity(seed32);', copy: true },
+      { kind: 'blank', copy: true },
+      { kind: 'cmd', text: 'const client = new MeshguardRelayClient({', copy: true },
+      { kind: 'out', text: "  identity, url: 'wss://app.example.com/meshguard-web/ws',", copy: true },
+      { kind: 'out', text: '  relay: { publicKey: relayKey, wgPublicKey: relayWgKey }, pass,', copy: true },
+      { kind: 'cmd', text: '});', copy: true },
+      { kind: 'cmd', text: 'const peer = client.addContact(peerKey, peerWgKey);', copy: true },
+      {
+        kind: 'accent',
+        text: "client.addEventListener('message', (e) => handle(e.detail.data));",
+        copy: true,
+      },
+      {
+        kind: 'accent',
+        text: "client.addEventListener('state', (e) => {",
+        copy: true,
+      },
+      {
+        kind: 'accent',
+        text: "  if (e.detail.state === 'connected') client.send(peer, 'hello from wasm');",
+        copy: true,
+      },
+      { kind: 'accent', text: '});', copy: true },
+      { kind: 'cmd', text: 'client.connect();', copy: true },
     ],
     notes: [
       {
@@ -261,8 +294,8 @@ const currentWorkflow = computed(
 
 async function copyWorkflowCode() {
   const plain = currentWorkflow.value.lines
-    .filter((l) => l.kind === 'cmd')
-    .map((l) => l.text ?? '')
+    .filter((l) => l.copy)
+    .map((l) => (l.kind === 'blank' ? '' : (l.text ?? '')))
     .join('\n')
   try {
     await navigator.clipboard.writeText(plain)
@@ -612,7 +645,7 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="mg-copy-btn mg-copy-btn-subtle"
-                :aria-label="copiedWorkflow ? 'Copied commands' : 'Copy commands'"
+                :aria-label="copiedWorkflow ? 'Copied' : currentWorkflow.copyLabel"
                 @click="copyWorkflowCode"
               >
                 <svg
@@ -653,7 +686,7 @@ onUnmounted(() => {
                     stroke-linejoin="round"
                   />
                 </svg>
-                <span>{{ copiedWorkflow ? 'Copied' : 'Copy commands' }}</span>
+                <span>{{ copiedWorkflow ? 'Copied' : currentWorkflow.copyLabel }}</span>
               </button>
             </div>
             <pre class="mg-code-pre"><code><template v-for="(line, idx) in currentWorkflow.lines" :key="idx"><span v-if="line.kind === 'comment'" class="tok-comment">{{ line.text }}
