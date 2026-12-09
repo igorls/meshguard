@@ -909,22 +909,84 @@ fn cmdOrgRevoke(allocator: std.mem.Allocator, node_key_arg: []const u8, extra_ar
     try stdout.writeStreamingAll(zio(), "\nThis revocation will be broadcast to known peers on next 'meshguard up'.\n");
 }
 
-fn loadPendingOrgRevocations(
+const StartupTrust = struct {
+    authorized_peers: []lib.identity.Trust.AuthorizedPeer = &.{},
+    trusted_orgs: []lib.identity.Trust.TrustedOrg = &.{},
+    org_revocations: []lib.protocol.Messages.OrgCertRevoke = &.{},
+
+    fn deinit(self: *StartupTrust, allocator: std.mem.Allocator) void {
+        for (self.authorized_peers) |peer| allocator.free(peer.name);
+        if (self.authorized_peers.len > 0) allocator.free(self.authorized_peers);
+        for (self.trusted_orgs) |org| allocator.free(org.name);
+        if (self.trusted_orgs.len > 0) allocator.free(self.trusted_orgs);
+        if (self.org_revocations.len > 0) allocator.free(self.org_revocations);
+        self.* = .{};
+    }
+};
+
+const StartupTrustDiag = struct {
+    source: []const u8 = "",
+    err: ?anyerror = null,
+};
+
+/// Load trust lists and pending org revocations at daemon startup, failing closed
+/// on any real filesystem/permission error (treating only `FileNotFound` as empty)
+/// and refusing to start an unconfigured open mesh on non-relay nodes unless
+/// `--open` was explicitly passed (P0-10).
+fn loadStartupTrust(
     allocator: std.mem.Allocator,
     config_dir: []const u8,
-    swim: *lib.discovery.Swim.SwimProtocol,
-    stdout: std.Io.File,
-) !void {
-    const revokes = try lib.identity.Org.loadOrgRevocations(allocator, config_dir);
-    defer allocator.free(revokes);
+    open_mode: bool,
+    is_relay: bool,
+    diag: ?*StartupTrustDiag,
+) !StartupTrust {
+    var result = StartupTrust{};
+    errdefer result.deinit(allocator);
 
-    for (revokes) |rev| {
-        swim.queueOrgCertRevoke(rev);
+    if (!open_mode) {
+        result.authorized_peers = lib.identity.Trust.loadAuthorizedKeys(allocator, config_dir) catch |err| blk: {
+            if (err == error.FileNotFound) break :blk &.{};
+            if (diag) |d| d.* = .{ .source = "authorized_keys/", .err = err };
+            return err;
+        };
+
+        result.trusted_orgs = lib.identity.Trust.loadTrustedOrgs(allocator, config_dir) catch |err| blk: {
+            if (err == error.FileNotFound) break :blk &.{};
+            if (diag) |d| d.* = .{ .source = "trusted_orgs/", .err = err };
+            return err;
+        };
+
+        if (result.authorized_peers.len == 0 and result.trusted_orgs.len == 0 and !is_relay) {
+            return error.EmptyTrustList;
+        }
     }
 
-    if (revokes.len > 0) {
-        try writeFormatted(stdout, "  org revocations: {d} pending broadcast(s)\n", .{revokes.len});
+    result.org_revocations = lib.identity.Org.loadOrgRevocations(allocator, config_dir) catch |err| blk: {
+        if (err == error.FileNotFound) break :blk &.{};
+        if (diag) |d| d.* = .{ .source = "revoked/", .err = err };
+        return err;
+    };
+
+    return result;
+}
+
+/// Load and resolve `services/` policies for `meshguard up`, refusing to start
+/// `--kernel` WireGuard mode when any active policy is configured because kernel
+/// WireGuard bypasses userspace `ServiceFilter` enforcement (P0-14).
+fn loadServiceFilterForUp(
+    config_dir: []const u8,
+    use_kernel_wg: bool,
+    gossip_only: bool,
+    policy_diag: *lib.services.Policy.LoadDiagnostics,
+) !lib.services.Policy.ServiceFilter {
+    const ServicePolicy = lib.services.Policy;
+    var service_filter = try ServicePolicy.ServiceFilter.loadFromDir(config_dir, policy_diag);
+    service_filter.resolveAliases(config_dir);
+    service_filter.resolveOrgNames(config_dir);
+    if (use_kernel_wg and !gossip_only and !service_filter.isAllowAll()) {
+        return error.KernelModeServicePolicyUnsupported;
     }
+    return service_filter;
 }
 
 fn cmdRevoke(allocator: std.mem.Allocator, key_or_name: []const u8) !void {
@@ -1122,6 +1184,41 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
     // Derive WG public key from clamped private key (X25519 base point mult)
     const wg_public_key = std.crypto.dh.X25519.recoverPublicKey(wg_private_key);
 
+    // Validate trust lists and service policies BEFORE creating network
+    // interfaces or binding control sockets, failing closed on I/O errors,
+    // empty non-relay trust without --open (P0-10), malformed policies, or
+    // incompatible --kernel + services/ policies (P0-14).
+    var trust_diag = StartupTrustDiag{};
+    var startup_trust = loadStartupTrust(allocator, config_dir, open_mode, relay_flags.relay, &trust_diag) catch |err| {
+        if (err == error.EmptyTrustList) {
+            try stderr.writeStreamingAll(
+                zio(),
+                "error: refusing to start with an open mesh: no authorized peers or trusted orgs configured\n" ++
+                    "  hint: trust a peer with 'meshguard trust <pubkey>' or an org with 'meshguard trust <org-pubkey> --org'\n" ++
+                    "  hint: pass '--open' explicitly to accept all peers without authentication\n",
+            );
+        } else {
+            try writeFormatted(stderr, "error: refusing to start: failed to read {s}: {s}\n", .{ trust_diag.source, @errorName(err) });
+        }
+        std.process.exit(1);
+    };
+    defer startup_trust.deinit(allocator);
+
+    const ServicePolicy = lib.services.Policy;
+    var policy_diag = ServicePolicy.LoadDiagnostics{};
+    var service_filter = loadServiceFilterForUp(config_dir, use_kernel_wg, gossip_only, &policy_diag) catch |err| {
+        if (err == error.KernelModeServicePolicyUnsupported) {
+            try stderr.writeStreamingAll(
+                zio(),
+                "error: refusing to start: --kernel WireGuard mode bypasses userspace services/ policies\n" ++
+                    "  hint: run in userspace mode (omit --kernel) to enforce services/ policies, or configure nftables/iptables\n",
+            );
+        } else {
+            try writeFormatted(stderr, "error: refusing to start: service policy {f}: {s}\n", .{ &policy_diag, @errorName(err) });
+        }
+        std.process.exit(1);
+    };
+
     // Setup WireGuard interface (kernel or TUN)
     if (use_kernel_wg and !gossip_only) {
         if (comptime @import("builtin").target.os.tag != .linux) {
@@ -1144,6 +1241,15 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
                 }
                 std.process.exit(1);
             };
+
+            // Assign fd99:6d67::/64 mesh IPv6 address on kernel mg0 interface (P0-3).
+            if (lib.wireguard.RtNetlink.getInterfaceIndex(lib.wireguard.Config.DEFAULT_IFNAME)) |ifindex| {
+                lib.wireguard.RtNetlink.addAddress6(ifindex, mesh_ip6, lib.wireguard.Ip.default_mesh_mask6) catch |err| {
+                    try writeFormatted(stderr, "warning: failed to set WG IPv6 address: {s}\n", .{@errorName(err)});
+                };
+            } else |err| {
+                try writeFormatted(stderr, "warning: failed to query WG ifindex for IPv6: {s}\n", .{@errorName(err)});
+            }
         }
     } else {
         // Userspace mode: create TUN interface and configure IP via rtnetlink
@@ -1258,67 +1364,45 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
         try writeFormatted(stdout, "  control socket: {s}\n", .{control.socket_path});
     }
 
-    // Load authorized keys and enable trust enforcement (unless --open)
+    // Apply validated trust lists (loaded fail-closed before socket/interface setup).
     if (!open_mode) {
-        const authorized_peers = lib.identity.Trust.loadAuthorizedKeys(allocator, config_dir) catch &.{};
-        defer {
-            for (authorized_peers) |peer| {
-                allocator.free(peer.name);
-            }
-            allocator.free(authorized_peers);
-        }
-        if (authorized_peers.len > 0) {
-            for (authorized_peers) |peer| {
+        if (startup_trust.authorized_peers.len > 0) {
+            for (startup_trust.authorized_peers) |peer| {
                 swim.addAuthorizedKey(peer.public_key.toBytes());
             }
             swim.enableTrust();
-            try writeFormatted(stdout, "  trust: {d} authorized peer(s)\n", .{authorized_peers.len});
+            try writeFormatted(stdout, "  trust: {d} authorized peer(s)\n", .{startup_trust.authorized_peers.len});
         }
 
-        // Load trusted organizations
-        const trusted_orgs = lib.identity.Trust.loadTrustedOrgs(allocator, config_dir) catch &.{};
-        defer {
-            for (trusted_orgs) |org| {
-                allocator.free(org.name);
-            }
-            allocator.free(trusted_orgs);
-        }
-        if (trusted_orgs.len > 0) {
-            for (trusted_orgs) |org| {
+        if (startup_trust.trusted_orgs.len > 0) {
+            for (startup_trust.trusted_orgs) |org| {
                 swim.addTrustedOrg(org.public_key);
             }
             // Enable trust enforcement when org trust is configured
             if (!swim.enforce_trust) swim.enableTrust();
-            try writeFormatted(stdout, "  org trust: {d} trusted org(s)\n", .{trusted_orgs.len});
+            try writeFormatted(stdout, "  org trust: {d} trusted org(s)\n", .{startup_trust.trusted_orgs.len});
         }
 
         if (!swim.enforce_trust) {
-            if (relay_flags.relay) {
-                // A relay never opens because its trust lists are empty.
-                swim.enableTrust();
-                try stdout.writeStreamingAll(zio(), "  trust: closed, no authorized keys or trusted orgs yet (add them, then reload)\n");
-            } else {
-                try stdout.writeStreamingAll(zio(), "  trust: open, no authorized keys or trusted orgs (--relay refuses everyone instead)\n");
-            }
+            // Only --relay reaches here with empty lists (non-relay failed closed above).
+            swim.enableTrust();
+            try stdout.writeStreamingAll(zio(), "  trust: closed, no authorized keys or trusted orgs yet (add them, then reload)\n");
         }
-
-        trust_reload = .{ .allocator = allocator, .config_dir = config_dir, .stdout = stdout };
-        swim.reload_hook = .{ .ctx = &trust_reload, .run = TrustReload.run };
-        control.reload_flag = &swim.reload_requested;
     } else {
         try stdout.writeStreamingAll(zio(), "  trust: OPEN (accepting all peers)\n");
     }
 
-    // Load service access policies. A malformed policy fails closed: refuse to
-    // start rather than run with an allow-all filter the operator did not write.
-    const ServicePolicy = lib.services.Policy;
-    var policy_diag = ServicePolicy.LoadDiagnostics{};
-    var service_filter = ServicePolicy.ServiceFilter.loadFromDir(config_dir, &policy_diag) catch |err| {
-        try writeFormatted(getStdErr(), "error: refusing to start: service policy {f}: {s}\n", .{ &policy_diag, @errorName(err) });
-        std.process.exit(1);
+    trust_reload = .{
+        .allocator = allocator,
+        .config_dir = config_dir,
+        .stdout = stdout,
+        .service_filter = if (!gossip_only) &service_filter else null,
+        .use_kernel_wg = use_kernel_wg and !gossip_only,
+        .open_mode = open_mode,
     };
-    service_filter.resolveAliases(config_dir);
-    service_filter.resolveOrgNames(config_dir);
+    swim.reload_hook = .{ .ctx = &trust_reload, .run = TrustReload.run };
+    control.reload_flag = &swim.reload_requested;
+
     if (service_filter.global != null or service_filter.peer_count > 0 or service_filter.org_count > 0) {
         try writeFormatted(stdout, "  services: {d} peer, {d} org, {s} global, default={s}\n", .{
             @as(usize, service_filter.peer_count),
@@ -1382,7 +1466,12 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
         try writeFormatted(stdout, "  org cert: {s} (org member)\n", .{cert.getName()});
     } else |_| {}
 
-    try loadPendingOrgRevocations(allocator, config_dir, &swim, stdout);
+    for (startup_trust.org_revocations) |rev| {
+        swim.queueOrgCertRevoke(rev);
+    }
+    if (startup_trust.org_revocations.len > 0) {
+        try writeFormatted(stdout, "  org revocations: {d} pending broadcast(s)\n", .{startup_trust.org_revocations.len});
+    }
 
     // Determine public endpoint: --announce overrides STUN
     if (announce_addr) |addr| {
@@ -1466,9 +1555,9 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             try writeFormatted(stderr, "error: gossip-only loop failed: {s}\n", .{@errorName(err)});
         };
     } else if (use_kernel_wg) {
-        // Kernel mode: SWIM owns the socket
+        // Kernel mode: multiplex SWIM gossip, control socket (status/down/reload), and SIGHUP (P0-14)
         try stdout.writeStreamingAll(zio(), "meshguard is running (kernel WG mode). Press Ctrl+C to stop.\n");
-        swim.run() catch |err| {
+        kernelEventLoop(&swim, &control) catch |err| {
             try writeFormatted(stderr, "error: gossip loop failed: {s}\n", .{@errorName(err)});
         };
     } else {
@@ -2205,13 +2294,18 @@ fn wgOnPeerJoin(ctx: *anyopaque, peer: *const lib.discovery.Membership.Peer) voi
             } else null;
 
             if (comptime @import("builtin").target.os.tag == .linux) {
+                const peer_ip6 = if (std.mem.allEqual(u8, &peer.mesh_ip6, 0))
+                    lib.wireguard.Ip.deriveIpv6FromPubkeyBytes(peer.pubkey)
+                else
+                    peer.mesh_ip6;
                 lib.wireguard.Config.addPeer(lib.wireguard.Config.DEFAULT_IFNAME, .{
                     .public_key = wg_key,
                     .endpoint_addr = endpoint_addr,
                     .endpoint_port = if (endpoint_addr != null) peer.wg_port else 0,
-                    // NOTE (P0-3): kernel WG AllowedIp in src/wireguard/netlink.zig is IPv4-only
-                    // on b5432e4; add peer.mesh_ip6/128 here once netlink.AllowedIp gains IPv6.
-                    .allowed_ips = &.{.{ .addr = peer.mesh_ip, .cidr = 32 }},
+                    .allowed_ips = &.{
+                        lib.wireguard.Netlink.AllowedIp.ipv4(peer.mesh_ip, 32),
+                        lib.wireguard.Netlink.AllowedIp.ipv6(peer_ip6, 128),
+                    },
                     .persistent_keepalive = 25,
                 }) catch {
                     writeFormatted(handler.stdout, "  warning: failed to add WG peer {s}\n", .{ip_str}) catch {};
@@ -2297,13 +2391,18 @@ fn wgOnPeerPunched(ctx: *anyopaque, peer: *const lib.discovery.Membership.Peer, 
 
         if (handler.use_kernel) {
             if (comptime @import("builtin").target.os.tag == .linux) {
+                const peer_ip6 = if (std.mem.allEqual(u8, &peer.mesh_ip6, 0))
+                    lib.wireguard.Ip.deriveIpv6FromPubkeyBytes(peer.pubkey)
+                else
+                    peer.mesh_ip6;
                 lib.wireguard.Config.addPeer(lib.wireguard.Config.DEFAULT_IFNAME, .{
                     .public_key = wg_key,
                     .endpoint_addr = endpoint.addr,
                     .endpoint_port = peer.wg_port,
-                    // NOTE (P0-3): kernel WG AllowedIp in src/wireguard/netlink.zig is IPv4-only
-                    // on b5432e4; add peer.mesh_ip6/128 here once netlink.AllowedIp gains IPv6.
-                    .allowed_ips = &.{.{ .addr = peer.mesh_ip, .cidr = 32 }},
+                    .allowed_ips = &.{
+                        lib.wireguard.Netlink.AllowedIp.ipv4(peer.mesh_ip, 32),
+                        lib.wireguard.Netlink.AllowedIp.ipv6(peer_ip6, 128),
+                    },
                     .persistent_keepalive = 25,
                 }) catch {
                     writeFormatted(handler.stdout, "  warning: failed to update WG peer after punch\n", .{}) catch {};
@@ -3645,14 +3744,17 @@ fn decryptRxWorker(
 
 /// Process a single incoming UDP packet: classify and dispatch to the appropriate handler.
 /// Shared by both GRO (single coalesced buffer) and legacy batch (recvmmsg) receive paths.
-/// Re-reads authorized_keys/, trusted_orgs/ and node.cert on SIGHUP or the
-/// owner's control RELOAD, on the event loop. A read failure keeps the current
-/// lists. Enforcement only ever tightens: a node that enforced trust keeps
-/// enforcing even if its lists become empty.
+/// Re-reads authorized_keys/, trusted_orgs/, revoked/, services/, and node.cert
+/// on SIGHUP or the owner's control RELOAD, on the event loop. A read failure
+/// keeps the current lists/policy. Enforcement only ever tightens: a node that
+/// enforced trust keeps enforcing even if its lists become empty.
 const TrustReload = struct {
     allocator: std.mem.Allocator,
     config_dir: []const u8,
     stdout: std.Io.File,
+    service_filter: ?*lib.services.Policy.ServiceFilter = null,
+    use_kernel_wg: bool = false,
+    open_mode: bool = false,
 
     fn run(raw: *anyopaque, swim: *lib.discovery.Swim.SwimProtocol) void {
         const self: *TrustReload = @ptrCast(@alignCast(raw));
@@ -3662,37 +3764,102 @@ const TrustReload = struct {
     }
 
     fn reload(self: *TrustReload, swim: *lib.discovery.Swim.SwimProtocol) !void {
-        const Trust = lib.identity.Trust;
-        const peers = try Trust.loadAuthorizedKeys(self.allocator, self.config_dir);
-        defer {
-            for (peers) |peer| self.allocator.free(peer.name);
-            self.allocator.free(peers);
-        }
-        const orgs = try Trust.loadTrustedOrgs(self.allocator, self.config_dir);
-        defer {
-            for (orgs) |org| self.allocator.free(org.name);
-            self.allocator.free(orgs);
-        }
-        const keys = try self.allocator.alloc([32]u8, peers.len);
-        defer self.allocator.free(keys);
-        for (peers, keys) |peer, *key| key.* = peer.public_key.toBytes();
-        const org_keys = try self.allocator.alloc([32]u8, orgs.len);
-        defer self.allocator.free(org_keys);
-        for (orgs, org_keys) |org, *key| key.* = org.public_key;
+        var peer_count: usize = 0;
+        var org_count: usize = 0;
+        var revoke_count: usize = 0;
 
-        swim.replaceTrust(keys, org_keys);
-        if (!swim.enforce_trust and (keys.len > 0 or org_keys.len > 0)) swim.enableTrust();
+        if (!self.open_mode) {
+            const Trust = lib.identity.Trust;
+            const peers = try Trust.loadAuthorizedKeys(self.allocator, self.config_dir);
+            defer {
+                for (peers) |peer| self.allocator.free(peer.name);
+                self.allocator.free(peers);
+            }
+            const orgs = try Trust.loadTrustedOrgs(self.allocator, self.config_dir);
+            defer {
+                for (orgs) |org| self.allocator.free(org.name);
+                self.allocator.free(orgs);
+            }
+            const revokes = try lib.identity.Org.loadOrgRevocations(self.allocator, self.config_dir);
+            defer self.allocator.free(revokes);
 
-        // Our own certificate may have been renewed.
+            const keys = try self.allocator.alloc([32]u8, peers.len);
+            defer self.allocator.free(keys);
+            for (peers, keys) |peer, *key| key.* = peer.public_key.toBytes();
+            const org_keys = try self.allocator.alloc([32]u8, orgs.len);
+            defer self.allocator.free(org_keys);
+            for (orgs, org_keys) |org, *key| key.* = org.public_key;
+
+            swim.replaceTrust(keys, org_keys);
+            if (!swim.enforce_trust and (keys.len > 0 or org_keys.len > 0)) swim.enableTrust();
+
+            // NOTE: post-merge with p0-wire-trust, switch to swim.replaceRevocations(revokes) if added.
+            for (revokes) |rev| {
+                swim.queueOrgCertRevoke(rev);
+            }
+
+            peer_count = keys.len;
+            org_count = org_keys.len;
+            revoke_count = revokes.len;
+        }
+
+        // Our own certificate may have been renewed or deleted.
         const cert_path = try std.fs.path.join(self.allocator, &.{ self.config_dir, "node.cert" });
         defer self.allocator.free(cert_path);
         if (lib.identity.Org.loadCertificate(self.allocator, cert_path)) |cert| {
             var wire: [lib.protocol.Messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
             cert.serialize(&wire);
             swim.setOrgCert(wire);
-        } else |_| {}
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                if (swim.our_org_cert != null) {
+                    swim.clearOrgCert();
+                    writeFormatted(self.stdout, "  org cert cleared (node.cert removed)\n", .{}) catch {};
+                }
+            },
+            else => {
+                writeFormatted(self.stdout, "  org cert reload failed ({s}); keeping current certificate\n", .{@errorName(err)}) catch {};
+            },
+        }
 
-        try writeFormatted(self.stdout, "  trust reloaded: {d} authorized peer(s), {d} trusted org(s)\n", .{ keys.len, org_keys.len });
+        // Reload services/ policies safely; reject malformed/incompatible reloads without losing good policy.
+        var services_reloaded = false;
+        if (self.service_filter) |sf| {
+            const ServicePolicy = lib.services.Policy;
+            var policy_diag = ServicePolicy.LoadDiagnostics{};
+            if (ServicePolicy.ServiceFilter.loadFromDir(self.config_dir, &policy_diag)) |loaded_filter| {
+                var next_filter = loaded_filter;
+                next_filter.resolveAliases(self.config_dir);
+                next_filter.resolveOrgNames(self.config_dir);
+                if (self.use_kernel_wg and !next_filter.isAllowAll()) {
+                    writeFormatted(
+                        self.stdout,
+                        "  service policy reload rejected: --kernel mode bypasses userspace services/ policies; keeping current policy\n",
+                        .{},
+                    ) catch {};
+                } else {
+                    sf.* = next_filter;
+                    services_reloaded = true;
+                }
+            } else |err| {
+                writeFormatted(
+                    self.stdout,
+                    "  service policy reload failed ({f}: {s}); keeping current policy\n",
+                    .{ &policy_diag, @errorName(err) },
+                ) catch {};
+            }
+        }
+
+        if (!self.open_mode) {
+            try writeFormatted(self.stdout, "  trust reloaded: {d} authorized peer(s), {d} trusted org(s), {d} revocation(s){s}\n", .{
+                peer_count,
+                org_count,
+                revoke_count,
+                if (services_reloaded) @as([]const u8, ", services reloaded") else @as([]const u8, ""),
+            });
+        } else if (services_reloaded) {
+            try self.stdout.writeStreamingAll(zio(), "  services policy reloaded\n");
+        }
     }
 };
 
@@ -4172,6 +4339,36 @@ fn gossipOnlyEventLoop(
             if (ready.control) {
                 _ = control_socket.pollNow();
             }
+            const now_ns = nowAwakeNs();
+            if (control_socket.transfersActive() or ready.control or (now_ns - last_xfer_tick_ns >= 200 * std.time.ns_per_ms)) {
+                control_socket.tickTransfers();
+                last_xfer_tick_ns = now_ns;
+            }
+        }
+    }
+}
+
+/// Linux `--kernel` WireGuard event loop: multiplexes SWIM gossip UDP,
+/// control socket (`STATUS`, `PEERS`, `RELOAD`, `STOP`, messaging, transfers),
+/// and `SIGHUP` trust reloads so operational IPC works identically to userspace
+/// and gossip-only modes (P0-14).
+fn kernelEventLoop(
+    swim: *lib.discovery.Swim.SwimProtocol,
+    control_socket: *lib.services.Control.ControlSocket,
+) !void {
+    var last_xfer_tick_ns: i128 = 0;
+    while (swim.running.load(.acquire)) {
+        if (comptime @import("builtin").target.os.tag == .windows) {
+            try swim.tick();
+            _ = control_socket.poll();
+            control_socket.tickTransfers();
+        } else {
+            const ready = waitForGossipOrControl(swim, control_socket, -1);
+            if (ready.control) {
+                _ = control_socket.pollNow();
+                if (!swim.running.load(.acquire)) break;
+            }
+            try swim.tickWithTimeout(0);
             const now_ns = nowAwakeNs();
             if (control_socket.transfersActive() or ready.control or (now_ns - last_xfer_tick_ns >= 200 * std.time.ns_per_ms)) {
                 control_socket.tickTransfers();
@@ -4937,6 +5134,11 @@ fn cmdStatus(allocator: std.mem.Allocator) !void {
                 peer.allowed_ip[0], peer.allowed_ip[1], peer.allowed_ip[2], peer.allowed_ip[3],
                 peer.allowed_cidr,
             });
+        }
+        if (peer.allowed_cidr6 != 0) {
+            var peer_ip6_buf: [64]u8 = undefined;
+            const peer_ip6_str = lib.wireguard.Ip.formatIpv6(peer.allowed_ip6, &peer_ip6_buf);
+            try writeFormatted(stdout, "    mesh ipv6: {s}/{d}\n", .{ peer_ip6_str, peer.allowed_cidr6 });
         }
 
         // Endpoint
@@ -6257,6 +6459,335 @@ test "DP-3 prepareCoalescedHeader preserves final TCP PSH flag and updates IP/GS
     try std.testing.expectEqual(@as(u16, 100), vhdr.gso_size);
     try std.testing.expectEqual(@as(u16, 40), vhdr.hdr_len);
     try std.testing.expectEqual(Offload.F_NEEDS_CSUM, vhdr.flags);
+}
+
+test {
+    // Ensure LAN discovery tests execute as part of `zig build test` on all platforms.
+    _ = lib.discovery.Lan;
+}
+
+test "P0-9 TrustReload reloads revocations, services policies, rejects bad policy, and clears deleted node.cert" {
+    const prev_io = runtime_io;
+    runtime_io = std.Io.Threaded.global_single_threaded.io();
+    defer runtime_io = prev_io;
+
+    const allocator = std.testing.allocator;
+    const Org = lib.identity.Org;
+    const Trust = lib.identity.Trust;
+    const ServicePolicy = lib.services.Policy;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(zio(), ".", allocator);
+    defer allocator.free(tmp_path);
+
+    const log_path = try std.fs.path.join(allocator, &.{ tmp_path, "reload.log" });
+    defer allocator.free(log_path);
+    const log_file = try std.Io.Dir.createFileAbsolute(zio(), log_path, .{});
+    defer log_file.close(zio());
+
+    var sock = try lib.net.Udp.UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer sock.close();
+
+    const DeadCounter = struct {
+        dead_count: usize = 0,
+        last_dead: [32]u8 = @splat(0),
+
+        fn onJoin(_: *anyopaque, _: *const lib.discovery.Membership.Peer) void {}
+        fn onDead(raw: *anyopaque, pubkey: [32]u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.dead_count += 1;
+            self.last_dead = pubkey;
+        }
+        fn onPunched(_: *anyopaque, _: *const lib.discovery.Membership.Peer, _: @import("protocol/messages.zig").Endpoint) void {}
+    };
+    var dead_counter = DeadCounter{};
+
+    const our_kp = lib.identity.Keys.generate();
+    const victim_kp = lib.identity.Keys.generate();
+    const org_kp = Org.generateOrgKeyPair();
+    const org_pk = org_kp.public_key.toBytes();
+    const our_pk = our_kp.public_key.toBytes();
+    const victim_pk = victim_kp.public_key.toBytes();
+
+    var membership = lib.discovery.Membership.MembershipTable.init(allocator, 15000);
+    defer membership.deinit();
+    var swim = lib.discovery.Swim.SwimProtocol.init(
+        &membership,
+        sock,
+        .{},
+        our_pk,
+        @splat(0x22),
+        .{ 10, 99, 0, 1 },
+        51830,
+        .{
+            .ctx = @ptrCast(&dead_counter),
+            .onPeerJoin = DeadCounter.onJoin,
+            .onPeerDead = DeadCounter.onDead,
+            .onPeerPunched = DeadCounter.onPunched,
+        },
+    );
+
+    // 1. Seed trusted_orgs/acme.org, node.cert, and services/global.policy (allow tcp 22, deny all).
+    var org_b64: [44]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&org_b64, &org_pk);
+    try Trust.addTrustedOrg(allocator, tmp_path, &org_b64, "acme");
+
+    const our_cert = try Org.issueCertificate(org_kp, our_pk, "self-node", 0);
+    const cert_path = try std.fs.path.join(allocator, &.{ tmp_path, "node.cert" });
+    defer allocator.free(cert_path);
+    try Org.saveCertificate(allocator, cert_path, &our_cert);
+
+    try tmp_dir.dir.createDirPath(zio(), "services");
+    try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "services/global.policy", .data = "allow tcp 22\ndeny all\n" });
+
+    var sf = ServicePolicy.ServiceFilter{};
+    var reloader = TrustReload{
+        .allocator = allocator,
+        .config_dir = tmp_path,
+        .stdout = log_file,
+        .service_filter = &sf,
+    };
+
+    try reloader.reload(&swim);
+    try std.testing.expect(swim.enforce_trust);
+    try std.testing.expectEqual(@as(usize, 1), swim.trusted_org_count);
+    try std.testing.expect(swim.our_org_cert != null);
+    try std.testing.expect(!sf.isAllowAll());
+    try std.testing.expect(sf.check(victim_pk, org_pk, .tcp, 22));
+    try std.testing.expect(!sf.check(victim_pk, org_pk, .tcp, 8080));
+
+    // 2. Add an org-certified alive peer, then drop a revocation in revoked/, delete node.cert,
+    //    and switch services/global.policy to allow tcp 443 only.
+    const victim_cert = try Org.issueCertificate(org_kp, victim_pk, "victim", 0);
+    var victim_cert_wire: [lib.protocol.Messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
+    victim_cert.serialize(&victim_cert_wire);
+    try membership.upsert(.{
+        .pubkey = victim_pk,
+        .name = "",
+        .state = .alive,
+        .gossip_endpoint = @import("protocol/messages.zig").Endpoint.initV4(.{ 127, 0, 0, 1 }, 51822),
+        .wg_pubkey = @splat(0x33),
+        .mesh_ip = .{ 10, 99, 0, 2 },
+        .mesh_ip6 = lib.wireguard.Ip.deriveIpv6FromPubkeyBytes(victim_pk),
+        .wg_port = 51830,
+        .lamport = 1,
+        .last_seen_ns = 1,
+        .suspected_at_ns = null,
+        .last_rtt_ns = null,
+        .handshake_complete = true,
+        .org_pubkey = org_pk,
+    });
+
+    const rev = try Org.issueOrgRevoke(org_kp, victim_pk, 2, 100);
+    const rev_path = try Org.saveOrgRevoke(allocator, tmp_path, rev);
+    defer allocator.free(rev_path);
+    try std.Io.Dir.cwd().deleteFile(zio(), cert_path);
+    try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "services/global.policy", .data = "allow tcp 443\ndeny all\n" });
+
+    try reloader.reload(&swim);
+    // Deleted node.cert MUST clear our_org_cert.
+    try std.testing.expect(swim.our_org_cert == null);
+    // Revocation MUST be loaded, retained, and immediately evict the revoked peer.
+    try std.testing.expectEqual(@as(usize, 1), swim.org_revoke_count);
+    try std.testing.expectEqual(@as(usize, 1), dead_counter.dead_count);
+    try std.testing.expectEqualSlices(u8, &victim_pk, &dead_counter.last_dead);
+    try std.testing.expectEqual(lib.discovery.Membership.PeerState.dead, membership.peers.get(victim_pk).?.state);
+    // Updated service policy MUST take effect.
+    try std.testing.expect(!sf.check(victim_pk, org_pk, .tcp, 22));
+    try std.testing.expect(sf.check(victim_pk, org_pk, .tcp, 443));
+
+    // 3. Corrupt services/global.policy -> reload MUST keep existing good policy intact!
+    try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "services/global.policy", .data = "bogus_action tcp 9999\n" });
+    try reloader.reload(&swim);
+    try std.testing.expect(!sf.check(victim_pk, org_pk, .tcp, 22));
+    try std.testing.expect(sf.check(victim_pk, org_pk, .tcp, 443));
+}
+
+test "P0-10 & P0-14 loadStartupTrust and loadServiceFilterForUp enforce fail-closed defaults and kernel guard" {
+    const prev_io = runtime_io;
+    runtime_io = std.Io.Threaded.global_single_threaded.io();
+    defer runtime_io = prev_io;
+
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(zio(), ".", allocator);
+    defer allocator.free(tmp_path);
+
+    // 1. Empty trust dirs on non-relay without --open MUST refuse to start (fail-closed).
+    try std.testing.expectError(error.EmptyTrustList, loadStartupTrust(allocator, tmp_path, false, false, null));
+
+    // 2. Empty trust dirs on --relay without --open is allowed (starts closed).
+    var relay_trust = try loadStartupTrust(allocator, tmp_path, false, true, null);
+    defer relay_trust.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), relay_trust.authorized_peers.len);
+    try std.testing.expectEqual(@as(usize, 0), relay_trust.trusted_orgs.len);
+
+    // 3. Explicit --open is allowed on empty trust dirs.
+    var open_trust = try loadStartupTrust(allocator, tmp_path, true, false, null);
+    defer open_trust.deinit(allocator);
+
+    // 4. Kernel mode with empty services/ succeeds; with active services/ policy fails fast.
+    var diag = lib.services.Policy.LoadDiagnostics{};
+    const empty_sf = try loadServiceFilterForUp(tmp_path, true, false, &diag);
+    try std.testing.expect(empty_sf.isAllowAll());
+
+    try tmp_dir.dir.createDirPath(zio(), "services");
+    try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "services/global.policy", .data = "allow tcp 22\ndeny all\n" });
+    try std.testing.expectError(error.KernelModeServicePolicyUnsupported, loadServiceFilterForUp(tmp_path, true, false, &diag));
+    // Userspace mode (use_kernel_wg = false) accepts the same policy.
+    const user_sf = try loadServiceFilterForUp(tmp_path, false, false, &diag);
+    try std.testing.expect(!user_sf.isAllowAll());
+
+    // 5. Real filesystem error on trusted_orgs/ (regular file where dir expected) MUST NOT be swallowed.
+    try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "trusted_orgs", .data = "not a directory" });
+    var trust_diag = StartupTrustDiag{};
+    try std.testing.expectError(error.NotDir, loadStartupTrust(allocator, tmp_path, false, true, &trust_diag));
+    try std.testing.expectEqualStrings("trusted_orgs/", trust_diag.source);
+}
+
+test "P0-14 kernelEventLoop serves STATUS, RELOAD, and STOP over Unix control socket" {
+    if (comptime @import("builtin").target.os.tag != .linux) return;
+    const prev_io = runtime_io;
+    runtime_io = std.Io.Threaded.global_single_threaded.io();
+    defer runtime_io = prev_io;
+
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(zio(), ".", allocator);
+    defer allocator.free(tmp_path);
+
+    // Keep the Unix socket path under /tmp so it stays well within sockaddr_un.sun_path (108 bytes).
+    var rand_bytes: [8]u8 = undefined;
+    zio().random(&rand_bytes);
+    const sock_path = try std.fmt.allocPrint(allocator, "/tmp/mg-kloop-{x}.sock", .{std.fmt.bytesToHex(rand_bytes, .lower)});
+    defer allocator.free(sock_path);
+    defer std.Io.Dir.cwd().deleteFile(zio(), sock_path) catch {};
+
+    const log_path = try std.fs.path.join(allocator, &.{ tmp_path, "kernel-ctrl.log" });
+    defer allocator.free(log_path);
+    const log_file = try std.Io.Dir.createFileAbsolute(zio(), log_path, .{});
+    defer log_file.close(zio());
+
+    var udp_sock = try lib.net.Udp.UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer udp_sock.close();
+
+    var membership = lib.discovery.Membership.MembershipTable.init(allocator, 15000);
+    defer membership.deinit();
+
+    var control = try lib.services.Control.ControlSocket.init(
+        allocator,
+        &membership,
+        @splat(0x41),
+        .{ 10, 99, 0, 9 },
+        @splat(0x42),
+        sock_path,
+    );
+    defer control.deinit(allocator);
+
+    var swim = lib.discovery.Swim.SwimProtocol.init(
+        &membership,
+        udp_sock,
+        .{},
+        @splat(0x41),
+        @splat(0x43),
+        .{ 10, 99, 0, 9 },
+        51830,
+        null,
+    );
+    // Start with a non-null org cert; there is no node.cert in tmp_path, so RELOAD must clear it.
+    swim.setOrgCert(@splat(0xAB));
+    control.setStopFlag(&swim.running);
+
+    const HookCtx = struct {
+        reloader: TrustReload,
+        reloads_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+        fn run(raw: *anyopaque, s: *lib.discovery.Swim.SwimProtocol) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            TrustReload.run(@ptrCast(&self.reloader), s);
+            _ = self.reloads_done.fetchAdd(1, .release);
+        }
+    };
+    var hook_ctx = HookCtx{
+        .reloader = .{
+            .allocator = allocator,
+            .config_dir = tmp_path,
+            .stdout = log_file,
+        },
+    };
+    swim.reload_hook = .{ .ctx = @ptrCast(&hook_ctx), .run = HookCtx.run };
+    control.reload_flag = &swim.reload_requested;
+    try control.listen();
+
+    const sendUnixLine = struct {
+        fn send(path: []const u8, cmd: []const u8, out: []u8) !usize {
+            const fd = std.c.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+            if (fd < 0) return error.SocketCreateFailed;
+            defer _ = std.c.close(fd);
+
+            var addr = std.mem.zeroes(posix.sockaddr.un);
+            addr.family = posix.AF.UNIX;
+            @memcpy(addr.path[0..path.len], path);
+            const addr_len: posix.socklen_t = @intCast(@offsetOf(posix.sockaddr.un, "path") + path.len + 1);
+            if (std.c.connect(fd, @ptrCast(&addr), addr_len) != 0) return error.ConnectFailed;
+
+            var written: usize = 0;
+            while (written < cmd.len) {
+                const rc = std.c.write(fd, cmd[written..].ptr, cmd.len - written);
+                if (rc <= 0) return error.WriteFailed;
+                written += @intCast(rc);
+            }
+
+            var used: usize = 0;
+            while (used < out.len) {
+                const rc = std.c.read(fd, out[used..].ptr, out.len - used);
+                if (rc <= 0) break;
+                used += @intCast(rc);
+                if (std.mem.indexOfScalar(u8, out[0..used], '\n')) |nl_idx| return nl_idx + 1;
+            }
+            return used;
+        }
+    }.send;
+
+    const loop_thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *lib.discovery.Swim.SwimProtocol, c: *lib.services.Control.ControlSocket) void {
+            kernelEventLoop(s, c) catch {};
+        }
+    }.run, .{ &swim, &control });
+    var joined = false;
+    defer if (!joined) {
+        swim.stop();
+        loop_thread.join();
+    };
+
+    var resp_buf: [2048]u8 = undefined;
+    const status_len = try sendUnixLine(sock_path, "STATUS\n", &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..status_len], "\"running\":true") != null);
+
+    const reload_len = try sendUnixLine(sock_path, "RELOAD\n", &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..reload_len], "\"reloading\":true") != null);
+
+    var reloaded = false;
+    for (0..50) |_| {
+        if (hook_ctx.reloads_done.load(.acquire) >= 1) {
+            reloaded = true;
+            break;
+        }
+        std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(10 * std.time.ns_per_ms), .awake) catch {};
+    }
+    try std.testing.expect(reloaded);
+
+    const stop_len = try sendUnixLine(sock_path, "STOP\n", &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..stop_len], "\"ok\":true") != null);
+
+    loop_thread.join();
+    joined = true;
+
+    // Checked race-free after kernelEventLoop exited: deleted node.cert cleared our_org_cert.
+    try std.testing.expect(swim.our_org_cert == null);
 }
 
 // ─── Agent & E2EE Messaging Commands ───

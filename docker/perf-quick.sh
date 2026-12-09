@@ -16,9 +16,9 @@ sleep 1
 
 echo "[2] Start meshguard"
 MG_IP_A=$(lxc exec $CT_A -- sh -c "ip -4 addr show eth0 | grep inet | awk '{print \$2}' | cut -d/ -f1")
-lxc exec $CT_A -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard nohup meshguard up --encrypt-workers 8 </dev/null >/dev/null 2>/tmp/mg.err &"
+lxc exec $CT_A -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard nohup meshguard up --encrypt-workers 8 --open </dev/null >/dev/null 2>/tmp/mg.err &"
 sleep 2
-lxc exec $CT_B -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard nohup meshguard up --seed $MG_IP_A:51821 --encrypt-workers 8 </dev/null >/dev/null 2>/tmp/mg.err &"
+lxc exec $CT_B -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard nohup meshguard up --seed $MG_IP_A:51821 --encrypt-workers 8 --open </dev/null >/dev/null 2>/tmp/mg.err &"
 sleep 8
 
 MESH_IP=$(lxc exec $CT_A -- sh -c "ip -4 addr show mg0 2>/dev/null | grep inet | awk '{print \$2}' | cut -d/ -f1")

@@ -51,9 +51,9 @@ if [ -n "$ENCRYPT_WORKERS" ]; then
     EXTRA_ARGS="--encrypt-workers $ENCRYPT_WORKERS"
 fi
 
-lxc exec $CT_A -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard meshguard up $EXTRA_ARGS </dev/null >/dev/null 2>/tmp/meshguard.stderr &"
+lxc exec $CT_A -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard meshguard up $EXTRA_ARGS --open </dev/null >/dev/null 2>/tmp/meshguard.stderr &"
 sleep 2
-lxc exec $CT_B -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard meshguard up --seed $MG_IP_A:51821 $EXTRA_ARGS </dev/null >/dev/null 2>/tmp/meshguard.stderr &"
+lxc exec $CT_B -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard meshguard up --seed $MG_IP_A:51821 $EXTRA_ARGS --open </dev/null >/dev/null 2>/tmp/meshguard.stderr &"
 sleep 8
 
 # Get mesh IP

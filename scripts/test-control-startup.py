@@ -125,13 +125,16 @@ class ControlStartup(unittest.TestCase):
             with self.subTest(channel=channel):
                 self.rejected(["apprecv", channel], "ExplicitControlSocketUnavailable")
 
-    def start_args(self):
+    def start_args(self, open_mode=True):
         subprocess.run([str(BINARY), "keygen"], env=self.env, capture_output=True, check=True, timeout=10)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.bind(("127.0.0.1", 0))
             port = udp.getsockname()[1]
-        return [str(BINARY), "up", "--no-tun", "--announce", "127.0.0.1",
+        args = [str(BINARY), "up", "--no-tun", "--announce", "127.0.0.1",
                 "--gossip-port", str(port)]
+        if open_mode:
+            args.append("--open")
+        return args
 
     def stop_child(self, child):
         if child.poll() is None:
@@ -261,6 +264,44 @@ class ControlStartup(unittest.TestCase):
         self.assertEqual(commands, [b"APPRECV example-v1\n"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "From: " + "a" * 64 + "\nChannel: example-v1\nPayload:\n" + payload + "\n")
+
+    def test_empty_trust_refuses_to_start_without_open(self):
+        args = self.start_args(open_mode=False)
+        result = subprocess.run(args, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        combined = result.stdout + result.stderr
+        self.assertIn("refusing to start", combined)
+        self.assertIn("meshguard trust", combined)
+        self.assertIn("--open", combined)
+        if os.name != "nt":
+            self.assertFalse(Path(self.env["MESHGUARD_CONTROL_PATH"]).exists())
+
+    def test_unreadable_trust_dir_fails_closed(self):
+        args = self.start_args(open_mode=False)
+        # Replacing trusted_orgs with a regular file triggers NotDir even as root or on Windows.
+        (self.config / "trusted_orgs").write_text("not a directory", encoding="utf-8")
+        result = subprocess.run(args, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        combined = result.stdout + result.stderr
+        self.assertIn("refusing to start", combined)
+        self.assertIn("trusted_orgs/", combined)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux --kernel mode only")
+    def test_kernel_mode_refuses_active_service_policy(self):
+        subprocess.run([str(BINARY), "keygen"], env=self.env, capture_output=True, check=True, timeout=10)
+        subprocess.run([str(BINARY), "service", "allow", "tcp", "22"], env=self.env, capture_output=True,
+                       check=True, timeout=10)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("127.0.0.1", 0))
+            port = udp.getsockname()[1]
+        result = subprocess.run(
+            [str(BINARY), "up", "--kernel", "--open", "--announce", "127.0.0.1", "--gossip-port", str(port)],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        combined = result.stdout + result.stderr
+        self.assertIn("--kernel", combined)
+        self.assertIn("services/", combined)
 
     def test_worst_case_escaped_apprecv(self):
         self.receive_fixture(False)
