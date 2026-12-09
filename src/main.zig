@@ -2969,6 +2969,9 @@ fn stageSegment(
 /// Drain Ready batches from `peer.tx_ring` while closing the post-unlock
 /// missed-flush race (if another worker marked the head batch Ready right
 /// before we released `send_lock`, re-acquire once and flush it).
+/// Never reads non-atomic `PeerTxRing.ring[]` or `.monotonic` `isEmpty()`
+/// outside `send_lock`: `blocked_head` is captured while holding `send_lock`
+/// and post-unlock re-checks only inspect atomic `.state` / `head` / `tail`.
 fn drainPeerTxRingOpportunistic(
     peer: *lib.wireguard.Device.WgPeer,
     pool: *lib.net.Pipeline.DataPlanePool,
@@ -2976,12 +2979,13 @@ fn drainPeerTxRingOpportunistic(
 ) void {
     const Pipeline = lib.net.Pipeline;
     while (peer.tx_ring.send_lock.tryLock()) {
-        flushPeerTxRing(peer, pool, udp_fd);
+        const blocked_head = flushPeerTxRing(peer, pool, udp_fd);
         peer.tx_ring.send_lock.unlock(zio());
-        if (peer.tx_ring.isEmpty()) break;
-        const head_idx = peer.tx_ring.peekHead();
-        if (head_idx >= Pipeline.MAX_BATCHES) break;
-        if (pool.batches[head_idx].state.load(.acquire) != @backingInt(Pipeline.BatchState.Ready)) break;
+        if (blocked_head) |head_idx| {
+            if (pool.batches[head_idx].state.load(.acquire) != @backingInt(Pipeline.BatchState.Ready)) break;
+        } else {
+            if (peer.tx_ring.head.load(.acquire) == peer.tx_ring.tail.load(.acquire)) break;
+        }
     }
 }
 
@@ -3043,11 +3047,13 @@ fn dispatchBatch(
                 pool.freeBuffers(batch.buf_indices[0..batch.count]);
                 pool.freeBatch(batch_idx);
 
-                if (!peer.tx_ring.isEmpty()) {
-                    flushPeerTxRing(peer, pool, udp_fd);
-                }
+                const blocked_head: ?u16 = if (!peer.tx_ring.isEmpty()) flushPeerTxRing(peer, pool, udp_fd) else null;
                 peer.tx_ring.send_lock.unlock(zio());
-                if (!peer.tx_ring.isEmpty()) {
+                if (blocked_head) |head_idx| {
+                    if (pool.batches[head_idx].state.load(.acquire) == @backingInt(Pipeline.BatchState.Ready)) {
+                        drainPeerTxRingOpportunistic(peer, pool, udp_fd);
+                    }
+                } else if (peer.tx_ring.head.load(.acquire) != peer.tx_ring.tail.load(.acquire)) {
                     drainPeerTxRingOpportunistic(peer, pool, udp_fd);
                 }
                 return;
@@ -3139,13 +3145,17 @@ fn cryptoWorkerPipeline(
 
 /// Drain all Ready batches from a peer's TxRing in strict nonce order.
 /// Called while holding peer.tx_ring.send_lock.
+/// Returns the head batch index if draining stopped on a non-Ready batch
+/// (captured while holding `send_lock` so callers can re-check its atomic
+/// `.state` post-unlock without reading `ring[]` locklessly), or `null` if
+/// the ring drained empty.
 /// Uses zero-copy GSO (iovec into pool buffers) with flush-and-continue;
 /// falls back to sendmmsg only if the kernel rejects GSO.
 fn flushPeerTxRing(
     peer: *lib.wireguard.Device.WgPeer,
     pool: *lib.net.Pipeline.DataPlanePool,
     udp_fd: posix.fd_t,
-) void {
+) ?u16 {
     const Pipeline = lib.net.Pipeline;
     const BatchUdp = lib.net.BatchUdp;
 
@@ -3175,13 +3185,17 @@ fn flushPeerTxRing(
     var gso_tx = BatchUdp.ZeroCopyGSOSender{};
     // Sendmmsg fallback — only used if GSO fails
     var mmsg_tx = BatchUdp.BatchSender{};
+    var blocked_head: ?u16 = null;
 
     while (!peer.tx_ring.isEmpty()) {
         const head_idx = peer.tx_ring.peekHead();
         var head_batch = &pool.batches[head_idx];
 
         // Strict ROB: if next sequential batch isn't Ready, stop!
-        if (head_batch.state.load(.acquire) != @backingInt(Pipeline.BatchState.Ready)) break;
+        if (head_batch.state.load(.acquire) != @backingInt(Pipeline.BatchState.Ready)) {
+            blocked_head = head_idx;
+            break;
+        }
 
         var fallback_start: usize = 0;
         var gso_ok = GsoState.available.load(.acquire);
@@ -3263,6 +3277,7 @@ fn flushPeerTxRing(
     if (mmsg_tx.count > 0) {
         _ = mmsg_tx.flush(udp_fd);
     }
+    return blocked_head;
 }
 
 /// Legacy data-plane worker: reads TUN, encrypts, sends UDP (serial).
