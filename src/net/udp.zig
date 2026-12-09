@@ -298,9 +298,12 @@ pub const UdpSocket = struct {
             const IP_PMTUDISC_PROBE: u32 = 3;
             _ = linux.setsockopt(fd, posix.IPPROTO.IP, IP_MTU_DISCOVER, std.mem.asBytes(&IP_PMTUDISC_PROBE), @sizeOf(u32));
 
-            // SO_SNDBUF = 256KB for large GSO super-packets
-            const sndbuf: u32 = 262144;
-            _ = linux.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf), @sizeOf(u32));
+            // SO_SNDBUF = 4 MiB for large GSO bursts (kernel clamps to wmem_max; graceful fallback).
+            const sndbuf_targets = [_]u32{ 4 * 1024 * 1024, 1024 * 1024, 262144 };
+            for (sndbuf_targets) |sndbuf| {
+                const sb_rc = linux.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf), @sizeOf(u32));
+                if (@as(isize, @bitCast(sb_rc)) >= 0) break;
+            }
         }
 
         return .{ .fd = fd, .port = 0 };
@@ -308,24 +311,46 @@ pub const UdpSocket = struct {
 
     /// Ask for kernel socket buffers of `bytes` each way, so bursts are queued
     /// instead of dropped while the event loop is busy. The kernel may cap the
-    /// size (net.core.rmem_max / wmem_max on Linux). Returns the receive
-    /// buffer size obtained, or null where it cannot be read.
+    /// size (net.core.rmem_max / wmem_max on Linux) or reject oversized requests
+    /// (macOS/FreeBSD kern.ipc.maxsockbuf), in which case this steps down
+    /// gracefully. Returns the receive buffer size obtained, or null where it
+    /// cannot be read.
     pub fn setBufferSizes(self: UdpSocket, bytes: u32) ?u32 {
         if (comptime is_windows) {
-            _ = win.setsockopt(self.fd, ws2.SOL.SOCKET, ws2.SO.RCVBUF, @ptrCast(&bytes), @sizeOf(u32));
-            _ = win.setsockopt(self.fd, ws2.SOL.SOCKET, ws2.SO.SNDBUF, @ptrCast(&bytes), @sizeOf(u32));
+            var target = bytes;
+            while (target >= 262144) : (target /= 2) {
+                if (win.setsockopt(self.fd, ws2.SOL.SOCKET, ws2.SO.RCVBUF, @ptrCast(&target), @sizeOf(u32)) == 0) break;
+            }
+            target = bytes;
+            while (target >= 262144) : (target /= 2) {
+                if (win.setsockopt(self.fd, ws2.SOL.SOCKET, ws2.SO.SNDBUF, @ptrCast(&target), @sizeOf(u32)) == 0) break;
+            }
             return null;
         }
         if (comptime is_linux) {
-            _ = linux.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&bytes), @sizeOf(u32));
-            _ = linux.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&bytes), @sizeOf(u32));
+            var target = bytes;
+            while (target >= 262144) : (target /= 2) {
+                const rc = linux.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&target), @sizeOf(u32));
+                if (@as(isize, @bitCast(rc)) >= 0) break;
+            }
+            target = bytes;
+            while (target >= 262144) : (target /= 2) {
+                const rc = linux.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&target), @sizeOf(u32));
+                if (@as(isize, @bitCast(rc)) >= 0) break;
+            }
             var got: u32 = 0;
             var len: u32 = @sizeOf(u32);
             if (@as(isize, @bitCast(linux.getsockopt(self.fd, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&got), &len))) < 0) return null;
             return got;
         }
-        posix.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&bytes)) catch {};
-        posix.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&bytes)) catch {};
+        var target = bytes;
+        while (target >= 262144) : (target /= 2) {
+            if (posix.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&target))) |_| break else |_| {}
+        }
+        target = bytes;
+        while (target >= 262144) : (target /= 2) {
+            if (posix.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&target))) |_| break else |_| {}
+        }
         return null;
     }
 
@@ -350,8 +375,11 @@ pub const UdpSocket = struct {
         const IP_PMTUDISC_PROBE: u32 = 3;
         _ = linux.setsockopt(self.fd, posix.IPPROTO.IP, IP_MTU_DISCOVER, std.mem.asBytes(&IP_PMTUDISC_PROBE), @sizeOf(u32));
 
-        const sndbuf: u32 = 262144;
-        _ = linux.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf), @sizeOf(u32));
+        const sndbuf_targets = [_]u32{ 4 * 1024 * 1024, 1024 * 1024, 262144 };
+        for (sndbuf_targets) |sndbuf| {
+            const sb_rc = linux.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf), @sizeOf(u32));
+            if (@as(isize, @bitCast(sb_rc)) >= 0) break;
+        }
     }
 
     /// Send data to a specific address.
@@ -662,4 +690,17 @@ test "UDP IPv4 drain returns when the queue becomes empty" {
 
 test "UDP IPv6 drain returns when the queue becomes empty" {
     try expectNonBlockingDrain(true);
+}
+
+test "UDP setBufferSizes configures 4 MiB socket buffers with graceful fallback" {
+    var sock = try UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer sock.close();
+    const got = sock.setBufferSizes(4 * 1024 * 1024);
+    if (comptime is_linux) {
+        try std.testing.expect(got != null);
+        // Linux doubles the requested value up to 2 * rmem_max; even default rmem_max >= 212 KiB
+        try std.testing.expect(got.? >= 65536);
+    }
+    var gso = try UdpSocket.createGSOSender();
+    defer gso.close();
 }
