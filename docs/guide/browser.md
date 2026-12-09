@@ -231,7 +231,7 @@ codes.
 
 ## Building from source
 
-With Zig 0.18.0-dev.1260+833623422, Node.js 22 or newer, npm and Bun:
+With Zig 0.18.0-dev.1708+99ab0934a, Node.js 22 or newer, npm and Bun:
 
 ```bash
 ./scripts/build-web.sh

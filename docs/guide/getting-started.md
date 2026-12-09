@@ -33,7 +33,7 @@ You can also download binaries directly from the [releases page](https://github.
 
 ## Building from source
 
-Alternatively, build from source with [Zig](https://ziglang.org/download/) 0.18.0-dev.1260+833623422:
+Alternatively, build from source with [Zig](https://ziglang.org/download/) 0.18.0-dev.1708+99ab0934a:
 
 | Target | Notes |
 |---|---|

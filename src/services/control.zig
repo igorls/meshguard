@@ -1747,7 +1747,16 @@ test "Unix listener reclaims only stale sockets and cleans up only its own path"
     const allocator = std.testing.allocator;
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/control.sock", .{temp.sub_path});
+    // Bind under /tmp instead of .zig-cache/tmp so custom --cache-dir paths and
+    // filesystems without AF_UNIX bind support (such as WSL2 drvfs mounts) work.
+    const dir_path = try std.fmt.allocPrint(allocator, "/tmp/mg-ctrl-{s}", .{temp.sub_path});
+    defer allocator.free(dir_path);
+    var sock_dir = try std.Io.Dir.cwd().createDirPathOpen(zio(), dir_path, .{});
+    defer {
+        sock_dir.close(zio());
+        std.Io.Dir.cwd().deleteTree(zio(), dir_path) catch {};
+    }
+    const path = try std.fmt.allocPrint(allocator, "{s}/control.sock", .{dir_path});
     defer allocator.free(path);
     var membership = Membership.MembershipTable.init(allocator, 10);
     defer membership.deinit();
@@ -1770,12 +1779,12 @@ test "Unix listener reclaims only stale sockets and cleans up only its own path"
     try control.listen();
 
     // Replacing a bound socket with a regular file must survive deinit and relisten.
-    try temp.dir.deleteFile(zio(), "control.sock");
-    const file = try temp.dir.createFile(zio(), "control.sock", .{});
+    try sock_dir.deleteFile(zio(), "control.sock");
+    const file = try sock_dir.createFile(zio(), "control.sock", .{});
     file.close(zio());
     control.deinit(allocator);
     try std.testing.expectError(error.InvalidControlPath, control.listen());
-    const stat = try temp.dir.statFile(zio(), "control.sock", .{ .follow_symlinks = false });
+    const stat = try sock_dir.statFile(zio(), "control.sock", .{ .follow_symlinks = false });
     try std.testing.expectEqual(std.Io.File.Kind.file, stat.kind);
 }
 

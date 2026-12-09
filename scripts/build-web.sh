@@ -26,8 +26,8 @@ if [[ $# -gt 1 ]]; then
   echo 'Usage: scripts/build-web.sh [output-directory]' >&2
   exit 1
 fi
-if [[ "$(zig version)" != 0.18.0-dev.1260+833623422 ]]; then
-  echo 'Web packaging requires Zig 0.18.0-dev.1260+833623422.' >&2
+if [[ "$(zig version)" != 0.18.0-dev.1708+99ab0934a ]]; then
+  echo 'Web packaging requires Zig 0.18.0-dev.1708+99ab0934a.' >&2
   exit 1
 fi
 for tool in node npm bun; do

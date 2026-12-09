@@ -40,7 +40,7 @@ builds use lock-free atomics.
 
 ## Building from source
 
-With Zig 0.18.0-dev.1260+833623422 on Linux:
+With Zig 0.18.0-dev.1708+99ab0934a on Linux:
 
 ```bash
 MESHGUARD_LIBRARY_PLATFORMS="linux freebsd" ./scripts/build-libraries.sh
