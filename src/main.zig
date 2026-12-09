@@ -1340,6 +1340,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             .onAppMessage = &wgOnAppMessage,
         },
     );
+    defer swim.deinit();
 
     // Wire control socket to SWIM datagram sender and tick handler
     control.setSendHandler(&swim, &sendControlDatagram);
@@ -3792,11 +3793,7 @@ const TrustReload = struct {
 
             swim.replaceTrust(keys, org_keys);
             if (!swim.enforce_trust and (keys.len > 0 or org_keys.len > 0)) swim.enableTrust();
-
-            // NOTE: post-merge with p0-wire-trust, switch to swim.replaceRevocations(revokes) if added.
-            for (revokes) |rev| {
-                swim.queueOrgCertRevoke(rev);
-            }
+            swim.replaceRevocations(revokes);
 
             peer_count = keys.len;
             org_count = org_keys.len;
@@ -6233,6 +6230,7 @@ test "P0-5 tickWgRekeyAndExpiry transmits 120s rekey initiation and retires 180s
     var membership = lib.discovery.Membership.MembershipTable.init(std.testing.allocator, 5000);
     defer membership.deinit();
     var swim = lib.discovery.Swim.SwimProtocol.init(&membership, alice_sock, .{}, alice_id, alice_pub, alice_ip, alice_sock.port, null);
+    defer swim.deinit();
 
     // Establish initial tunnel at t0.
     const t0: i128 = 1_000_000 * std.time.ns_per_s;
@@ -6358,6 +6356,7 @@ test "DP-2 & P0-5 processGroDatagram promotes next_tunnel on keepalive and decry
     var membership = lib.discovery.Membership.MembershipTable.init(std.testing.allocator, 5000);
     defer membership.deinit();
     var swim = lib.discovery.Swim.SwimProtocol.init(&membership, dummy_sock, .{}, bob_id, bob_pub, bob_ip, dummy_sock.port, null);
+    defer swim.deinit();
     const dummy_tun = lib.net.Tun.TunDevice{ .fd = -1, .name = @splat(0), .name_len = 0, .vnet_hdr = false };
     var decrypt_storage: [8][1500]u8 = undefined;
     var decrypt_lens: [8]usize = undefined;
@@ -6527,6 +6526,7 @@ test "P0-9 TrustReload reloads revocations, services policies, rejects bad polic
             .onPeerPunched = DeadCounter.onPunched,
         },
     );
+    defer swim.deinit();
 
     // 1. Seed trusted_orgs/acme.org, node.cert, and services/global.policy (allow tcp 22, deny all).
     var org_b64: [44]u8 = undefined;
@@ -6551,14 +6551,15 @@ test "P0-9 TrustReload reloads revocations, services policies, rejects bad polic
 
     try reloader.reload(&swim);
     try std.testing.expect(swim.enforce_trust);
-    try std.testing.expectEqual(@as(usize, 1), swim.trusted_org_count);
+    try std.testing.expectEqual(@as(usize, 1), swim.trusted_orgs.items.len);
     try std.testing.expect(swim.our_org_cert != null);
     try std.testing.expect(!sf.isAllowAll());
     try std.testing.expect(sf.check(victim_pk, org_pk, .tcp, 22));
     try std.testing.expect(!sf.check(victim_pk, org_pk, .tcp, 8080));
 
-    // 2. Add an org-certified alive peer, then drop a revocation in revoked/, delete node.cert,
-    //    and switch services/global.policy to allow tcp 443 only.
+    // 2. Add an org-certified alive peer, verify reload without revocation keeps it alive,
+    //    then drop a revocation in revoked/, delete node.cert, and switch services/global.policy
+    //    to allow tcp 443 only.
     const victim_cert = try Org.issueCertificate(org_kp, victim_pk, "victim", 0);
     var victim_cert_wire: [lib.protocol.Messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
     victim_cert.serialize(&victim_cert_wire);
@@ -6577,7 +6578,11 @@ test "P0-9 TrustReload reloads revocations, services policies, rejects bad polic
         .last_rtt_ns = null,
         .handshake_complete = true,
         .org_pubkey = org_pk,
+        .cert_expires_at = 0,
     });
+    try reloader.reload(&swim);
+    try std.testing.expectEqual(@as(usize, 0), dead_counter.dead_count);
+    try std.testing.expectEqual(lib.discovery.Membership.PeerState.alive, membership.peers.get(victim_pk).?.state);
 
     const rev = try Org.issueOrgRevoke(org_kp, victim_pk, 2, 100);
     const rev_path = try Org.saveOrgRevoke(allocator, tmp_path, rev);
@@ -6589,7 +6594,7 @@ test "P0-9 TrustReload reloads revocations, services policies, rejects bad polic
     // Deleted node.cert MUST clear our_org_cert.
     try std.testing.expect(swim.our_org_cert == null);
     // Revocation MUST be loaded, retained, and immediately evict the revoked peer.
-    try std.testing.expectEqual(@as(usize, 1), swim.org_revoke_count);
+    try std.testing.expectEqual(@as(usize, 1), swim.org_revokes.items.len);
     try std.testing.expectEqual(@as(usize, 1), dead_counter.dead_count);
     try std.testing.expectEqualSlices(u8, &victim_pk, &dead_counter.last_dead);
     try std.testing.expectEqual(lib.discovery.Membership.PeerState.dead, membership.peers.get(victim_pk).?.state);
@@ -6597,7 +6602,13 @@ test "P0-9 TrustReload reloads revocations, services policies, rejects bad polic
     try std.testing.expect(!sf.check(victim_pk, org_pk, .tcp, 22));
     try std.testing.expect(sf.check(victim_pk, org_pk, .tcp, 443));
 
-    // 3. Corrupt services/global.policy -> reload MUST keep existing good policy intact!
+    // 3. Removing the .revoke file and reloading MUST clear stale revocations via replaceRevocations.
+    try std.Io.Dir.cwd().deleteFile(zio(), rev_path);
+    try reloader.reload(&swim);
+    try std.testing.expectEqual(@as(usize, 0), swim.org_revokes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), swim.revoked_nodes.items.len);
+
+    // 4. Corrupt services/global.policy -> reload MUST keep existing good policy intact!
     try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "services/global.policy", .data = "bogus_action tcp 9999\n" });
     try reloader.reload(&swim);
     try std.testing.expect(!sf.check(victim_pk, org_pk, .tcp, 22));
@@ -6697,6 +6708,7 @@ test "P0-14 kernelEventLoop serves STATUS, RELOAD, and STOP over Unix control so
         51830,
         null,
     );
+    defer swim.deinit();
     // Start with a non-null org cert; there is no node.cert in tmp_path, so RELOAD must clear it.
     swim.setOrgCert(@splat(0xAB));
     control.setStopFlag(&swim.running);
