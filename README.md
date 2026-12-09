@@ -194,7 +194,7 @@ See [Architecture](docs/concepts/architecture.md), [Wire protocol](docs/concepts
 
 ## Build from source
 
-Building from source tracks Zig **`0.18.0-dev.1708+99ab0934a`** (prebuilt `v0.10.0` releases do not require Zig).
+Building from source requires Zig **`0.17.0+`** (prebuilt `v0.10.0` releases do not require Zig).
 
 ```bash
 # Debug and optimized native builds (outputs zig-out/bin/meshguard + C-ABI libs)
