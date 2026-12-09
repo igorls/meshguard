@@ -24,23 +24,16 @@ Every [release](https://github.com/igorls/meshguard/releases/latest) ships
 
 ```
 android/jniLibs/arm64-v8a/libmeshguard-ffi.so     ARM64 devices
-android/jniLibs/armeabi-v7a/libmeshguard-ffi.so   32-bit ARM devices
 android/jniLibs/x86_64/libmeshguard-ffi.so        x86_64 emulators and devices
 android/include/meshguard.h                       C header (for C/C++ JNI glue)
 android/LICENSE
 ```
 
 The libraries support Android 7.0 (API 24) and newer, depend only on Bionic
-`libc.so`, and are stripped. The 64-bit libraries' load segments are aligned to
+`libc.so`, and are stripped. All libraries' load segments are aligned to
 16 KB, so they load on devices with 16 KB memory pages (Android 15 and newer),
-as Google Play requires. The `armeabi-v7a` library targets ARMv7-A with NEON,
-the NDK default for that ABI. 32-bit x86 (`x86`) is not provided.
-
-On 32-bit ARM, Zig has no 64-bit atomic operations, so the library guards its
-64-bit values (the WireGuard send counter, route statistics and the last
-receive time) with a short mutex there. The send counter is read and advanced
-as one step under the lock and never wraps, so no nonce is ever used twice.
-64-bit builds use the same lock-free atomics as before.
+as Google Play requires. 32-bit Android ABIs (`armeabi-v7a`, `x86`) are not
+provided (Zig 0.18 removed 32-bit Android targets stuck on 32-bit `time_t`).
 
 ### Building from source
 
@@ -72,9 +65,7 @@ zig build ffi -Dtarget=aarch64-linux-android.24 -Doptimize=ReleaseFast --libc li
 ```
 
 Output: `zig-out/lib/libmeshguard-ffi.so`. For x86_64 use
-`x86_64-linux-android.24` and the `x86_64-linux-android` directories; for
-armeabi-v7a use `arm-linux-androideabi.24` and the `arm-linux-androideabi`
-directories.
+`x86_64-linux-android.24` and the `x86_64-linux-android` directories.
 
 ## JNI Integration (Kotlin)
 
@@ -85,12 +76,11 @@ Android project:
 
 ```
 app/src/main/jniLibs/arm64-v8a/libmeshguard-ffi.so
-app/src/main/jniLibs/armeabi-v7a/libmeshguard-ffi.so
 app/src/main/jniLibs/x86_64/libmeshguard-ffi.so
 ```
 
-If the app also ships the `x86` ABI, restrict it to these three (for example
-`ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }`), or load
+If the app also targets 32-bit ABIs, restrict it to these two (for example
+`ndk { abiFilters += listOf("arm64-v8a", "x86_64") }`), or load
 the library only where it is present.
 
 ### 2. Declare native functions

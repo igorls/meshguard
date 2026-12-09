@@ -158,9 +158,9 @@ fi
 
 if [[ -d "$output/android" ]]; then
   bionic='libc\.so'
-  # <ABI>:<minimum LOAD alignment>:<readelf machine>. 64-bit ABIs must suit
-  # 16 KB page devices; 32-bit devices use 4 KB pages.
-  for abi in arm64-v8a:16384:AArch64 armeabi-v7a:4096:ARM 'x86_64:16384:Advanced Micro Devices X86-64'; do
+  # <ABI>:<minimum LOAD alignment>:<readelf machine>. 64-bit Android ABIs must
+  # suit 16 KB page devices (Zig 0.18 dropped 32-bit Android time32 targets).
+  for abi in arm64-v8a:16384:AArch64 'x86_64:16384:Advanced Micro Devices X86-64'; do
     file="$output/android/jniLibs/${abi%%:*}/libmeshguard-ffi.so"
     align="${abi#*:}"
     check_shared "$file" "${align#*:}" "$bionic" "${align%%:*}"

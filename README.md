@@ -41,7 +41,7 @@ Every target below is built from this repository and shipped in [GitHub Releases
 | **macOS** (`arm64`, `x86_64`) | Userspace `utun`, `--gossip-only` relay | C-ABI `libmeshguard-ffi.{dylib,a}` (`arm64`, `x86_64`, universal) + `MeshGuardFFI` Clang module | macOS 13+ for FFI packages; `std.crypto`. |
 | **Windows** (`amd64`) | Userspace Wintun (bundled `wintun.dll`), named pipe control socket | C-ABI `meshguard-ffi.dll` + `meshguard-ffi.lib` | `meshguard up` needs Administrator for Wintun; FFI needs neither Admin nor Wintun. |
 | **FreeBSD** (`amd64`) | Userspace `tun(4)`, Unix control socket | C-ABI `libmeshguard-ffi.{so,a}` (FreeBSD 14.0+) | `std.crypto`; no kernel WireGuard mode. |
-| **Android** (`arm64-v8a`, `armeabi-v7a`, `x86_64`) | — | C-ABI `libmeshguard-ffi.so` (`meshguard-ffi-android.zip`, API 24+, 16 KB aligned on 64-bit) | App messaging, relays, and userspace WireGuard data tunnels; no OS VPN/TUN interface. |
+| **Android** (`arm64-v8a`, `x86_64`) | — | C-ABI `libmeshguard-ffi.so` (`meshguard-ffi-android.zip`, API 24+, 16 KB aligned) | App messaging, relays, and userspace WireGuard data tunnels; no OS VPN/TUN interface. |
 | **iOS** (`arm64` device & simulator) | — | C-ABI static `MeshGuardFFI.xcframework` (`meshguard-ffi-ios-xcframework.zip`, iOS 15+) | Swift/Obj-C via `MeshGuardFFI` module; app messaging, relays, and data tunnels (no OS VPN/TUN). |
 | **Browser / WASM** (`wasm32-freestanding`) | — | `@meshguard/web` (`meshguard-web-<version>.tgz`) + `@meshguard/gateway` (`meshguard-gateway-<version>.tgz`) | Zero-import `meshguard.wasm` + JS/TS client (`MeshguardWasm`, `MeshguardRelayClient`); Bun 1.4.2+ ciphertext-only WSS-to-UDP gateway. |
 

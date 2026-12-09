@@ -155,16 +155,16 @@ pub const DataPlanePool = struct {
 /// Condvar signaling uses a seq_cst waiter count protocol so sleeping consumers
 /// never miss a wakeup while avoiding futex traffic when workers are active.
 pub const CryptoQueue = struct {
-    const MASK: u64 = CRYPTO_QUEUE_SIZE - 1;
+    const MASK: usize = CRYPTO_QUEUE_SIZE - 1;
 
     const Slot = struct {
-        sequence: std.atomic.Value(u64),
+        sequence: std.atomic.Value(usize),
         value: u16 = 0,
     };
 
     slots: [CRYPTO_QUEUE_SIZE]Slot = initSlots(),
-    head: std.atomic.Value(u64) align(CACHE_LINE) = std.atomic.Value(u64).init(0),
-    tail: std.atomic.Value(u64) align(CACHE_LINE) = std.atomic.Value(u64).init(0),
+    head: std.atomic.Value(usize) align(CACHE_LINE) = std.atomic.Value(usize).init(0),
+    tail: std.atomic.Value(usize) align(CACHE_LINE) = std.atomic.Value(usize).init(0),
     // Control fields on their own cache line to avoid false sharing with head/tail
     closed: std.atomic.Value(bool) align(CACHE_LINE) = std.atomic.Value(bool).init(false),
     waiters: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -182,7 +182,7 @@ pub const CryptoQueue = struct {
         var s: [CRYPTO_QUEUE_SIZE]Slot = undefined;
         for (&s, 0..) |*slot, i| {
             slot.* = .{
-                .sequence = std.atomic.Value(u64).init(@intCast(i)),
+                .sequence = std.atomic.Value(usize).init(i),
                 .value = 0,
             };
         }
@@ -193,9 +193,9 @@ pub const CryptoQueue = struct {
     pub fn tryPush(self: *CryptoQueue, batch_idx: u16) bool {
         var pos = self.tail.load(.monotonic);
         while (true) {
-            const slot = &self.slots[@intCast(pos & MASK)];
+            const slot = &self.slots[pos & MASK];
             const seq = slot.sequence.load(.acquire);
-            const diff: i64 = @bitCast(seq -% pos);
+            const diff: isize = @bitCast(seq -% pos);
             if (diff == 0) {
                 if (self.tail.cmpxchgWeak(pos, pos +% 1, .monotonic, .monotonic)) |actual| {
                     pos = actual;
@@ -231,9 +231,9 @@ pub const CryptoQueue = struct {
     pub fn tryPop(self: *CryptoQueue) ?u16 {
         var pos = self.head.load(.monotonic);
         while (true) {
-            const slot = &self.slots[@intCast(pos & MASK)];
+            const slot = &self.slots[pos & MASK];
             const seq = slot.sequence.load(.acquire);
-            const diff: i64 = @bitCast(seq -% (pos +% 1));
+            const diff: isize = @bitCast(seq -% (pos +% 1));
             if (diff == 0) {
                 if (self.head.cmpxchgWeak(pos, pos +% 1, .monotonic, .monotonic)) |actual| {
                     pos = actual;
@@ -363,27 +363,27 @@ pub const DecryptSlot = struct {
 /// sequence number, eliminating slot-reuse overwrite races under burst load.
 pub const DECRYPT_QUEUE_SIZE: usize = 2048; // must be power of 2
 pub const DecryptQueue = struct {
-    const MASK: u64 = DECRYPT_QUEUE_SIZE - 1;
+    const MASK: usize = DECRYPT_QUEUE_SIZE - 1;
 
     comptime {
         std.debug.assert(std.math.isPowerOfTwo(DECRYPT_QUEUE_SIZE));
     }
 
-    sequences: [DECRYPT_QUEUE_SIZE]std.atomic.Value(u64) = initSequences(),
+    sequences: [DECRYPT_QUEUE_SIZE]std.atomic.Value(usize) = initSequences(),
     slots: [DECRYPT_QUEUE_SIZE]DecryptSlot = undefined,
-    head: std.atomic.Value(u64) align(CACHE_LINE) = std.atomic.Value(u64).init(0),
-    tail: std.atomic.Value(u64) align(CACHE_LINE) = std.atomic.Value(u64).init(0),
+    head: std.atomic.Value(usize) align(CACHE_LINE) = std.atomic.Value(usize).init(0),
+    tail: std.atomic.Value(usize) align(CACHE_LINE) = std.atomic.Value(usize).init(0),
     closed: std.atomic.Value(bool) align(CACHE_LINE) = std.atomic.Value(bool).init(false),
     waiters: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     mutex: std.Io.Mutex = .init,
     not_empty: std.Io.Condition = .init,
 
-    fn initSequences() [DECRYPT_QUEUE_SIZE]std.atomic.Value(u64) {
+    fn initSequences() [DECRYPT_QUEUE_SIZE]std.atomic.Value(usize) {
         @setEvalBranchQuota(DECRYPT_QUEUE_SIZE * 4);
-        var seqs: [DECRYPT_QUEUE_SIZE]std.atomic.Value(u64) = undefined;
+        var seqs: [DECRYPT_QUEUE_SIZE]std.atomic.Value(usize) = undefined;
         for (&seqs, 0..) |*s, i| {
-            s.* = std.atomic.Value(u64).init(@intCast(i));
+            s.* = std.atomic.Value(usize).init(i);
         }
         return seqs;
     }
@@ -394,9 +394,9 @@ pub const DecryptQueue = struct {
         if (pkt.len > 2048) return false;
         var pos = self.tail.load(.monotonic);
         while (true) {
-            const slot_idx: usize = @intCast(pos & MASK);
+            const slot_idx: usize = pos & MASK;
             const seq = self.sequences[slot_idx].load(.acquire);
-            const diff: i64 = @bitCast(seq -% pos);
+            const diff: isize = @bitCast(seq -% pos);
             if (diff == 0) {
                 if (self.tail.cmpxchgWeak(pos, pos +% 1, .monotonic, .monotonic)) |actual| {
                     pos = actual;
@@ -427,9 +427,9 @@ pub const DecryptQueue = struct {
     pub fn tryPop(self: *DecryptQueue, out: []u8) ?usize {
         var pos = self.head.load(.monotonic);
         while (true) {
-            const slot_idx: usize = @intCast(pos & MASK);
+            const slot_idx: usize = pos & MASK;
             const seq = self.sequences[slot_idx].load(.acquire);
-            const diff: i64 = @bitCast(seq -% (pos +% 1));
+            const diff: isize = @bitCast(seq -% (pos +% 1));
             if (diff == 0) {
                 if (self.head.cmpxchgWeak(pos, pos +% 1, .monotonic, .monotonic)) |actual| {
                     pos = actual;

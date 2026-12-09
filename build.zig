@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
     // resolved target's os.tag.
     const resolved_os = if (target.query.os_tag) |os| os else target.result.os.tag;
     const resolved_abi = if (target.query.abi) |abi| abi else target.result.abi;
-    // 32-bit ARM Android is .androideabi; the other Android targets are .android.
+    // Android targets use the .android ABI on Linux (64-bit arm64-v8a / x86_64).
     const is_android = resolved_os == .linux and resolved_abi.isAndroid();
     const is_ios = resolved_os == .ios;
     const is_windows = resolved_os == .windows;

@@ -4882,6 +4882,7 @@ test "R-2 batched tickWithTimeout(0) forwards burst frames and replies via recvm
     defer f.deinit();
     const relay = try TestRelay.init();
     var swim = SwimProtocol.init(&f.membership, f.relay_socket, .{}, @as([32]u8, @splat(1)), relay.public, .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     var core = try RelayCore.RelayCore.init(std.testing.allocator, .{ .max_clients = 64, .max_unproven = 16, .max_claims = 64, .max_handshake_sources = 64 }, relay.private, relay.public, swim.relayAdmission(), nowNs());
     defer core.deinit();
     swim.relay_core = &core;
@@ -4894,7 +4895,9 @@ test "R-2 batched tickWithTimeout(0) forwards burst frames and replies via recvm
     try bob.join(&swim, f.bob_socket, relay.public);
 
     // Send a burst of 8 sealed 0x50 frames from Alice to the relay socket, then
-    // drain them in one tickWithTimeout(0) call (exercises Linux recvmmsg+sendmmsg).
+    // drain them via tickWithTimeout(0) (exercises Linux recvmmsg+sendmmsg in
+    // one batch; retries briefly for OSes like macOS where loopback delivery
+    // runs asynchronously in netisr).
     const relay_ep = loopback(f.relay_socket);
     for (0..8) |i| {
         var frame: [100]u8 = @splat(0x70);
@@ -4905,7 +4908,12 @@ test "R-2 batched tickWithTimeout(0) forwards burst frames and replies via recvm
         _ = try f.alice_socket.sendToEndpoint(&frame, relay_ep);
     }
 
-    try swim.tickWithTimeout(0);
+    _ = try f.relay_socket.pollRead(100);
+    var tries: usize = 0;
+    while (core.stats.forwarded < 8 and tries < 50) : (tries += 1) {
+        try swim.tickWithTimeout(0);
+        if (core.stats.forwarded < 8) testSleepMs(2);
+    }
     try std.testing.expectEqual(@as(u64, 8), core.stats.forwarded);
 
     var received: usize = 0;

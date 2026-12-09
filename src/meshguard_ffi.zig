@@ -20,7 +20,7 @@ const AppPacket = @import("app_packet.zig");
 const AppStatus = @import("protocol/app_status.zig");
 const atomic64 = @import("atomic64.zig");
 
-// 32-bit ARM Android is .androideabi; isAndroid() covers every Android ABI.
+// isAndroid() matches Android Bionic targets.
 const is_android = builtin.target.abi.isAndroid();
 const is_mobile = is_android or builtin.target.os.tag == .ios;
 
