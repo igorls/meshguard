@@ -1141,6 +1141,50 @@ pub const WgDevice = struct {
         };
     }
 
+    /// Resolved peer and tunnel matching a WireGuard transport `receiver_index`.
+    pub const ResolvedTunnel = struct {
+        slot: usize,
+        peer: *WgPeer,
+        tun: *tunnel.Tunnel,
+        matched_next: bool,
+    };
+
+    /// Resolve a WireGuard transport `receiver_index` to its peer slot and matching
+    /// tunnel (`active_tunnel`, `previous_tunnel`, or `next_tunnel`).
+    /// Caller MUST hold `self.lock` (shared or exclusive).
+    pub fn resolveTransportTunnelLocked(self: *WgDevice, recv_idx: u32) !ResolvedTunnel {
+        const peer_slot = self.index_map.get(recv_idx) orelse return error.UnknownIndex;
+        const peer = if (self.peers[peer_slot]) |*p| p else return error.PeerNotFound;
+
+        if (peer.active_tunnel) |*t| {
+            if (t.keys.sending_index == recv_idx) {
+                return .{ .slot = peer_slot, .peer = peer, .tun = t, .matched_next = false };
+            }
+        }
+        if (peer.previous_tunnel) |*t| {
+            if (t.keys.sending_index == recv_idx) {
+                return .{ .slot = peer_slot, .peer = peer, .tun = t, .matched_next = false };
+            }
+        }
+        if (peer.next_tunnel) |*t| {
+            if (t.keys.sending_index == recv_idx) {
+                return .{
+                    .slot = peer_slot,
+                    .peer = peer,
+                    .tun = t,
+                    .matched_next = peer.next_tunnel_promote_on_rx,
+                };
+            }
+        }
+        return error.NoTunnel;
+    }
+
+    /// SECURITY (H1): validate that an authenticated decrypted packet's inner IP
+    /// source address belongs to `peer`.
+    pub inline fn innerSourceAllowedForPeer(peer: *const WgPeer, plaintext: []const u8) bool {
+        return innerSourceAllowed(peer.mesh_ip, peer.mesh_ip6, plaintext);
+    }
+
     /// Decrypt an incoming transport packet while the caller ALREADY holds
     /// `self.lock` shared (DP-2 batch amortization). Checks `active_tunnel`,
     /// `previous_tunnel` (120s rekey handover), and `next_tunnel` (responder
@@ -1150,51 +1194,35 @@ pub const WgDevice = struct {
 
         // Look up peer by receiver_index (the local sender_index we assigned)
         const recv_idx = std.mem.readInt(u32, packet[4..8], .little);
-        const peer_slot = self.index_map.get(recv_idx) orelse return error.UnknownIndex;
-        const peer = if (self.peers[peer_slot]) |*p| p else return error.PeerNotFound;
+        const resolved = try self.resolveTransportTunnelLocked(recv_idx);
 
-        var matched_next = false;
-        const tun: *tunnel.Tunnel = blk: {
-            if (peer.active_tunnel) |*t| {
-                if (t.keys.sending_index == recv_idx) break :blk t;
-            }
-            if (peer.previous_tunnel) |*t| {
-                if (t.keys.sending_index == recv_idx) break :blk t;
-            }
-            if (peer.next_tunnel) |*t| {
-                if (t.keys.sending_index == recv_idx) {
-                    matched_next = peer.next_tunnel_promote_on_rx;
-                    break :blk t;
-                }
-            }
-            return error.NoTunnel;
-        };
-
-        const identity_key = peer.identity_key;
-        const org_pubkey = peer.org_pubkey;
-        const len = try tun.decryptWithTime(packet, out, now_ns);
+        const identity_key = resolved.peer.identity_key;
+        const org_pubkey = resolved.peer.org_pubkey;
+        const len = try resolved.tun.decryptWithTime(packet, out, now_ns);
 
         // SECURITY (H1): RX cryptokey routing. A decrypted transport packet must
         // carry an inner SOURCE address that belongs to the peer it arrived from.
-        if (!innerSourceAllowed(peer.mesh_ip, peer.mesh_ip6, out[0..len])) {
+        if (!innerSourceAllowedForPeer(resolved.peer, out[0..len])) {
             return error.SourceSpoofed;
         }
 
         return .{
-            .slot = peer_slot,
+            .slot = resolved.slot,
             .len = len,
             .identity_key = identity_key,
             .org_pubkey = org_pubkey,
-            .promote_index = if (matched_next) recv_idx else 0,
+            .promote_index = if (resolved.matched_next) recv_idx else 0,
         };
     }
 
     /// Batch-decrypt up to `packets.len` transport packets under a SINGLE shared
-    /// `self.lock` acquisition and a single caller-supplied `now_ns` (DP-2).
+    /// `self.lock` acquisition, a single caller-supplied `now_ns`, and a SINGLE
+    /// post-AEAD `replay_lock` acquisition per contiguous same-tunnel run (DP-2 + W4-DP3).
     ///
     /// Valid decrypted packets are packed sequentially into `out_bufs[0..written]`
     /// with corresponding metadata in `out_results[0..written]`. Invalid, replayed,
-    /// expired, or spoofed packets are skipped cleanly.
+    /// expired, or spoofed packets are skipped cleanly without advancing the replay
+    /// window on unauthenticated traffic (W1 invariant).
     pub fn decryptTransportBatch(
         self: *WgDevice,
         packets: []const []const u8,
@@ -1206,6 +1234,14 @@ pub const WgDevice = struct {
         if (cap == 0 or packets.len == 0) return 0;
 
         const PendingPromotion = struct { slot: usize, index: u32 };
+        const Staged = struct {
+            counter: u64,
+            len: usize,
+            buf_slot: usize, // sentinel `std.math.maxInt(usize)` if source-spoofed
+            source_ok: bool,
+        };
+        const MAX_RUN: usize = 64;
+
         var promotions: [MAX_PEERS]PendingPromotion = undefined;
         var n_promotions: usize = 0;
         var written: usize = 0;
@@ -1214,28 +1250,102 @@ pub const WgDevice = struct {
             self.lock.lockSharedUncancelable(zio());
             defer self.lock.unlockShared(zio());
 
-            for (packets) |pkt| {
-                if (written >= cap) break;
-                const res = self.decryptTransportLocked(pkt, out_bufs[written], now_ns) catch continue;
-                out_results[written] = .{
-                    .slot = res.slot,
-                    .len = res.len,
-                    .identity_key = res.identity_key,
-                    .org_pubkey = res.org_pubkey,
+            var idx: usize = 0;
+            while (idx < packets.len and written < cap) {
+                const first = packets[idx];
+                if (first.len < 16) {
+                    idx += 1;
+                    continue;
+                }
+                const run_recv_idx = std.mem.readInt(u32, first[4..8], .little);
+                const resolved = self.resolveTransportTunnelLocked(run_recv_idx) catch {
+                    idx += 1;
+                    continue;
                 };
-                written += 1;
 
-                if (res.promote_index != 0) {
-                    var seen = false;
-                    for (promotions[0..n_promotions]) |p| {
-                        if (p.slot == res.slot and p.index == res.promote_index) {
-                            seen = true;
-                            break;
+                var staged: [MAX_RUN]Staged = undefined;
+                var n_staged: usize = 0;
+                const base_slot = written;
+                var next_slot = base_slot;
+
+                // Stage 1: AEAD authenticate + decrypt contiguous same-recv_idx run
+                // without acquiring replay_lock (W1: forged packets never enter `staged`).
+                while (idx < packets.len and next_slot < cap and n_staged < MAX_RUN) {
+                    const pkt = packets[idx];
+                    if (pkt.len < 16 or std.mem.readInt(u32, pkt[4..8], .little) != run_recv_idx) break;
+                    idx += 1;
+
+                    const dec = resolved.tun.decryptWithoutReplayLock(pkt, out_bufs[next_slot], now_ns) catch continue;
+                    const source_ok = innerSourceAllowedForPeer(resolved.peer, out_bufs[next_slot][0..dec.len]);
+                    if (source_ok) {
+                        staged[n_staged] = .{
+                            .counter = dec.counter,
+                            .len = dec.len,
+                            .buf_slot = next_slot,
+                            .source_ok = true,
+                        };
+                        next_slot += 1;
+                    } else {
+                        staged[n_staged] = .{
+                            .counter = dec.counter,
+                            .len = 0,
+                            .buf_slot = std.math.maxInt(usize),
+                            .source_ok = false,
+                        };
+                    }
+                    n_staged += 1;
+                }
+
+                // Stage 2: Commit all AEAD-authenticated counters under ONE replay_lock!
+                if (n_staged > 0) {
+                    const identity_key = resolved.peer.identity_key;
+                    const org_pubkey = resolved.peer.org_pubkey;
+                    var write_slot = base_slot;
+                    var any_accepted = false;
+                    var should_promote = false;
+
+                    {
+                        resolved.tun.replay_lock.lockUncancelable(zio());
+                        defer resolved.tun.replay_lock.unlock(zio());
+
+                        for (staged[0..n_staged]) |s| {
+                            if (!resolved.tun.commitReplayLocked(s.counter)) continue;
+                            any_accepted = true;
+                            if (resolved.matched_next and s.source_ok) {
+                                should_promote = true;
+                            }
+                            if (s.buf_slot != std.math.maxInt(usize)) {
+                                if (write_slot != s.buf_slot) {
+                                    @memcpy(out_bufs[write_slot][0..s.len], out_bufs[s.buf_slot][0..s.len]);
+                                }
+                                out_results[write_slot] = .{
+                                    .slot = resolved.slot,
+                                    .len = s.len,
+                                    .identity_key = identity_key,
+                                    .org_pubkey = org_pubkey,
+                                };
+                                write_slot += 1;
+                            }
                         }
                     }
-                    if (!seen and n_promotions < promotions.len) {
-                        promotions[n_promotions] = .{ .slot = res.slot, .index = res.promote_index };
-                        n_promotions += 1;
+
+                    if (any_accepted) {
+                        resolved.tun.touchRecv(now_ns);
+                    }
+                    written = write_slot;
+
+                    if (should_promote) {
+                        var seen = false;
+                        for (promotions[0..n_promotions]) |p| {
+                            if (p.slot == resolved.slot and p.index == run_recv_idx) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (!seen and n_promotions < promotions.len) {
+                            promotions[n_promotions] = .{ .slot = resolved.slot, .index = run_recv_idx };
+                            n_promotions += 1;
+                        }
                     }
                 }
             }
@@ -1999,4 +2109,81 @@ test "P0-3 & DP-2: lookupByMeshIp6, IPv6 routing, cached org_pubkey, and decrypt
     try std.testing.expectEqual(@as(?[32]u8, org_b), results[0].org_pubkey);
     try std.testing.expectEqualSlices(u8, raw1[0..len1], out0[0..results[0].len]);
     try std.testing.expectEqualSlices(u8, raw2[0..len2], out1[0..results[1].len]);
+}
+
+test "W4-DP3 decryptTransportBatch: invalid-MAC does not poison replay window, in-batch duplicates rejected, out-of-order succeeds" {
+    const X = std.crypto.dh.X25519;
+    const secret_a = @as([32]u8, @splat(71));
+    const secret_b = @as([32]u8, @splat(72));
+    const pub_a = X.recoverPublicKey(secret_a);
+    const pub_b = X.recoverPublicKey(secret_b);
+    const id_a = @as([32]u8, @splat(0x71));
+    const id_b = @as([32]u8, @splat(0x72));
+    const ip_a = [4]u8{ 10, 99, 7, 1 };
+    const ip_b = [4]u8{ 10, 99, 7, 2 };
+    const ep_a = messages.Endpoint.initV4(.{ 198, 51, 100, 71 }, 51821);
+    const ep_b = messages.Endpoint.initV4(.{ 198, 51, 100, 72 }, 51821);
+
+    const a = try std.testing.allocator.create(WgDevice);
+    defer std.testing.allocator.destroy(a);
+    const b = try std.testing.allocator.create(WgDevice);
+    defer std.testing.allocator.destroy(b);
+    a.initInPlace(secret_a, pub_a);
+    defer a.deinit();
+    b.initInPlace(secret_b, pub_b);
+    defer b.deinit();
+
+    const sa = try a.addPeerWithEndpoint(id_b, pub_b, ep_b, ip_b, @splat(0));
+    const sb = try b.addPeerWithEndpoint(id_a, pub_a, ep_a, ip_a, @splat(0));
+
+    const t0: i128 = 9_000 * std.time.ns_per_s;
+    const init_msg = try a.initiateHandshakeAt(sa, t0);
+    const resp_msg = (try b.handleInitiationAt(&init_msg, ep_a.addr, t0)).response;
+    _ = try a.handleResponseWithTime(&resp_msg, t0);
+
+    // Encrypt 5 distinct IPv4 packets from B -> A (counters 0..4)
+    var raws: [5][128]u8 = undefined;
+    var raw_lens: [5]usize = undefined;
+    var cts: [5][256]u8 = undefined;
+    var ct_lens: [5]usize = undefined;
+    for (0..5) |i| {
+        const tag = [_]u8{ 'P', 'K', 'T', @intCast('0' + i) };
+        raw_lens[i] = makeTestIpv4Packet(ip_b, ip_a, &tag, &raws[i]);
+        ct_lens[i] = try b.encryptForPeerWithTime(sb, raws[i][0..raw_lens[i]], &cts[i], t0 + 1);
+    }
+
+    // Forged high-counter packet targeting A's real recv_idx with bad MAC (W1 test)
+    var forged = cts[0];
+    std.mem.writeInt(u64, forged[8..16], 500_000, .little);
+    forged[ct_lens[0] - 1] ^= 0xAA;
+
+    // Batch: [forged(500k), pkt3, pkt1, dup(pkt3), pkt0, pkt2, dup(pkt1), pkt4]
+    const batch_in = [_][]const u8{
+        forged[0..ct_lens[0]],
+        cts[3][0..ct_lens[3]],
+        cts[1][0..ct_lens[1]],
+        cts[3][0..ct_lens[3]], // in-batch duplicate -> rejected & compacted out
+        cts[0][0..ct_lens[0]],
+        cts[2][0..ct_lens[2]],
+        cts[1][0..ct_lens[1]], // second in-batch duplicate -> rejected & compacted out
+        cts[4][0..ct_lens[4]],
+    };
+
+    var outs: [8][256]u8 = undefined;
+    var out_slices: [8][]u8 = undefined;
+    for (0..8) |i| out_slices[i] = &outs[i];
+    var results: [8]DecryptResult = undefined;
+
+    const written = a.decryptTransportBatch(&batch_in, &out_slices, &results, t0 + 2);
+    try std.testing.expectEqual(@as(usize, 5), written);
+
+    // Exact compacted arrival order: pkt3, pkt1, pkt0, pkt2, pkt4
+    const expected_order = [_]usize{ 3, 1, 0, 2, 4 };
+    for (expected_order, 0..) |orig_i, out_i| {
+        try std.testing.expectEqual(sa, results[out_i].slot);
+        try std.testing.expectEqualSlices(u8, raws[orig_i][0..raw_lens[orig_i]], outs[out_i][0..results[out_i].len]);
+    }
+
+    // Replay window advanced to counter 4 (NOT forged 500_000)
+    try std.testing.expectEqual(@as(u64, 4), a.peers[sa].?.active_tunnel.?.replay_window.counter);
 }
