@@ -78,32 +78,76 @@ pub const KEEPALIVE_TIMEOUT_NS: i128 = 10 * std.time.ns_per_s; // 10 seconds
 // Anti-replay window
 pub const COUNTER_WINDOW_SIZE: u64 = 2048;
 
+/// Lazy timestamp update granularity (1 ms). Keepalive timeout is 10 s, so
+/// skipping redundant atomic stores within the same millisecond eliminates
+/// cross-core cache-line bouncing across parallel TX workers with 0.01% error.
+const TIMESTAMP_UPDATE_GRANULARITY_NS: i64 = std.time.ns_per_ms;
+
+fn clampTimestampNs(now_ns: i128) i64 {
+    return @intCast(std.math.clamp(now_ns, std.math.minInt(i64), std.math.maxInt(i64)));
+}
+
+fn recordTimestamp(slot: *atomic64.Value(i64), now_ns: i128) void {
+    const now_i64 = clampTimestampNs(now_ns);
+    const prev = slot.load(.monotonic);
+    if (prev == 0 or now_i64 -| prev >= TIMESTAMP_UPDATE_GRANULARITY_NS) {
+        slot.store(now_i64, .monotonic);
+    }
+}
+
 /// Per-peer tunnel state.
+///
+/// Mutable TX and RX fields are separated onto distinct 64-byte cache lines
+/// (`align(64)`) to prevent cross-core MESI false sharing between parallel TX
+/// encrypt workers and the RX decrypt thread. All original field names are
+/// preserved at the top level for backwards compatibility.
 pub const Tunnel = struct {
-    /// Transport keys from completed handshake
-    keys: noise.TransportKeys,
+    /// Transport keys from completed handshake (read-only after creation)
+    keys: noise.TransportKeys align(64),
+
+    // ─── TX-only mutable cache lines ───
 
     /// Sending nonce counter (monotonically increasing, safe for multi-thread):
     /// one atomic fetch-add on 64-bit targets, a short locked section on 32-bit
     /// targets without 64-bit atomics. See atomic64.NonceCounter.
-    send_counter: atomic64.NonceCounter = .init(0),
+    send_counter: atomic64.NonceCounter align(64) = .init(0),
 
-    /// Anti-replay window for receiving (mutex-protected for multi-thread)
-    replay_window: ReplayWindow = .{},
-    replay_lock: std.Io.Mutex = .init,
+    /// Last time we sent data (monotonic ns, for keepalive scheduling).
+    /// Isolated on its own cache line from both `send_counter` and RX state.
+    last_send_ns: atomic64.Value(i64) align(64) = atomic64.Value(i64).init(0),
 
-    /// Last time we sent data (for keepalive scheduling)
-    last_send_ns: i128 = 0,
-    /// Last time we received data (for keepalive scheduling)
-    last_recv_ns: i128 = 0,
-
-    /// Whether this tunnel needs rekeying
-    needs_rekey: bool = false,
+    // ─── Cold / read-mostly metadata (own cache line, isolated from RX) ───
 
     /// Identifies this key set. The device bumps it whenever a handshake replaces
     /// the tunnel; pipelined batches record the generation their nonces were
     /// reserved under so they are never encrypted with newer keys (nonce reuse).
-    generation: u32 = 0,
+    generation: u32 align(64) = 0,
+
+    // ─── RX-only mutable cache lines ───
+
+    /// Last time we received authenticated data (monotonic ns).
+    /// Isolated on its own cache line from TX state and co-located with
+    /// `replay_window` + `replay_lock` so RX decrypt touches minimal cache lines.
+    last_recv_ns: atomic64.Value(i64) align(64) = atomic64.Value(i64).init(0),
+
+    /// Anti-replay window for receiving (mutex-protected for multi-thread)
+    replay_window: ReplayWindow = .{},
+
+    /// Anti-replay window mutex (acquired ONCE post-AEAD for atomic check+update).
+    replay_lock: std.Io.Mutex = .init,
+
+    /// Whether this tunnel needs rekeying. Kept as `bool` for backwards
+    /// compatibility with direct readers (e.g. FFI) and updated atomically
+    /// only once age >= 120s or counter >= REKEY_AFTER_MESSAGES.
+    needs_rekey: bool = false,
+
+    /// Construct a fresh tunnel for a completed handshake keypair.
+    pub fn init(keys: noise.TransportKeys, generation: u32) Tunnel {
+        return .{
+            .keys = keys,
+            .generation = generation,
+        };
+    }
 
     /// Securely zero out key material.
     pub fn deinit(self: *Tunnel) void {
@@ -111,18 +155,45 @@ pub const Tunnel = struct {
         std.crypto.secureZero(u8, &self.keys.receiving_key);
     }
 
+    /// Record a TX timestamp (monotonic ns) with lazy 1 ms deduplication.
+    pub fn touchSend(self: *Tunnel, now_ns: i128) void {
+        recordTimestamp(&self.last_send_ns, now_ns);
+    }
+
+    /// Record an RX timestamp (monotonic ns) with lazy 1 ms deduplication.
+    pub fn touchRecv(self: *Tunnel, now_ns: i128) void {
+        recordTimestamp(&self.last_recv_ns, now_ns);
+    }
+
+    pub fn lastSendNs(self: *const Tunnel) i128 {
+        return self.last_send_ns.load(.monotonic);
+    }
+
+    pub fn lastRecvNs(self: *const Tunnel) i128 {
+        return self.last_recv_ns.load(.monotonic);
+    }
+
     /// Encrypt an outgoing IP packet into a WG transport message.
     /// Returns: [header(16) || encrypted_padded_data || tag(16)]
     pub fn encrypt(self: *Tunnel, plaintext: []const u8, out: []u8) !usize {
+        return self.encryptWithTime(plaintext, out, nowNs());
+    }
+
+    /// Encrypt an outgoing IP packet using a caller-supplied monotonic timestamp
+    /// (zero clock syscalls on the hot path).
+    pub fn encryptWithTime(self: *Tunnel, plaintext: []const u8, out: []u8, now_ns: i128) !usize {
         // Reserve a nonce no other caller receives (atomic fetch-add on 64-bit)
         const counter = self.send_counter.reserve(1);
 
         if (counter >= REJECT_AFTER_MESSAGES) return error.KeyExpired;
 
-        const elapsed = nowNs() - self.keys.birthdate_ns;
+        const elapsed = now_ns - self.keys.birthdate_ns;
         if (elapsed >= REJECT_AFTER_TIME_NS) return error.KeyExpired;
-        if (elapsed >= REKEY_AFTER_TIME_NS or counter >= REKEY_AFTER_MESSAGES)
-            self.needs_rekey = true;
+        if (elapsed >= REKEY_AFTER_TIME_NS or counter >= REKEY_AFTER_MESSAGES) {
+            if (!@atomicLoad(bool, &self.needs_rekey, .monotonic)) {
+                @atomicStore(bool, &self.needs_rekey, true, .monotonic);
+            }
+        }
 
         // Pad plaintext to multiple of 16 bytes (WG spec: prevents traffic analysis)
         const padding_len = (16 - (plaintext.len % 16)) % 16;
@@ -156,7 +227,7 @@ pub const Tunnel = struct {
             self.keys.sending_key,
         );
 
-        self.last_send_ns = nowNs();
+        recordTimestamp(&self.last_send_ns, now_ns);
 
         return total_len;
     }
@@ -169,12 +240,21 @@ pub const Tunnel = struct {
     ///
     /// Returns total length: header(16) + padded_ciphertext + tag(16).
     pub fn encryptPreassigned(self: *Tunnel, buf: []u8, plaintext_len: usize, nonce_val: u64) ?usize {
+        return self.encryptPreassignedWithTime(buf, plaintext_len, nonce_val, nowNs());
+    }
+
+    /// Encrypt in-place with a pre-assigned nonce and caller-supplied timestamp
+    /// (zero clock syscalls; hoist `now_ns` once per batch across TX workers).
+    pub fn encryptPreassignedWithTime(self: *Tunnel, buf: []u8, plaintext_len: usize, nonce_val: u64, now_ns: i128) ?usize {
         if (nonce_val >= REJECT_AFTER_MESSAGES) return null;
 
-        const elapsed = nowNs() - self.keys.birthdate_ns;
+        const elapsed = now_ns - self.keys.birthdate_ns;
         if (elapsed >= REJECT_AFTER_TIME_NS) return null;
-        if (elapsed >= REKEY_AFTER_TIME_NS or nonce_val >= REKEY_AFTER_MESSAGES)
-            self.needs_rekey = true;
+        if (elapsed >= REKEY_AFTER_TIME_NS or nonce_val >= REKEY_AFTER_MESSAGES) {
+            if (!@atomicLoad(bool, &self.needs_rekey, .monotonic)) {
+                @atomicStore(bool, &self.needs_rekey, true, .monotonic);
+            }
+        }
 
         // Pad plaintext to multiple of 16 bytes
         const padding_len = (16 - (plaintext_len % 16)) % 16;
@@ -206,7 +286,7 @@ pub const Tunnel = struct {
             self.keys.sending_key,
         );
 
-        self.last_send_ns = nowNs();
+        recordTimestamp(&self.last_send_ns, now_ns);
 
         return total_len;
     }
@@ -215,6 +295,13 @@ pub const Tunnel = struct {
     /// Input: full WG packet including header.
     /// Returns: decrypted plaintext slice length.
     pub fn decrypt(self: *Tunnel, packet: []const u8, out: []u8) !usize {
+        return self.decryptWithTime(packet, out, nowNs());
+    }
+
+    /// Decrypt an incoming WG transport message using a caller-supplied monotonic
+    /// timestamp (zero clock syscalls) and a single authoritative post-AEAD
+    /// `replay_lock` acquisition (W1 + DP-2).
+    pub fn decryptWithTime(self: *Tunnel, packet: []const u8, out: []u8, now_ns: i128) !usize {
         if (packet.len < TRANSPORT_HEADER_LEN + AUTHTAG_LEN) return error.PacketTooShort;
 
         // Parse header
@@ -227,18 +314,8 @@ pub const Tunnel = struct {
         // one would park the replay window near 2^64 and reject every later packet.
         if (counter >= REJECT_AFTER_MESSAGES) return error.KeyExpired;
 
-        // Early anti-replay reject (optimization: avoid decrypting an obvious
-        // replay). NOT authoritative — the counter is re-checked and marked
-        // atomically after authentication below, which is what actually prevents
-        // the TOCTOU replay across concurrent decrypt workers.
-        {
-            self.replay_lock.lockUncancelable(zio());
-            defer self.replay_lock.unlock(zio());
-            if (!self.replay_window.check(counter)) return error.ReplayedPacket;
-        }
-
-        // Check key expiration
-        const elapsed = nowNs() - self.keys.birthdate_ns;
+        // Check key expiration before AEAD
+        const elapsed = now_ns - self.keys.birthdate_ns;
         if (elapsed >= REJECT_AFTER_TIME_NS) return error.KeyExpired;
 
         // Build nonce: 4 zero bytes || 8-byte LE counter
@@ -249,7 +326,7 @@ pub const Tunnel = struct {
         const plaintext_len = ciphertext.len - AUTHTAG_LEN;
         if (out.len < plaintext_len) return error.BufferTooSmall;
 
-        // Decrypt (libaead AVX2 assembly)
+        // Authenticate and decrypt first (never touch replay_lock on forged traffic).
         aead.decrypt(
             out[0..plaintext_len],
             ciphertext[0..plaintext_len],
@@ -259,20 +336,16 @@ pub const Tunnel = struct {
             self.keys.receiving_key,
         ) catch return error.DecryptionFailed;
 
-        // Authoritative anti-replay: re-check and mark the counter atomically under
-        // the lock, AFTER authentication succeeds. The early check() above released
-        // its lock before the decrypt, so two decrypt workers (the pipeline runs N)
-        // could both pass it for the same counter and both deliver the packet — a
-        // TOCTOU replay — while racing the window bitmap. Doing check()+update() as
-        // one locked step is the WireGuard-correct behavior: the second worker's
-        // check() now fails and it is rejected.
+        // Authoritative anti-replay (W1 + DP-2): single locked check()+update()
+        // AFTER AEAD authentication succeeds. Eliminates the redundant pre-AEAD
+        // lock acquisition while remaining 100% atomic across parallel RX workers.
         {
             self.replay_lock.lockUncancelable(zio());
             defer self.replay_lock.unlock(zio());
             if (!self.replay_window.check(counter)) return error.ReplayedPacket;
             self.replay_window.update(counter);
         }
-        self.last_recv_ns = nowNs();
+        recordTimestamp(&self.last_recv_ns, now_ns);
 
         // Strip padding: parse IP header to get real packet length
         // Without this, padded bytes written to TUN may be rejected by the kernel
@@ -294,15 +367,42 @@ pub const Tunnel = struct {
 
     /// Check if this tunnel's keys are still valid.
     pub fn isValid(self: *const Tunnel) bool {
-        const elapsed = nowNs() - self.keys.birthdate_ns;
+        return self.isValidAt(nowNs());
+    }
+
+    /// Check if this tunnel's keys are still valid at `now_ns`.
+    pub fn isValidAt(self: *const Tunnel, now_ns: i128) bool {
+        const elapsed = now_ns - self.keys.birthdate_ns;
         return elapsed < REJECT_AFTER_TIME_NS and
             self.send_counter.load() < REJECT_AFTER_MESSAGES;
     }
 
+    /// True when the tunnel should proactively initiate a rekey:
+    ///   - age >= REKEY_AFTER_TIME_NS (120s), OR
+    ///   - send counter >= REKEY_AFTER_MESSAGES, OR
+    ///   - `needs_rekey` flag was previously latched on TX.
+    pub fn needsRekey(self: *const Tunnel, now_ns: i128) bool {
+        if (@atomicLoad(bool, &self.needs_rekey, .monotonic)) return true;
+        const elapsed = now_ns - self.keys.birthdate_ns;
+        return elapsed >= REKEY_AFTER_TIME_NS or
+            self.send_counter.load() >= REKEY_AFTER_MESSAGES;
+    }
+
+    /// Clear the latched `needs_rekey` flag atomically.
+    pub fn clearNeedsRekey(self: *Tunnel) void {
+        @atomicStore(bool, &self.needs_rekey, false, .monotonic);
+    }
+
     /// Check if a keepalive should be sent.
     pub fn needsKeepalive(self: *const Tunnel) bool {
-        if (self.last_send_ns == 0) return false;
-        const since_send = nowNs() - self.last_send_ns;
+        return self.needsKeepaliveAt(nowNs());
+    }
+
+    /// Check if a keepalive should be sent at `now_ns`.
+    pub fn needsKeepaliveAt(self: *const Tunnel, now_ns: i128) bool {
+        const last = self.last_send_ns.load(.monotonic);
+        if (last == 0) return false;
+        const since_send = now_ns - @as(i128, last);
         return since_send >= KEEPALIVE_TIMEOUT_NS;
     }
 };
@@ -658,4 +758,106 @@ test "replayed transport packet is rejected (W1 atomic check+update)" {
     // Same counter again -> rejected. Verifies the reordered check+update still marks
     // the counter so a replay is caught (single-thread correctness of the W1 fix).
     try std.testing.expectError(error.ReplayedPacket, receiver.decrypt(pkt[0..n], &out));
+}
+
+test "Tunnel separates TX and RX mutable state onto distinct 64-byte cache lines (DP-2)" {
+    const keys_line = @offsetOf(Tunnel, "keys") / 64;
+    const send_ctr_line = @offsetOf(Tunnel, "send_counter") / 64;
+    const last_send_line = @offsetOf(Tunnel, "last_send_ns") / 64;
+    const last_recv_line = @offsetOf(Tunnel, "last_recv_ns") / 64;
+    const replay_lock_line = @offsetOf(Tunnel, "replay_lock") / 64;
+    const replay_win_line = @offsetOf(Tunnel, "replay_window") / 64;
+    const gen_line = @offsetOf(Tunnel, "generation") / 64;
+
+    // TX mutable fields do not share cache lines with read-only keys, generation, or RX mutable state.
+    try std.testing.expect(send_ctr_line != keys_line);
+    try std.testing.expect(last_send_line != keys_line);
+    try std.testing.expect(send_ctr_line != last_send_line);
+    try std.testing.expect(last_send_line != last_recv_line);
+    try std.testing.expect(last_send_line != replay_lock_line);
+    try std.testing.expect(last_send_line != replay_win_line);
+    try std.testing.expect(send_ctr_line != last_recv_line);
+    try std.testing.expect(send_ctr_line != replay_lock_line);
+    try std.testing.expect(gen_line != last_send_line);
+    try std.testing.expect(gen_line != last_recv_line);
+    try std.testing.expect(gen_line != replay_lock_line);
+    // RX hot fields co-locate cleanly starting on the `last_recv_ns` cache line.
+    try std.testing.expectEqual(last_recv_line, replay_win_line);
+}
+
+test "Tunnel needsRekey triggers at 120s or REKEY_AFTER_MESSAGES and encryptWithTime/decryptWithTime honor explicit clock" {
+    const t0: i128 = 1_000_000 * std.time.ns_per_s;
+    const keys = noise.TransportKeys{
+        .sending_key = @splat(0x42),
+        .receiving_key = @splat(0x99),
+        .sending_index = 11,
+        .receiving_index = 22,
+        .is_initiator = true,
+        .birthdate_ns = t0,
+    };
+    var sender = Tunnel.init(keys, 1);
+    var receiver = Tunnel.init(.{
+        .sending_key = keys.receiving_key,
+        .receiving_key = keys.sending_key,
+        .sending_index = keys.receiving_index,
+        .receiving_index = keys.sending_index,
+        .is_initiator = false,
+        .birthdate_ns = t0,
+    }, 1);
+
+    // Before 120s: no rekey needed.
+    try std.testing.expect(!sender.needsRekey(t0));
+    try std.testing.expect(!sender.needsRekey(t0 + REKEY_AFTER_TIME_NS - 1));
+    try std.testing.expect(sender.isValidAt(t0 + REKEY_AFTER_TIME_NS - 1));
+
+    // At 120s: needsRekey triggers, still valid for encrypt/decrypt until 180s.
+    const t_rekey = t0 + REKEY_AFTER_TIME_NS;
+    try std.testing.expect(sender.needsRekey(t_rekey));
+    try std.testing.expect(sender.isValidAt(t_rekey));
+
+    var pkt: [256]u8 = undefined;
+    var out: [256]u8 = undefined;
+    const n = try sender.encryptWithTime("still alive at 120s", &pkt, t_rekey);
+    try std.testing.expect(@atomicLoad(bool, &sender.needs_rekey, .monotonic));
+    try std.testing.expectEqual(t_rekey, sender.lastSendNs());
+
+    const dec_len = try receiver.decryptWithTime(pkt[0..n], &out, t_rekey);
+    try std.testing.expect(dec_len >= "still alive at 120s".len);
+    try std.testing.expectEqual(t_rekey, receiver.lastRecvNs());
+
+    // Keepalive threshold checked against explicit time.
+    try std.testing.expect(!sender.needsKeepaliveAt(t_rekey + KEEPALIVE_TIMEOUT_NS - 1));
+    try std.testing.expect(sender.needsKeepaliveAt(t_rekey + KEEPALIVE_TIMEOUT_NS));
+
+    // At 180s: hard expiry on both TX and RX.
+    const t_expire = t0 + REJECT_AFTER_TIME_NS;
+    try std.testing.expect(!sender.isValidAt(t_expire));
+    try std.testing.expectError(error.KeyExpired, sender.encryptWithTime("expired", &pkt, t_expire));
+    const n2 = try sender.encryptWithTime("sent just before expiry", &pkt, t_expire - 1);
+    try std.testing.expectError(error.KeyExpired, receiver.decryptWithTime(pkt[0..n2], &out, t_expire));
+
+    // Message-count threshold triggers needsRekey even at t0.
+    var msg_tun = Tunnel.init(keys, 2);
+    msg_tun.send_counter = .init(REKEY_AFTER_MESSAGES);
+    try std.testing.expect(msg_tun.needsRekey(t0));
+
+    // encryptPreassignedWithTime honors explicit clock for rekey & expiry and roundtrips.
+    var pre_sender = Tunnel.init(keys, 3);
+    var pre_receiver = Tunnel.init(.{
+        .sending_key = keys.receiving_key,
+        .receiving_key = keys.sending_key,
+        .sending_index = keys.receiving_index,
+        .receiving_index = keys.sending_index,
+        .is_initiator = false,
+        .birthdate_ns = t0,
+    }, 3);
+    var pre_buf: [256]u8 = undefined;
+    const payload = "preassigned-dp2";
+    @memcpy(pre_buf[TRANSPORT_HEADER_LEN..][0..payload.len], payload);
+    const enc_len = pre_sender.encryptPreassignedWithTime(&pre_buf, payload.len, 0, t_rekey).?;
+    try std.testing.expect(@atomicLoad(bool, &pre_sender.needs_rekey, .monotonic));
+    const dec_pre = try pre_receiver.decryptWithTime(pre_buf[0..enc_len], &out, t_rekey);
+    try std.testing.expect(dec_pre >= payload.len);
+    try std.testing.expectEqualSlices(u8, payload, out[0..payload.len]);
+    try std.testing.expectEqual(@as(?usize, null), pre_sender.encryptPreassignedWithTime(&pre_buf, payload.len, 1, t_expire));
 }
