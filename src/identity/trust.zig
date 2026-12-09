@@ -133,21 +133,33 @@ pub fn validateKey(key_or_path: []const u8, key_b64_out: *[44]u8, pk_bytes_out: 
     var file_buf: [256]u8 = undefined; // Must outlive key_b64 slice
 
     if (std.fs.path.isAbsolute(key_or_path) or std.mem.endsWith(u8, key_or_path, ".pub")) {
-        const file = std.Io.Dir.cwd().openFile(zio(), key_or_path, .{}) catch {
-            return "file not found or cannot be opened";
-        };
-        defer file.close(zio());
-        const read = readFileBytes(file, &file_buf) catch {
-            return "failed to read key file";
-        };
-        if (read == file_buf.len) {
-            var probe: [1]u8 = undefined;
-            const extra = readFileBytes(file, &probe) catch {
+        if (std.Io.Dir.cwd().openFile(zio(), key_or_path, .{})) |file| {
+            defer file.close(zio());
+            const read = readFileBytes(file, &file_buf) catch {
                 return "failed to read key file";
             };
-            if (extra != 0) return "invalid key length — expected 44 base64 characters";
+            if (read == file_buf.len) {
+                var probe: [1]u8 = undefined;
+                const extra = readFileBytes(file, &probe) catch {
+                    return "failed to read key file";
+                };
+                if (extra != 0) return "invalid key length — expected 44 base64 characters";
+            }
+            key_b64 = std.mem.trimEnd(u8, file_buf[0..read], "\n\r ");
+        } else |_| {
+            // Standard Base64 uses '/', so ~1 in 64 valid 44-char public keys begin with '/'
+            // and trigger isAbsolute() on POSIX. Only fail with "file not found" if the input
+            // is not a valid 44-char Base64-encoded 32-byte key.
+            if (key_or_path.len == PUBLIC_KEY_B64_LEN) {
+                if (Keys.decodeBase64Exact(32, key_or_path)) |_| {
+                    key_b64 = key_or_path;
+                } else |_| {
+                    return "file not found or cannot be opened";
+                }
+            } else {
+                return "file not found or cannot be opened";
+            }
         }
-        key_b64 = std.mem.trimEnd(u8, file_buf[0..read], "\n\r ");
     } else {
         key_b64 = key_or_path;
     }
@@ -596,12 +608,27 @@ test "validateKey rejects unpadded 44-char, oversized, and malformed base64" {
         try std.testing.expect(validateKey(full, &key_b64, &pk) != null);
     }
 
-    // Valid key succeeds
+    // Valid key succeeds (including keys whose standard Base64 encoding starts with '/',
+    // which std.fs.path.isAbsolute() would otherwise classify as a POSIX path).
     const kp = Keys.generate();
     var valid_b64: [44]u8 = undefined;
     _ = std.base64.standard.Encoder.encode(&valid_b64, &kp.public_key.toBytes());
     try std.testing.expectEqual(@as(?[]const u8, null), validateKey(&valid_b64, &key_b64, &pk));
     try std.testing.expectEqualSlices(u8, &kp.public_key.toBytes(), &pk);
+
+    // Deterministic Ed25519 key whose Base64 starts with '/' (first byte >= 0xFC)
+    var slash_seed: [32]u8 = @splat(0);
+    var slash_kp: std.crypto.sign.Ed25519.KeyPair = undefined;
+    var slash_b64: [44]u8 = undefined;
+    var seed_idx: u32 = 0;
+    while (true) : (seed_idx += 1) {
+        std.mem.writeInt(u32, slash_seed[0..4], seed_idx, .little);
+        slash_kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(slash_seed) catch continue;
+        _ = std.base64.standard.Encoder.encode(&slash_b64, &slash_kp.public_key.toBytes());
+        if (slash_b64[0] == '/') break;
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), validateKey(&slash_b64, &key_b64, &pk));
+    try std.testing.expectEqualSlices(u8, &slash_kp.public_key.toBytes(), &pk);
 }
 
 test "loadAuthorizedKeys and loadTrustedOrgs safely skip adversarial base64 files" {

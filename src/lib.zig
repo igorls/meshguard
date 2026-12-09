@@ -117,7 +117,14 @@ test {
         _ = wireguard.RtNetlink;
         _ = wireguard.NlSocket;
         _ = net.IoUring;
+        _ = net.BatchUdp;
+        _ = net.Offload;
     }
+    if (is_windows) {
+        _ = net.WinCfg;
+    }
+    // Pure FreeBSD ioctl constant, struct layout, and 4-byte AF framing tests run on all OSes.
+    _ = @import("net/fbsdtun.zig");
     _ = services.Policy;
     _ = services.Control;
     _ = protocol.AppChannel;
