@@ -28,9 +28,10 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "${1:-$root/zig-out/libraries}"
 output="$(cd "${1:-$root/zig-out/libraries}" && pwd)"
 platforms="${MESHGUARD_LIBRARY_PLATFORMS:-linux freebsd android}"
-# Oldest supported runtimes: glibc 2.28, FreeBSD 14.0 and Android 7.0 (API 24).
+# Oldest supported runtimes: glibc 2.28, FreeBSD 14.0 and Android 9.0 (API 28,
+# required by Zig 0.18 std.Io.Threaded's fexecve@LIBC_P reference).
 glibc=2.28
-android_api=24
+android_api=28
 cd "$root"
 
 wants() { [[ " $platforms " == *" $1 "* ]]; }

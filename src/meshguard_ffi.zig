@@ -1868,6 +1868,7 @@ fn eventLoop(ctx: *MeshguardContext) void {
                 swim.tick() catch {};
                 syncSwimTelemetry(ctx, swim, &prev_pkts_recv, &prev_swim_recv_ns);
                 maintainPinnedRelayAuthentication(ctx);
+                retryPendingTunnelHandshakes(ctx);
 
                 // Honor a pending resume() (requested from the host thread): do the
                 // immediate re-announce HERE, on the loop thread that owns SWIM/LAN
@@ -1943,6 +1944,75 @@ fn maintainPinnedRelayAuthentication(ctx: *MeshguardContext) void {
         const slot = dev.addPeerWithEndpoint(pin, wg_key, ep, peer.mesh_ip, peer.mesh_ip6) catch return;
         const initiation = dev.initiateHandshake(slot) catch return;
         if (ctx.socket) |socket| _ = socket.sendToEndpoint(std.mem.asBytes(&initiation), ep) catch return;
+    }
+}
+
+/// Retransmit pending WireGuard tunnel handshakes (WireGuard REKEY_TIMEOUT = 5s,
+/// up to 18 attempts = 90s) when a peer has not completed a tunnel yet (e.g.
+/// initial UDP packet loss or responder hadn't yet received our signed WG binding).
+/// Preserves lock ordering: releases `wg_lock` before calling `sendWgCiphertextToPeer`.
+fn retryPendingTunnelHandshakes(ctx: *MeshguardContext) void {
+    const now_ns: i128 = @intCast(std.Io.Timestamp.now(zio(), .awake).toNanoseconds());
+    retryPendingTunnelHandshakesAt(ctx, now_ns);
+}
+
+fn retryPendingTunnelHandshakesAt(ctx: *MeshguardContext, now_ns: i128) void {
+    if (ctx.wg_device == null or ctx.socket == null) return;
+    const max_attempts: u32 = 18;
+
+    // Fast path: read-only scan under shared lock; skip exclusive lock when idle.
+    const any_due = blk: {
+        ctx.wg_lock.lockSharedUncancelable(zio());
+        defer ctx.wg_lock.unlockShared(zio());
+        const dev = if (ctx.wg_device) |*d| d else break :blk false;
+        for (dev.peers) |maybe_peer| {
+            const peer = maybe_peer orelse continue;
+            if (peer.active_tunnel != null) continue;
+            if (peer.handshake_attempts == 0 or peer.handshake_attempts >= max_attempts) continue;
+            if (ctx.app_relay_key) |pin| {
+                if (std.mem.eql(u8, &pin, &peer.identity_key)) continue;
+            }
+            if (now_ns - peer.last_handshake_ns >= Device.HANDSHAKE_RATE_LIMIT_NS) break :blk true;
+        }
+        break :blk false;
+    };
+    if (!any_due) return;
+
+    const RetryItem = struct {
+        identity_key: [32]u8,
+        endpoint: ?messages.Endpoint,
+        msg: noise.HandshakeInitiation,
+    };
+    var items: [Device.MAX_PEERS]RetryItem = undefined;
+    var count: usize = 0;
+
+    {
+        ctx.wg_lock.lockUncancelable(zio());
+        defer ctx.wg_lock.unlock(zio());
+        const dev = if (ctx.wg_device) |*d| d else return;
+        for (dev.peers, 0..) |maybe_peer, slot| {
+            const peer = maybe_peer orelse continue;
+            if (peer.active_tunnel != null) continue;
+            if (peer.handshake_attempts == 0 or peer.handshake_attempts >= max_attempts) continue;
+            if (ctx.app_relay_key) |pin| {
+                if (std.mem.eql(u8, &pin, &peer.identity_key)) continue;
+            }
+            if (now_ns - peer.last_handshake_ns < Device.HANDSHAKE_RATE_LIMIT_NS) continue;
+            const identity_key = peer.identity_key;
+            const ep = peer.endpoint();
+            const msg = dev.initiateHandshakeAt(slot, now_ns) catch continue;
+            items[count] = .{
+                .identity_key = identity_key,
+                .endpoint = ep,
+                .msg = msg,
+            };
+            count += 1;
+        }
+    }
+
+    for (items[0..count]) |*item| {
+        const bytes: [*]const u8 = @ptrCast(&item.msg);
+        _ = sendWgCiphertextToPeer(ctx, item.identity_key, bytes[0..@sizeOf(noise.HandshakeInitiation)], item.endpoint, null);
     }
 }
 
@@ -3473,4 +3543,41 @@ test "P1-5: meshguard_tunnel_send clears needs_rekey atomically under exclusive 
     const payload = "rekey-trigger";
     try std.testing.expectEqual(@as(i32, 0), meshguard_tunnel_send(alice, &bob.ed25519_public, payload, payload.len));
     try std.testing.expect(!@atomicLoad(bool, &alice.wg_device.?.peers[slot_a].?.active_tunnel.?.needs_rekey, .acquire));
+}
+
+test "FFI retries pending tunnel handshakes after REKEY_TIMEOUT" {
+    var seed_a = @as([32]u8, @splat(0x7F));
+    var seed_b = @as([32]u8, @splat(0x80));
+    const alice = meshguard_init(&seed_a, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(alice);
+    const bob = meshguard_init(&seed_b, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(bob);
+
+    const loopback = [_]u8{ 127, 0, 0, 1 };
+    const bob_port = meshguard_get_bound_port(bob);
+    const slot_a = try alice.wg_device.?.addPeerWithMeshIp(bob.ed25519_public, bob.x25519_public, loopback, bob_port, .{ 10, 99, 0, 4 });
+    const t0: i128 = 100 * std.time.ns_per_s;
+    _ = try alice.wg_device.?.initiateHandshakeAt(slot_a, t0);
+    try std.testing.expectEqual(@as(u32, 1), alice.wg_device.?.peers[slot_a].?.handshake_attempts);
+
+    // Before REKEY_TIMEOUT (5s): must not retry.
+    retryPendingTunnelHandshakesAt(alice, t0 + Device.HANDSHAKE_RATE_LIMIT_NS - 1);
+    try std.testing.expectEqual(@as(u32, 1), alice.wg_device.?.peers[slot_a].?.handshake_attempts);
+
+    // At REKEY_TIMEOUT (5s): must retransmit initiation to bob's socket.
+    retryPendingTunnelHandshakesAt(alice, t0 + Device.HANDSHAKE_RATE_LIMIT_NS);
+    try std.testing.expectEqual(@as(u32, 2), alice.wg_device.?.peers[slot_a].?.handshake_attempts);
+
+    var recv_buf: [256]u8 = undefined;
+    var got_init = false;
+    for (0..50) |_| {
+        if (bob.socket.?.recvFrom(&recv_buf) catch null) |r| {
+            if (r.data.len == @sizeOf(noise.HandshakeInitiation) and r.data[0] == 1) {
+                got_init = true;
+                break;
+            }
+        }
+        std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
+    }
+    try std.testing.expect(got_init);
 }

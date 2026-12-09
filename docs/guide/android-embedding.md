@@ -29,7 +29,7 @@ android/include/meshguard.h                       C header (for C/C++ JNI glue)
 android/LICENSE
 ```
 
-The libraries support Android 7.0 (API 24) and newer, depend only on Bionic
+The libraries support Android 9.0 (API 28) and newer, depend only on Bionic
 `libc.so`, and are stripped. All libraries' load segments are aligned to
 16 KB, so they load on devices with 16 KB memory pages (Android 15 and newer),
 as Google Play requires. 32-bit Android ABIs (`armeabi-v7a`, `x86`) are not
@@ -56,16 +56,16 @@ a libc file for each ABI; a manual build does the same:
 # libc-arm64.conf, with SYSROOT = $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/<host>/sysroot:
 #   include_dir=SYSROOT/usr/include
 #   sys_include_dir=SYSROOT/usr/include/aarch64-linux-android
-#   crt_dir=SYSROOT/usr/lib/aarch64-linux-android/24
-#   cc_dir=SYSROOT/usr/lib/aarch64-linux-android/24
+#   crt_dir=SYSROOT/usr/lib/aarch64-linux-android/28
+#   cc_dir=SYSROOT/usr/lib/aarch64-linux-android/28
 #   msvc_lib_dir=
 #   kernel32_lib_dir=
 #   darwin_sdk_dir=
-zig build ffi -Dtarget=aarch64-linux-android.24 -Doptimize=ReleaseFast --libc libc-arm64.conf
+zig build ffi -Dtarget=aarch64-linux-android.28 -Doptimize=ReleaseFast --libc libc-arm64.conf
 ```
 
 Output: `zig-out/lib/libmeshguard-ffi.so`. For x86_64 use
-`x86_64-linux-android.24` and the `x86_64-linux-android` directories.
+`x86_64-linux-android.28` and the `x86_64-linux-android` directories.
 
 ## JNI Integration (Kotlin)
 
