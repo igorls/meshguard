@@ -455,11 +455,14 @@ test "P0-14 LAN discovery socket is non-blocking and recvBeacons drains without 
     _ = try sender.sendTo(&other_app, .{ 127, 0, 0, 1 }, bound_port);
     _ = try sender.sendTo(&valid_peer, .{ 127, 0, 0, 1 }, bound_port);
 
-    // Loopback delivery is synchronous on Linux/Windows; allow a short drain retry.
+    // Loopback delivery can be asynchronous (e.g. macOS XNU netisr under load);
+    // poll for readability between drain attempts instead of busy-spinning.
+    const recv_sock = udp.UdpSocket{ .fd = sock_fd, .port = bound_port };
     var discovered: u32 = 0;
     for (0..20) |_| {
         discovered += lan.recvBeacons();
         if (discovered >= 1) break;
+        _ = try recv_sock.pollRead(50);
     }
     try std.testing.expectEqual(@as(u32, 1), discovered);
     try std.testing.expectEqual(@as(u32, 1), collector.count);
