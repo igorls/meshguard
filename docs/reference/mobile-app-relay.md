@@ -20,18 +20,21 @@ and `-3` if forced mode has no identity. Forced mode sends no direct copy and
 returns `-11` while the pinned eligible relay is unavailable. There is no direct
 fallback that could disguise a failed relay experiment.
 
-`meshguard_app_route_stats(ctx, out_32_bytes)` writes four little-endian `u64`
-counters: direct socket sends, relay socket sends, failed routes, and
-cryptographically authenticated duplicate copies dropped. A socket-send count
-is not a delivery receipt. Qualification must also obtain an authenticated
-challenge echo from the opposite endpoint.
+`meshguard_app_route_stats(ctx, out_32_bytes, 32)` zeroes the buffer and writes
+four little-endian `u64` counters: direct socket sends, relay socket sends,
+failed routes, and cryptographically authenticated duplicate copies dropped
+(returning `0` on success, `-1` on NULL argument, `-12` if `out_cap < 32`). A
+socket-send count is not a delivery receipt. Qualification must also obtain an
+authenticated challenge echo from the opposite endpoint.
 
 ## Duplicate copies
 
 Automatic direct-plus-relay delivery can produce two copies of one sealed frame.
 The FFI keeps a bounded 128-entry sender/nonce cache on its single receive thread.
 Only successfully authenticated, admitted packets are remembered. An invalid
-tag cannot poison the cache. Full inboxes do not consume cache entries.
+tag cannot poison the cache. When no message callback is registered, full
+inboxes do not consume cache entries; when `on_message_cb` is set, callbacks
+continue firing independently of inbox fullness with duplicate suppression intact.
 
 ## Checks
 
@@ -125,8 +128,10 @@ A context talks through one pinned relay at a time.
   proves its own endpoint and has its own contacts; a relay pass is per
   organization, so each context installs the pass for its relay.
 
-`meshguard_last_recv_time` and the other host-thread queries do not read SWIM
-state, so they are safe to call while another thread leaves or joins.
+`meshguard_last_recv_time` (real Unix epoch milliseconds, updated in both active
+and suspended modes) and `meshguard_debug_info` read atomic snapshots rather
+than live SWIM state, so host-thread queries are safe while another thread
+leaves or joins.
 
 ## Relay passes
 

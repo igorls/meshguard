@@ -36,13 +36,14 @@ def bind(name, args, result=None):
     return f
 
 
+abi_version = bind("meshguard_abi_version", [], c.c_uint32)
 init = bind("meshguard_init", [c.c_void_p, c.c_uint16], c.c_void_p)
 set_app_relay = bind("meshguard_set_app_relay", [c.c_void_p, c.c_void_p, c.c_bool], c.c_int)
 join = bind("meshguard_join", [c.c_void_p, c.c_void_p, c.c_uint16], c.c_int)
 send = bind("meshguard_send", [c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint32], c.c_int)
-recv = bind("meshguard_recv", [c.c_void_p] * 4, c.c_int)
-pubkey = bind("meshguard_get_pubkey", [c.c_void_p, c.c_void_p])
-wg_pubkey = bind("meshguard_get_wg_pubkey", [c.c_void_p, c.c_void_p])
+recv = bind("meshguard_recv", [c.c_void_p, c.c_void_p, c.c_uint32, c.c_void_p, c.c_void_p], c.c_int)
+pubkey = bind("meshguard_get_pubkey", [c.c_void_p, c.c_void_p, c.c_uint32], c.c_int)
+wg_pubkey = bind("meshguard_get_wg_pubkey", [c.c_void_p, c.c_void_p, c.c_uint32], c.c_int)
 set_org_cert = bind("meshguard_set_org_cert", [c.c_void_p, c.c_void_p, c.c_uint32], c.c_int)
 add_contact = bind("meshguard_add_contact", [c.c_void_p, c.c_void_p, c.c_void_p], c.c_int)
 set_contacts_only = bind("meshguard_set_contacts_only", [c.c_void_p, c.c_bool])
@@ -54,8 +55,8 @@ switch_relay = bind("meshguard_switch_relay", [c.c_void_p, c.c_void_p, c.c_bool,
 peer_count = bind("meshguard_peer_count", [c.c_void_p], c.c_uint32)
 tunnel_open = bind("meshguard_tunnel_open", [c.c_void_p, c.c_void_p], c.c_int)
 tunnel_send = bind("meshguard_tunnel_send", [c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint32], c.c_int)
-tunnel_recv = bind("meshguard_tunnel_recv", [c.c_void_p] * 4, c.c_int)
-route_stats = bind("meshguard_app_route_stats", [c.c_void_p, c.c_void_p])
+tunnel_recv = bind("meshguard_tunnel_recv", [c.c_void_p, c.c_void_p, c.c_uint32, c.c_void_p, c.c_void_p], c.c_int)
+route_stats = bind("meshguard_app_route_stats", [c.c_void_p, c.c_void_p, c.c_uint32], c.c_int)
 destroy = bind("meshguard_destroy", [c.c_void_p])
 
 
@@ -177,10 +178,12 @@ class Client:
         if not self.ctx:
             raise RuntimeError("meshguard_init failed")
         key = c.create_string_buffer(32)
-        pubkey(self.ctx, key)
+        if pubkey(self.ctx, key, 32) != 0:
+            raise RuntimeError("meshguard_get_pubkey failed")
         self.pubkey = key.raw
         wg = c.create_string_buffer(32)
-        wg_pubkey(self.ctx, wg)
+        if wg_pubkey(self.ctx, wg, 32) != 0:
+            raise RuntimeError("meshguard_get_wg_pubkey failed")
         self.wg_pubkey = wg.raw
         if set_app_relay(self.ctx, relay.pubkey, True) != 0:
             raise RuntimeError("meshguard_set_app_relay failed")
@@ -201,7 +204,7 @@ class Client:
             out = c.create_string_buffer(1024)
             length = c.c_uint32()
             sender = c.create_string_buffer(32)
-            if recv(self.ctx, out, c.byref(length), sender) == 0:
+            if recv(self.ctx, out, 1024, c.byref(length), sender) == 0:
                 return sender.raw, out.raw[:length.value]
             time.sleep(0.02)
         return None
@@ -223,14 +226,15 @@ class Client:
             until = time.monotonic() + 0.3
             while time.monotonic() < until:
                 out, length, sender = c.create_string_buffer(1500), c.c_uint32(), c.create_string_buffer(32)
-                if tunnel_recv(other.ctx, out, c.byref(length), sender) == 0:
+                if tunnel_recv(other.ctx, out, 1500, c.byref(length), sender) == 0:
                     return sender.raw, out.raw[:length.value]
                 time.sleep(0.01)
         return None
 
     def direct_sends(self):
         out = c.create_string_buffer(32)
-        route_stats(self.ctx, out)
+        if route_stats(self.ctx, out, 32) != 0:
+            raise RuntimeError("meshguard_app_route_stats failed")
         return int.from_bytes(out.raw[0:8], "little")
 
     def close(self):
@@ -444,9 +448,10 @@ class ExportedSymbols(unittest.TestCase):
     """The library exports every C function the FFI source declares."""
 
     def test_every_export_resolves(self):
+        self.assertEqual(abi_version(), 2)
         source = Path(__file__).resolve().parent.parent / "src" / "meshguard_ffi.zig"
         names = re.findall(r"^export fn (meshguard_\w+)", source.read_text(encoding="utf-8"), re.MULTILINE)
-        self.assertGreater(len(names), 40)
+        self.assertGreater(len(names), 45)
         self.assertEqual([name for name in names if not hasattr(lib, name)], [])
 
 

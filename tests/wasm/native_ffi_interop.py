@@ -4,11 +4,13 @@ request=json.load(sys.stdin)
 lib=c.CDLL(sys.argv[1])
 def bind(name,args,result=None):
  f=getattr(lib,name);f.argtypes=args;f.restype=result;return f
+abi_version=bind('meshguard_abi_version',[],c.c_uint32)
+if abi_version()!=2: raise RuntimeError(f'Unexpected native ABI version: {abi_version()}')
 init=bind('meshguard_init',[c.c_void_p,c.c_uint16],c.c_void_p)
 join=bind('meshguard_join',[c.c_void_p,c.c_void_p,c.c_uint16],c.c_int)
 send=bind('meshguard_send',[c.c_void_p,c.c_void_p,c.c_void_p,c.c_uint32],c.c_int)
-recv=bind('meshguard_recv',[c.c_void_p]*4,c.c_int)
-public=bind('meshguard_get_pubkey_b64',[c.c_void_p,c.c_void_p])
+recv=bind('meshguard_recv',[c.c_void_p,c.c_void_p,c.c_uint32,c.c_void_p,c.c_void_p],c.c_int)
+public=bind('meshguard_get_pubkey_b64',[c.c_void_p,c.c_void_p,c.c_uint32],c.c_int)
 destroy=bind('meshguard_destroy',[c.c_void_p])
 browser=bytes.fromhex(request['public']);wg=bytes.fromhex(request['wgPublic'])
 # A portable-core WireGuard key is not derived from the Ed25519 identity, so
@@ -32,7 +34,8 @@ def pump():
   sock.sendto(b'\x03'+browser+packet[33:41]+bytes(8)+b'\x01'+gossip+b'\x02'+wg+binding,address)
  return packet
 try:
- b=c.create_string_buffer(48);public(ctx,b)
+ b=c.create_string_buffer(48)
+ if public(ctx,b,48)!=0:raise RuntimeError('Native pubkey_b64 failed')
  if base64.b64decode(b.value).hex()!=request['nativePublic']:raise RuntimeError('Native identity differs from WASM')
  if join(ctx,bytes([127,0,0,1]),port)!=0:raise RuntimeError('Native join failed')
  end=time.monotonic()+10
@@ -51,7 +54,7 @@ try:
   end=time.monotonic()+5;received=False
   while time.monotonic()<end:
    pump();out=c.create_string_buffer(1024);length=c.c_uint32();sender=c.create_string_buffer(32)
-   if recv(ctx,out,c.byref(length),sender)==0:
+   if recv(ctx,out,1024,c.byref(length),sender)==0:
     if sender.raw!=browser or out.raw[:length.value]!=expected:raise RuntimeError('Native decoded unexpected data')
     received=True;break
   if not received:raise RuntimeError('WASM-to-native delivery failed')

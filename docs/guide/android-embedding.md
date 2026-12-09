@@ -14,7 +14,7 @@ The same library builds for desktop hosts with the same exports: `libmeshguard-f
 | Peer events (join/leave) | ✅                | ✅                          |
 | WireGuard data tunnels   | ✅ (TUN)          | ✅ (ring buffer)            |
 | Kernel WireGuard         | ✅ (Linux only)   | ❌                          |
-| Trust enforcement        | ✅                | Open by default             |
+| Trust enforcement        | ✅                | ✅ (opt-in via `meshguard_set_enforce_trust`) |
 | libsodium dependency     | ✅ (AVX2 accel)   | ❌ (`std.crypto` only)      |
 
 ## Getting the library
@@ -101,6 +101,9 @@ object MeshGuardFFI {
         System.loadLibrary("meshguard-ffi")
     }
 
+    // ABI version (v1.0 C-ABI = 2)
+    external fun meshguard_abi_version(): Int
+
     // Lifecycle
     external fun meshguard_init(identitySeed: ByteArray?, listenPort: Int): Long
     external fun meshguard_init_ipv6(identitySeed: ByteArray?, listenPort: Int): Long
@@ -114,9 +117,16 @@ object MeshGuardFFI {
     external fun meshguard_join_lan(ctx: Long): Int
     external fun meshguard_leave(ctx: Long)
 
+    // Trust enforcement (optional, persists across leave/switch_relay)
+    external fun meshguard_set_enforce_trust(ctx: Long, enforce: Boolean): Int
+    external fun meshguard_is_trust_enforced(ctx: Long): Boolean
+    external fun meshguard_add_authorized_key(ctx: Long, pubkey: ByteArray): Int
+    external fun meshguard_add_trusted_org(ctx: Long, orgPubkey: ByteArray): Int
+    external fun meshguard_clear_trust(ctx: Long): Int
+
     // Messaging
     external fun meshguard_send(ctx: Long, peerPubkey: ByteArray, data: ByteArray, len: Int): Int
-    external fun meshguard_recv(ctx: Long, outData: ByteArray, outLen: IntArray, outSender: ByteArray): Int
+    external fun meshguard_recv(ctx: Long, outData: ByteArray, outCap: Int, outLen: IntArray, outSender: ByteArray): Int
     external fun meshguard_set_on_undeliverable(ctx: Long, callback: Long)
 
     // Query
@@ -127,8 +137,13 @@ object MeshGuardFFI {
     external fun meshguard_is_suspended(ctx: Long): Boolean
     external fun meshguard_last_recv_time(ctx: Long): Long
     external fun meshguard_get_bound_port(ctx: Long): Int
-    external fun meshguard_get_pubkey_b64(ctx: Long, out: ByteArray)
-    external fun meshguard_get_wg_pubkey(ctx: Long, out: ByteArray)
+    external fun meshguard_get_pubkey(ctx: Long, out: ByteArray, outCap: Int): Int
+    external fun meshguard_get_pubkey_b64(ctx: Long, out: ByteArray, outCap: Int): Int
+    external fun meshguard_get_wg_pubkey(ctx: Long, out: ByteArray, outCap: Int): Int
+    external fun meshguard_get_seed(ctx: Long, out: ByteArray, outCap: Int): Int
+    external fun meshguard_get_peer_info(ctx: Long, peerPubkey: ByteArray, outInfo: ByteArray, outCap: Int): Int
+    external fun meshguard_debug_info(ctx: Long, out: ByteArray, outCap: Int): Int
+    external fun meshguard_app_route_stats(ctx: Long, out: ByteArray, outCap: Int): Int
 
     // Organization certificate (for example a relay pass), before or after join
     external fun meshguard_set_org_cert(ctx: Long, cert: ByteArray, len: Int): Int
@@ -185,7 +200,7 @@ object MeshGuardFFI {
     // Tunnels (WireGuard-encrypted data channels)
     external fun meshguard_tunnel_open(ctx: Long, peerPubkey: ByteArray): Int
     external fun meshguard_tunnel_send(ctx: Long, peerPubkey: ByteArray, data: ByteArray, len: Int): Int
-    external fun meshguard_tunnel_recv(ctx: Long, outData: ByteArray, outLen: IntArray, outSender: ByteArray): Int
+    external fun meshguard_tunnel_recv(ctx: Long, outData: ByteArray, outCap: Int, outLen: IntArray, outSender: ByteArray): Int
     external fun meshguard_tunnel_close(ctx: Long, peerPubkey: ByteArray)
 }
 ```
@@ -204,7 +219,7 @@ if (result == 0) {
     val buf = ByteArray(1500)
     val len = IntArray(1)
     val sender = ByteArray(32)
-    while (MeshGuardFFI.meshguard_tunnel_recv(ctx, buf, len, sender) == 0) {
+    while (MeshGuardFFI.meshguard_tunnel_recv(ctx, buf, buf.size, len, sender) == 0) {
         val audioData = buf.copyOf(len[0])
         playAudio(audioData)
     }
@@ -227,19 +242,33 @@ MeshGuardFFI.meshguard_tunnel_close(ctx, peerPubkey)
 | `-7` | Handshake failed             |
 | `-8` | Send failed                  |
 
-## FFI API Reference
+## FFI API Reference (v1.0 C-ABI, version 2)
+
+Every export validates NULL arguments cleanly (returning `-1`, `0`, `false`, or no-op). Buffer-writing functions require an explicit `out_cap` byte capacity, zero-initialize fixed-size output records before writing, encode all multi-byte integers in **little-endian**, and return `-12` (`MESHGUARD_ERR_BUFFER_TOO_SMALL`) without overflowing when `out_cap` is too small.
 
 ### Lifecycle
 
-| Function                   | Signature                           | Description                                                                          |
-| -------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------ |
-| `meshguard_init`           | `(seed: ?[*]u8, port: u16) → ?*ctx` | Create instance. Pass `null` seed to auto-generate identity. Port `0` for ephemeral. |
-| `meshguard_init_ipv6`      | `(seed: ?[*]u8, port: u16) → ?*ctx` | Create instance bound to an IPv6 UDP socket. |
-| `meshguard_init_bind`      | `(seed: ?[*]u8, port: u16, ip4) → ?*ctx` | Create instance bound to a specific local IPv4 address. |
-| `meshguard_destroy`        | `(ctx) → void`                      | Stop networking and free all resources.                                              |
-| `meshguard_get_pubkey`     | `(ctx, out: [*]u8) → void`          | Write 32-byte Ed25519 public key.                                                    |
-| `meshguard_get_pubkey_b64` | `(ctx, out: [*]u8) → void`          | Write 44-byte base64 public key + null terminator.                                   |
-| `meshguard_get_seed`       | `(ctx, out: [*]u8) → void`          | Write 32-byte Ed25519 seed for secure persistence.                                   |
+| Function                   | Signature                                     | Description                                                                          |
+| -------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `meshguard_abi_version`    | `() → u32`                                    | Returns `MESHGUARD_ABI_VERSION` (`2`).                                               |
+| `meshguard_init`           | `(seed: ?[*]u8, port: u16) → ?*ctx`           | Create instance. Pass `null` seed to auto-generate identity. Port `0` for ephemeral. |
+| `meshguard_init_ipv6`      | `(seed: ?[*]u8, port: u16) → ?*ctx`           | Create instance bound to an IPv6 UDP socket.                                         |
+| `meshguard_init_bind`      | `(seed: ?[*]u8, port: u16, ip4) → ?*ctx`      | Create instance bound to a specific local IPv4 address.                              |
+| `meshguard_destroy`        | `(ctx) → void`                                | Stop networking and free all resources.                                              |
+| `meshguard_get_pubkey`     | `(ctx, out: [*]u8, out_cap: u32) → i32`       | Write 32-byte Ed25519 public key (`0`, `-1` NULL, `-12` `out_cap < 32`).             |
+| `meshguard_get_wg_pubkey`  | `(ctx, out: [*]u8, out_cap: u32) → i32`       | Write 32-byte X25519 WireGuard public key (`0`, `-1`, `-12` `out_cap < 32`).         |
+| `meshguard_get_pubkey_b64` | `(ctx, out: [*]u8, out_cap: u32) → i32`       | Write 44-byte base64 public key + NUL (`0`, `-1`, `-12` `out_cap < 45`).             |
+| `meshguard_get_seed`       | `(ctx, out: [*]u8, out_cap: u32) → i32`       | Write 32-byte Ed25519 seed for secure persistence (`0`, `-1`, `-12` `out_cap < 32`). |
+
+### Trust Enforcement
+
+| Function                                    | Returns                         | Description                                                                                   |
+| ------------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------- |
+| `meshguard_set_enforce_trust(ctx, enforce)` | `0` success, `-1` NULL          | Enable or disable peer trust enforcement (applies live on event loop; persists across leave). |
+| `meshguard_is_trust_enforced(ctx)`          | `bool`                          | Whether trust enforcement is enabled.                                                         |
+| `meshguard_add_authorized_key(ctx, pk32)`   | `0`, `-1`, `-3` bad key, `-5`   | Authorize a 32-byte Ed25519 peer public key (idempotent).                                     |
+| `meshguard_add_trusted_org(ctx, org_pk32)`  | `0`, `-1`, `-3` bad key, `-5`   | Trust a 32-byte Ed25519 org public key for certificate admission (idempotent).                |
+| `meshguard_clear_trust(ctx)`                | `0` success, `-1` NULL          | Clear authorized keys and trusted orgs while preserving `enforce_trust` (fail-closed).        |
 
 ### Mesh Operations
 
@@ -253,37 +282,38 @@ MeshGuardFFI.meshguard_tunnel_close(ctx, peerPubkey)
 
 ### Messaging
 
-| Function                                             | Returns                             | Description                                      |
-| ---------------------------------------------------- | ----------------------------------- | ------------------------------------------------ |
-| `meshguard_send(ctx, peer_pk, data, len)`            | `0` success, negative on error      | Send encrypted message (max 1024 bytes).         |
-| `meshguard_recv(ctx, out_data, out_len, out_sender)` | `0` received, `1` empty, `-1` error | Poll inbox for next message.                     |
-| `meshguard_set_on_message(ctx, callback)`            | `void`                              | Set push callback for incoming messages.         |
-| `meshguard_set_on_peer_event(ctx, callback)`         | `void`                              | Set push callback for peer join (1) / leave (2). |
-| `meshguard_set_on_undeliverable(ctx, callback)`      | `void`                              | Set callback for messages that cannot be routed. |
+| Function                                                      | Returns                                         | Description                                                                                     |
+| ------------------------------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `meshguard_send(ctx, peer_pk, data, len)`                     | `0` success, negative on error                  | Send encrypted message (max 1024 bytes).                                                        |
+| `meshguard_recv(ctx, out_data, out_cap, out_len, out_sender)` | `0` received, `1` empty, `-1` NULL, `-12` cap   | Poll 64-slot inbox; on `-12` message stays queued and `*out_len` reports required size.         |
+| `meshguard_set_on_message(ctx, callback)`                     | `void`                                          | Set push callback for incoming messages (fires independently of poll inbox fullness).           |
+| `meshguard_set_on_peer_event(ctx, callback)`                  | `void`                                          | Set push callback for peer join (1) / leave (2).                                                |
+| `meshguard_set_on_undeliverable(ctx, callback)`               | `void`                                          | Set callback for messages that cannot be routed.                                                |
 
 ### Query
 
-| Function                                | Returns     | Description                                 |
-| --------------------------------------- | ----------- | ------------------------------------------- |
-| `meshguard_peer_count(ctx)`             | `u32`       | Number of alive peers.                      |
-| `meshguard_is_running(ctx)`             | `bool`      | Whether the event loop is active.           |
-| `meshguard_suspend(ctx)`                | `void`      | Pause network activity for mobile lifecycle handling. |
-| `meshguard_resume(ctx)`                 | `void`      | Resume network activity after suspension.   |
-| `meshguard_is_suspended(ctx)`           | `bool`      | Whether the context is currently suspended. |
-| `meshguard_last_recv_time(ctx)`         | `u64`       | Epoch-millisecond timestamp of the last received SWIM packet, or `0`. |
-| `meshguard_get_bound_port(ctx)`         | `u16`       | Actual UDP port (useful when binding to 0). |
-| `meshguard_get_peers(ctx, out, max)`    | `u32` count | Write alive peer pubkeys (32B each).        |
-| `meshguard_get_peer_info(ctx, pk, out)` | `0` or `-1` | Peer endpoint, mesh IP, state, WG pubkey.   |
-| `meshguard_debug_info(ctx, out)`        | `void`      | Write 30-byte diagnostic struct.            |
+| Function                                         | Returns             | Description                                                               |
+| ------------------------------------------------ | ------------------- | ------------------------------------------------------------------------- |
+| `meshguard_peer_count(ctx)`                      | `u32`               | Number of alive peers.                                                    |
+| `meshguard_is_running(ctx)`                      | `bool`              | Whether the event loop is active.                                         |
+| `meshguard_suspend(ctx)`                         | `void`              | Pause periodic pings/beacons for mobile lifecycle handling.               |
+| `meshguard_resume(ctx)`                          | `void`              | Resume network activity after suspension.                                 |
+| `meshguard_is_suspended(ctx)`                    | `bool`              | Whether the context is currently suspended.                               |
+| `meshguard_last_recv_time(ctx)`                  | `u64`               | Unix epoch-millisecond timestamp of the last received packet (active and suspended), or `0`. |
+| `meshguard_get_bound_port(ctx)`                  | `u16`               | Actual UDP port (useful when binding to 0).                               |
+| `meshguard_get_peers(ctx, out, max)`             | `u32` count         | Write alive peer pubkeys (32B each).                                      |
+| `meshguard_get_peer_info(ctx, pk, out, out_cap)` | `0`, `-1`, `-12`    | Zero-initialized 48-byte little-endian peer record.                       |
+| `meshguard_debug_info(ctx, out, out_cap)`        | `0`, `-1`, `-12`    | Zero-initialized 32-byte little-endian diagnostic struct.                 |
+| `meshguard_app_route_stats(ctx, out, out_cap)`   | `0`, `-1`, `-12`    | Zero-initialized 32-byte little-endian route counters (four `uint64_t`).  |
 
 ### Tunnel Operations
 
-| Function                                                | Returns                             | Description                                          |
-| ------------------------------------------------------- | ----------------------------------- | ---------------------------------------------------- |
-| `meshguard_tunnel_open(ctx, peer_pk)`                   | `0` success, negative on error      | Open WG tunnel (Noise IK handshake + key exchange).  |
-| `meshguard_tunnel_send(ctx, peer_pk, data, len)`        | `0` success, negative on error      | Send data through encrypted tunnel (max 1400 bytes). |
-| `meshguard_tunnel_recv(ctx, out_data, out_len, out_pk)` | `0` received, `1` empty, `-1` error | Poll tunnel inbox for next decrypted message.        |
-| `meshguard_tunnel_close(ctx, peer_pk)`                  | `void`                              | Close a tunnel, remove peer from WG device.          |
+| Function                                                         | Returns                                       | Description                                          |
+| ---------------------------------------------------------------- | --------------------------------------------- | ---------------------------------------------------- |
+| `meshguard_tunnel_open(ctx, peer_pk)`                            | `0` success, negative on error                | Open WG tunnel (Noise IK handshake + key exchange).  |
+| `meshguard_tunnel_send(ctx, peer_pk, data, len)`                 | `0` success, negative on error                | Send data through encrypted tunnel (max 1396 bytes). |
+| `meshguard_tunnel_recv(ctx, out_data, out_cap, out_len, out_pk)` | `0` received, `1` empty, `-1` NULL, `-12` cap | Poll tunnel inbox for next decrypted message.        |
+| `meshguard_tunnel_close(ctx, peer_pk)`                           | `void`                                        | Close a tunnel, remove peer from WG device.          |
 
 ## App Message Wire Format (`0x50`)
 

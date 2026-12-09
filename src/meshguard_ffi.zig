@@ -90,6 +90,40 @@ const X25519 = std.crypto.dh.X25519;
 const Ed25519 = std.crypto.sign.Ed25519;
 const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 
+/// C-ABI version exported by `meshguard_abi_version()`.
+/// Bumped to 2 for the clean v1.0 C-ABI freeze (explicit output capacities,
+/// uniform little-endian binary structs, zero-initialized outputs, NULL guards,
+/// independent message callback delivery, epoch-ms timestamps, and trust APIs).
+pub const MESHGUARD_ABI_VERSION: u32 = 2;
+
+pub const MESHGUARD_PUBKEY_SIZE: u32 = 32;
+pub const MESHGUARD_PUBKEY_B64_SIZE: u32 = 45;
+pub const MESHGUARD_SEED_SIZE: u32 = 32;
+pub const MESHGUARD_PEER_INFO_SIZE: u32 = 48;
+pub const MESHGUARD_DEBUG_INFO_SIZE: u32 = 32;
+pub const MESHGUARD_ROUTE_STATS_SIZE: u32 = 32;
+
+pub const MESHGUARD_ERR_NULL_ARG: i32 = -1;
+pub const MESHGUARD_ERR_BUFFER_TOO_SMALL: i32 = -12;
+
+/// Returns the C-ABI version implemented by this library (`MESHGUARD_ABI_VERSION`).
+export fn meshguard_abi_version() u32 {
+    return MESHGUARD_ABI_VERSION;
+}
+
+fn nowEpochMs() i64 {
+    const ns = std.Io.Timestamp.now(zio(), .real).toNanoseconds();
+    if (ns <= 0) return 0;
+    return @intCast(@divTrunc(ns, std.time.ns_per_ms));
+}
+
+fn recordPacketRecv(ctx: *MeshguardContext) void {
+    const epoch_ms = nowEpochMs();
+    if (epoch_ms > 0) {
+        ctx.last_recv_epoch_ms.store(epoch_ms, .release);
+    }
+}
+
 // ─── Opaque handle ───
 
 /// Opaque context for a meshguard instance.
@@ -127,9 +161,27 @@ pub const MeshguardContext = struct {
     status_write: std.atomic.Value(u32),
     status_read: std.atomic.Value(u32),
 
-    // Last packet time (ns), mirrored from SWIM by the event loop so host
-    // threads never read SWIM while leave() replaces it.
-    last_recv_ns: atomic64.Value(i64),
+    // Trust enforcement policy set by the host (persists across leave/switch_relay).
+    // Written under `trust_lock` on host threads; applied to SWIM on join and on
+    // the event loop whenever `trust_dirty` is set.
+    enforce_trust: std.atomic.Value(bool),
+    authorized_keys: std.ArrayList([32]u8),
+    trusted_orgs: std.ArrayList([32]u8),
+    trust_lock: std.Io.Mutex,
+    trust_dirty: std.atomic.Value(bool),
+
+    // Last packet receive time (Unix epoch milliseconds), updated on the event loop
+    // in both active and suspended modes and on authenticated app/WG/status packets.
+    last_recv_epoch_ms: atomic64.Value(i64),
+
+    // Atomic telemetry snapshots mirrored from SWIM by the event loop so
+    // `meshguard_debug_info` never reads `c.swim` concurrently from host threads.
+    dbg_has_swim: std.atomic.Value(u8),
+    dbg_swim_gossip_port: std.atomic.Value(u16),
+    dbg_pkts_sent: std.atomic.Value(u32),
+    dbg_pkts_recv: std.atomic.Value(u32),
+    dbg_raw_recv: std.atomic.Value(u32),
+    dbg_tick_count: std.atomic.Value(u32),
 
     // Host-tunable timers (0 = default), read by the event loop.
     keepalive_ms: std.atomic.Value(u32),
@@ -207,7 +259,18 @@ fn initContextStorage(ctx: *MeshguardContext, allocator: std.mem.Allocator) void
     ctx.status_write = std.atomic.Value(u32).init(0);
     ctx.status_read = std.atomic.Value(u32).init(0);
     ctx.keepalive_ms = std.atomic.Value(u32).init(0);
-    ctx.last_recv_ns = atomic64.Value(i64).init(0);
+    ctx.enforce_trust = std.atomic.Value(bool).init(false);
+    ctx.authorized_keys = .empty;
+    ctx.trusted_orgs = .empty;
+    ctx.trust_lock = .init;
+    ctx.trust_dirty = std.atomic.Value(bool).init(false);
+    ctx.last_recv_epoch_ms = atomic64.Value(i64).init(0);
+    ctx.dbg_has_swim = std.atomic.Value(u8).init(0);
+    ctx.dbg_swim_gossip_port = std.atomic.Value(u16).init(0);
+    ctx.dbg_pkts_sent = std.atomic.Value(u32).init(0);
+    ctx.dbg_pkts_recv = std.atomic.Value(u32).init(0);
+    ctx.dbg_raw_recv = std.atomic.Value(u32).init(0);
+    ctx.dbg_tick_count = std.atomic.Value(u32).init(0);
     ctx.relay_proof_ms = std.atomic.Value(u32).init(0);
     ctx.membership = Membership.MembershipTable.init(allocator, 15000);
     ctx.swim = null;
@@ -240,6 +303,15 @@ fn initContextStorage(ctx: *MeshguardContext, allocator: std.mem.Allocator) void
     ctx.alloc = allocator;
 }
 
+fn deinitSwim(c: *MeshguardContext) void {
+    if (c.swim) |*swim| {
+        if (comptime @hasDecl(SwimProtocol, "deinit")) {
+            swim.deinit();
+        }
+    }
+    c.swim = null;
+}
+
 fn closeContextSocket(ctx: *MeshguardContext) void {
     if (ctx.socket) |*s| {
         s.close();
@@ -252,6 +324,8 @@ fn destroyContext(ctx: *MeshguardContext) void {
     closeContextSocket(ctx);
     ctx.membership.deinit();
     ctx.contacts.deinit(ctx.alloc);
+    ctx.authorized_keys.deinit(ctx.alloc);
+    ctx.trusted_orgs.deinit(ctx.alloc);
     // Wipe key material before the memory returns to the allocator: every
     // peer's handshake and session keys, then the static secrets.
     if (ctx.wg_device) |*dev| {
@@ -327,14 +401,136 @@ fn appRoute(peer: Membership.Peer, relay: ?Membership.Peer, force_relay: bool) A
     };
 }
 
-/// Advertise our binding and any certificate on a freshly created SWIM.
+/// Advertise our binding, certificate, and trust policy on a freshly created SWIM.
 fn prepareSwim(c: *MeshguardContext) void {
     const swim = if (c.swim) |*s| s else return;
     swim.setWgBinding(c.wg_binding);
-    c.org_cert_lock.lockUncancelable(zio());
-    defer c.org_cert_lock.unlock(zio());
-    if (c.org_cert) |cert| swim.setOrgCert(cert);
-    c.org_cert_dirty.store(false, .release);
+    {
+        c.org_cert_lock.lockUncancelable(zio());
+        defer c.org_cert_lock.unlock(zio());
+        if (c.org_cert) |cert| swim.setOrgCert(cert);
+        c.org_cert_dirty.store(false, .release);
+    }
+    {
+        c.trust_lock.lockUncancelable(zio());
+        defer c.trust_lock.unlock(zio());
+        swim.enforce_trust = c.enforce_trust.load(.acquire);
+        swim.replaceTrust(c.authorized_keys.items, c.trusted_orgs.items);
+        c.trust_dirty.store(false, .release);
+    }
+    c.dbg_has_swim.store(1, .release);
+    c.dbg_swim_gossip_port.store(swim.config.gossip_port, .release);
+    c.dbg_pkts_sent.store(0, .release);
+    c.dbg_pkts_recv.store(0, .release);
+    c.dbg_raw_recv.store(0, .release);
+    c.dbg_tick_count.store(0, .release);
+}
+
+/// On the event loop: apply trust policy changes made by the host while running.
+fn applyPendingTrust(c: *MeshguardContext, swim: *SwimProtocol) void {
+    if (!c.trust_dirty.swap(false, .acq_rel)) return;
+    var auth_copy: []const [32]u8 = &.{};
+    var org_copy: []const [32]u8 = &.{};
+    var auth_owned: ?[][32]u8 = null;
+    var org_owned: ?[][32]u8 = null;
+    defer {
+        if (auth_owned) |buf| c.alloc.free(buf);
+        if (org_owned) |buf| c.alloc.free(buf);
+    }
+    var enforce = false;
+    {
+        c.trust_lock.lockUncancelable(zio());
+        defer c.trust_lock.unlock(zio());
+        enforce = c.enforce_trust.load(.acquire);
+        if (c.authorized_keys.items.len > 0) {
+            auth_owned = c.alloc.dupe([32]u8, c.authorized_keys.items) catch {
+                c.trust_dirty.store(true, .release);
+                return;
+            };
+            auth_copy = auth_owned.?;
+        }
+        if (c.trusted_orgs.items.len > 0) {
+            org_owned = c.alloc.dupe([32]u8, c.trusted_orgs.items) catch {
+                c.trust_dirty.store(true, .release);
+                return;
+            };
+            org_copy = org_owned.?;
+        }
+    }
+    swim.enforce_trust = enforce;
+    swim.replaceTrust(auth_copy, org_copy);
+}
+
+// ─── Trust enforcement ───
+
+/// Enable or disable SWIM peer trust enforcement.
+/// When enabled, only peers whose Ed25519 key was added via
+/// `meshguard_add_authorized_key` or that present a valid certificate issued by
+/// an org added via `meshguard_add_trusted_org` are admitted.
+/// May be called before or after joining; changes apply on the event loop.
+/// Returns 0 on success, -1 if ctx is NULL.
+export fn meshguard_set_enforce_trust(ctx: ?*MeshguardContext, enforce: bool) i32 {
+    const c = ctx orelse return MESHGUARD_ERR_NULL_ARG;
+    c.enforce_trust.store(enforce, .release);
+    c.trust_dirty.store(true, .release);
+    return 0;
+}
+
+/// Returns true if trust enforcement is currently enabled for this context.
+export fn meshguard_is_trust_enforced(ctx: ?*MeshguardContext) bool {
+    const c = ctx orelse return false;
+    return c.enforce_trust.load(.acquire);
+}
+
+/// Authorize a specific peer's 32-byte Ed25519 public key.
+/// Idempotent if already present. Persists across leave/switch_relay.
+/// Returns 0 on success, -1 on NULL arg, -3 on invalid Ed25519 key, -5 if table full/OOM.
+export fn meshguard_add_authorized_key(ctx: ?*MeshguardContext, pubkey: ?[*]const u8) i32 {
+    const c = ctx orelse return MESHGUARD_ERR_NULL_ARG;
+    const pk_ptr = pubkey orelse return MESHGUARD_ERR_NULL_ARG;
+    const key = pk_ptr[0..32].*;
+    _ = Ed25519.PublicKey.fromBytes(key) catch return -3;
+    c.trust_lock.lockUncancelable(zio());
+    defer c.trust_lock.unlock(zio());
+    for (c.authorized_keys.items) |existing| {
+        if (std.mem.eql(u8, &existing, &key)) return 0;
+    }
+    if (c.authorized_keys.items.len >= MAX_CONTACTS) return -5;
+    c.authorized_keys.append(c.alloc, key) catch return -5;
+    c.trust_dirty.store(true, .release);
+    return 0;
+}
+
+/// Trust an organization's 32-byte Ed25519 public key for peer certificate admission.
+/// Idempotent if already present. Persists across leave/switch_relay.
+/// Returns 0 on success, -1 on NULL arg, -3 on invalid Ed25519 key, -5 if table full/OOM.
+export fn meshguard_add_trusted_org(ctx: ?*MeshguardContext, org_pubkey: ?[*]const u8) i32 {
+    const c = ctx orelse return MESHGUARD_ERR_NULL_ARG;
+    const pk_ptr = org_pubkey orelse return MESHGUARD_ERR_NULL_ARG;
+    const key = pk_ptr[0..32].*;
+    _ = Ed25519.PublicKey.fromBytes(key) catch return -3;
+    c.trust_lock.lockUncancelable(zio());
+    defer c.trust_lock.unlock(zio());
+    for (c.trusted_orgs.items) |existing| {
+        if (std.mem.eql(u8, &existing, &key)) return 0;
+    }
+    if (c.trusted_orgs.items.len >= MAX_CONTACTS) return -5;
+    c.trusted_orgs.append(c.alloc, key) catch return -5;
+    c.trust_dirty.store(true, .release);
+    return 0;
+}
+
+/// Remove all authorized peer keys and trusted organizations.
+/// Preserves the current `enforce_trust` setting (fail-closed if enabled).
+/// Returns 0 on success, -1 if ctx is NULL.
+export fn meshguard_clear_trust(ctx: ?*MeshguardContext) i32 {
+    const c = ctx orelse return MESHGUARD_ERR_NULL_ARG;
+    c.trust_lock.lockUncancelable(zio());
+    defer c.trust_lock.unlock(zio());
+    c.authorized_keys.clearRetainingCapacity();
+    c.trusted_orgs.clearRetainingCapacity();
+    c.trust_dirty.store(true, .release);
+    return 0;
 }
 
 /// Validates a certificate for this context: v1 (186 bytes) or v2 (314),
@@ -407,15 +603,25 @@ export fn meshguard_set_app_relay(ctx: ?*MeshguardContext, relay_pubkey: ?[*]con
     return 0;
 }
 
-/// Four LE u64 counters: direct UDP sends, relay UDP sends, failed routes, duplicate drops.
+/// Four LE u64 counters (32 bytes): direct UDP sends, relay UDP sends, failed routes, duplicate drops.
 /// Counts represent socket sends, never confirmed delivery.
-export fn meshguard_app_route_stats(ctx: ?*MeshguardContext, out: [*]u8) void {
+/// Returns 0 on success, -1 on NULL argument, -12 if `out_cap < 32`.
+export fn meshguard_app_route_stats(ctx: ?*MeshguardContext, out: ?[*]u8, out_cap: u32) i32 {
+    const out_ptr = out orelse return MESHGUARD_ERR_NULL_ARG;
     const c = ctx orelse {
-        @memset(out[0..32], 0);
-        return;
+        if (out_cap >= MESHGUARD_ROUTE_STATS_SIZE) @memset(out_ptr[0..MESHGUARD_ROUTE_STATS_SIZE], 0);
+        return MESHGUARD_ERR_NULL_ARG;
     };
-    const values = [_]u64{ c.app_direct_sent.load(.acquire), c.app_relay_sent.load(.acquire), c.app_route_failed.load(.acquire), c.app_duplicate_dropped.load(.acquire) };
-    for (values, 0..) |value, i| std.mem.writeInt(u64, out[i * 8 ..][0..8], value, .little);
+    if (out_cap < MESHGUARD_ROUTE_STATS_SIZE) return MESHGUARD_ERR_BUFFER_TOO_SMALL;
+    @memset(out_ptr[0..MESHGUARD_ROUTE_STATS_SIZE], 0);
+    const values = [_]u64{
+        c.app_direct_sent.load(.acquire),
+        c.app_relay_sent.load(.acquire),
+        c.app_route_failed.load(.acquire),
+        c.app_duplicate_dropped.load(.acquire),
+    };
+    for (values, 0..) |value, i| std.mem.writeInt(u64, out_ptr[i * 8 ..][0..8], value, .little);
+    return 0;
 }
 
 // ─── Lifecycle ───
@@ -535,32 +741,52 @@ export fn meshguard_destroy(ctx: ?*MeshguardContext) void {
 }
 
 /// Get our Ed25519 public key (32 bytes).
-export fn meshguard_get_pubkey(ctx: ?*MeshguardContext, out: [*]u8) void {
-    const c = ctx orelse return;
-    @memcpy(out[0..32], &c.ed25519_public);
+/// Returns 0 on success, -1 on NULL argument, -12 if `out_cap < 32`.
+export fn meshguard_get_pubkey(ctx: ?*MeshguardContext, out: ?[*]u8, out_cap: u32) i32 {
+    const c = ctx orelse return MESHGUARD_ERR_NULL_ARG;
+    const out_ptr = out orelse return MESHGUARD_ERR_NULL_ARG;
+    if (out_cap < MESHGUARD_PUBKEY_SIZE) return MESHGUARD_ERR_BUFFER_TOO_SMALL;
+    @memset(out_ptr[0..MESHGUARD_PUBKEY_SIZE], 0);
+    @memcpy(out_ptr[0..32], &c.ed25519_public);
+    return 0;
 }
 
-/// Get our Ed25519 public key as base64 (44 bytes + null terminator).
 /// Get our WireGuard (X25519) public key (32 bytes), for example to request
 /// a certificate that binds it.
-export fn meshguard_get_wg_pubkey(ctx: ?*MeshguardContext, out: [*]u8) void {
-    const c = ctx orelse return;
-    @memcpy(out[0..32], &c.x25519_public);
+/// Returns 0 on success, -1 on NULL argument, -12 if `out_cap < 32`.
+export fn meshguard_get_wg_pubkey(ctx: ?*MeshguardContext, out: ?[*]u8, out_cap: u32) i32 {
+    const c = ctx orelse return MESHGUARD_ERR_NULL_ARG;
+    const out_ptr = out orelse return MESHGUARD_ERR_NULL_ARG;
+    if (out_cap < MESHGUARD_PUBKEY_SIZE) return MESHGUARD_ERR_BUFFER_TOO_SMALL;
+    @memset(out_ptr[0..MESHGUARD_PUBKEY_SIZE], 0);
+    @memcpy(out_ptr[0..32], &c.x25519_public);
+    return 0;
 }
 
-export fn meshguard_get_pubkey_b64(ctx: ?*MeshguardContext, out: [*]u8) void {
-    const c = ctx orelse return;
+/// Get our Ed25519 public key as NUL-terminated base64 (45 bytes: 44 chars + NUL).
+/// Returns 0 on success, -1 on NULL argument, -12 if `out_cap < 45`.
+export fn meshguard_get_pubkey_b64(ctx: ?*MeshguardContext, out: ?[*]u8, out_cap: u32) i32 {
+    const c = ctx orelse return MESHGUARD_ERR_NULL_ARG;
+    const out_ptr = out orelse return MESHGUARD_ERR_NULL_ARG;
+    if (out_cap < MESHGUARD_PUBKEY_B64_SIZE) return MESHGUARD_ERR_BUFFER_TOO_SMALL;
+    @memset(out_ptr[0..MESHGUARD_PUBKEY_B64_SIZE], 0);
     var buf: [44]u8 = undefined;
     _ = std.base64.standard.Encoder.encode(&buf, &c.ed25519_public);
-    @memcpy(out[0..44], &buf);
-    out[44] = 0;
+    @memcpy(out_ptr[0..44], &buf);
+    out_ptr[44] = 0;
+    return 0;
 }
 
 /// Get our Ed25519 seed (32 bytes) for persistence.
 /// The caller should store this securely (e.g., Android Keystore, iOS Keychain).
-export fn meshguard_get_seed(ctx: ?*MeshguardContext, out: [*]u8) void {
-    const c = ctx orelse return;
-    @memcpy(out[0..32], &c.ed25519_seed);
+/// Returns 0 on success, -1 on NULL argument, -12 if `out_cap < 32`.
+export fn meshguard_get_seed(ctx: ?*MeshguardContext, out: ?[*]u8, out_cap: u32) i32 {
+    const c = ctx orelse return MESHGUARD_ERR_NULL_ARG;
+    const out_ptr = out orelse return MESHGUARD_ERR_NULL_ARG;
+    if (out_cap < MESHGUARD_SEED_SIZE) return MESHGUARD_ERR_BUFFER_TOO_SMALL;
+    @memset(out_ptr[0..MESHGUARD_SEED_SIZE], 0);
+    @memcpy(out_ptr[0..32], &c.ed25519_seed);
+    return 0;
 }
 
 // ─── Mesh join/leave ───
@@ -573,11 +799,13 @@ export fn meshguard_get_seed(ctx: ?*MeshguardContext, out: [*]u8) void {
 /// Returns 0 on success, -1 on failure.
 export fn meshguard_join(
     ctx: ?*MeshguardContext,
-    seed_ip: [*]const u8,
+    seed_ip: ?[*]const u8,
     seed_port: u16,
 ) i32 {
     const c = ctx orelse return -1;
+    const ip_ptr = seed_ip orelse return -1;
     if (c.running.load(.acquire)) return -2; // already running
+    const socket = c.socket orelse return -3;
 
     // Derive mesh IP from our pubkey
     const ip_mod = @import("wireguard/ip.zig");
@@ -588,7 +816,7 @@ export fn meshguard_join(
     const target_seed_port = if (seed_port == 0) @as(u16, 51821) else seed_port;
 
     // OUR gossip port is our actual bound port (could be ephemeral on mobile)
-    const our_port = c.socket.?.port;
+    const our_port = socket.port;
 
     // Create SWIM event handler
     const handler = EventHandler{
@@ -607,7 +835,7 @@ export fn meshguard_join(
     // Initialize SWIM protocol — use OUR port, not the seed's port
     c.swim = SwimProtocol.init(
         &c.membership,
-        c.socket.?,
+        socket,
         SwimConfig{
             .gossip_port = our_port, // Our actual bound port
             .gossip_interval_ms = 3000, // 3s for mobile (battery)
@@ -623,7 +851,7 @@ export fn meshguard_join(
 
     // Seed the mesh — use the SEED's port for the seed endpoint
     var seed_addr: [4]u8 = undefined;
-    @memcpy(&seed_addr, seed_ip[0..4]);
+    @memcpy(&seed_addr, ip_ptr[0..4]);
     const seeds = [_]messages.Endpoint{messages.Endpoint.initV4(seed_addr, target_seed_port)};
     c.swim.?.seedPeers(&seeds);
 
@@ -631,7 +859,9 @@ export fn meshguard_join(
     c.running.store(true, .release);
     c.event_loop_thread = std.Thread.spawn(.{}, eventLoop, .{c}) catch {
         c.running.store(false, .release);
-        c.swim = null;
+        deinitSwim(c);
+        c.dbg_has_swim.store(0, .release);
+        c.dbg_swim_gossip_port.store(0, .release);
         return -1;
     };
 
@@ -641,17 +871,19 @@ export fn meshguard_join(
 /// Join the mesh by connecting to an IPv6 seed peer.
 export fn meshguard_join_ipv6(
     ctx: ?*MeshguardContext,
-    seed_ip: [*]const u8,
+    seed_ip: ?[*]const u8,
     seed_port: u16,
 ) i32 {
     const c = ctx orelse return -1;
+    const ip_ptr = seed_ip orelse return -1;
     if (c.running.load(.acquire)) return -2;
+    const socket = c.socket orelse return -3;
 
     const ip_mod = @import("wireguard/ip.zig");
     const pk = Ed25519.PublicKey.fromBytes(c.ed25519_public) catch return -1;
     const mesh_ip = ip_mod.deriveFromPubkey(pk);
     const target_seed_port = if (seed_port == 0) @as(u16, 51821) else seed_port;
-    const our_port = c.socket.?.port;
+    const our_port = socket.port;
 
     const handler = EventHandler{
         .ctx = @ptrCast(c),
@@ -668,7 +900,7 @@ export fn meshguard_join_ipv6(
 
     c.swim = SwimProtocol.init(
         &c.membership,
-        c.socket.?,
+        socket,
         SwimConfig{
             .gossip_port = our_port,
             .gossip_interval_ms = 3000,
@@ -683,14 +915,16 @@ export fn meshguard_join_ipv6(
     prepareSwim(c);
 
     var seed_addr6: [16]u8 = undefined;
-    @memcpy(&seed_addr6, seed_ip[0..16]);
+    @memcpy(&seed_addr6, ip_ptr[0..16]);
     const seeds = [_]messages.Endpoint{messages.Endpoint.initV6(seed_addr6, target_seed_port)};
     c.swim.?.seedPeers(&seeds);
 
     c.running.store(true, .release);
     c.event_loop_thread = std.Thread.spawn(.{}, eventLoop, .{c}) catch {
         c.running.store(false, .release);
-        c.swim = null;
+        deinitSwim(c);
+        c.dbg_has_swim.store(0, .release);
+        c.dbg_swim_gossip_port.store(0, .release);
         return -1;
     };
 
@@ -768,7 +1002,9 @@ export fn meshguard_join_lan(
     c.running.store(true, .release);
     c.event_loop_thread = std.Thread.spawn(.{}, eventLoop, .{c}) catch {
         c.running.store(false, .release);
-        c.swim = null;
+        deinitSwim(c);
+        c.dbg_has_swim.store(0, .release);
+        c.dbg_swim_gossip_port.store(0, .release);
         if (c.lan_discovery) |*lan| lan.deinit();
         c.lan_discovery = null;
         return -1;
@@ -802,7 +1038,7 @@ export fn meshguard_leave(ctx: ?*MeshguardContext) void {
     }
     c.lan_discovery = null;
 
-    c.swim = null;
+    deinitSwim(c);
     forgetNetwork(c);
 }
 
@@ -830,7 +1066,13 @@ fn forgetNetwork(c: *MeshguardContext) void {
     }
     c.membership.clear();
     c.last_relay_auth_ns = 0;
-    c.last_recv_ns.store(0, .release);
+    c.last_recv_epoch_ms.store(0, .release);
+    c.dbg_has_swim.store(0, .release);
+    c.dbg_swim_gossip_port.store(0, .release);
+    c.dbg_pkts_sent.store(0, .release);
+    c.dbg_pkts_recv.store(0, .release);
+    c.dbg_raw_recv.store(0, .release);
+    c.dbg_tick_count.store(0, .release);
     c.sent_lock.lockUncancelable(zio());
     c.sent_frames = std.mem.zeroes([256]SentFrame);
     c.sent_lock.unlock(zio());
@@ -838,23 +1080,25 @@ fn forgetNetwork(c: *MeshguardContext) void {
 
 /// Moves this context to another relay: leaves the current network (if
 /// joined), pins `relay_pubkey` and joins through `seed_ip:seed_port`. The
-/// identity, contacts and certificate carry over. Returns what
+/// identity, contacts, trust policy and certificate carry over. Returns what
 /// `meshguard_set_app_relay` or `meshguard_join` returns.
 ///
 /// To use several relays at once, create one context per relay with the same
 /// identity seed instead; each binds its own socket.
 export fn meshguard_switch_relay(
     ctx: ?*MeshguardContext,
-    relay_pubkey: [*]const u8,
+    relay_pubkey: ?[*]const u8,
     force: bool,
-    seed_ip: [*]const u8,
+    seed_ip: ?[*]const u8,
     seed_port: u16,
 ) i32 {
     const c = ctx orelse return -1;
+    const ip_ptr = seed_ip orelse return -1;
+    if (force and relay_pubkey == null) return -3;
     meshguard_leave(c);
     const rc = meshguard_set_app_relay(c, relay_pubkey, force);
     if (rc != 0) return rc;
-    return meshguard_join(c, seed_ip, seed_port);
+    return meshguard_join(c, ip_ptr, seed_port);
 }
 
 // ─── Messaging ───
@@ -871,8 +1115,8 @@ export fn meshguard_switch_relay(
 ///   [1B type=0x50] [32B dest_pubkey] [32B sender_pubkey] [12B nonce] [N ciphertext] [16B tag]
 export fn meshguard_send(
     ctx: ?*MeshguardContext,
-    peer_pubkey: [*]const u8,
-    data: [*]const u8,
+    peer_pubkey: ?[*]const u8,
+    data: ?[*]const u8,
     len: u32,
 ) i32 {
     return sendApp(ctx, peer_pubkey, data, len, null);
@@ -880,23 +1124,33 @@ export fn meshguard_send(
 
 /// Like `meshguard_send`, and writes the frame's 12-byte nonce to `out_nonce`
 /// so the host can match a delivery status (`meshguard_set_on_delivery_status`).
+/// Returns -1 if `out_nonce` is NULL.
 export fn meshguard_send_ex(
     ctx: ?*MeshguardContext,
-    peer_pubkey: [*]const u8,
-    data: [*]const u8,
+    peer_pubkey: ?[*]const u8,
+    data: ?[*]const u8,
     len: u32,
-    out_nonce: [*]u8,
+    out_nonce: ?[*]u8,
 ) i32 {
-    return sendApp(ctx, peer_pubkey, data, len, out_nonce);
+    const nonce_ptr = out_nonce orelse return MESHGUARD_ERR_NULL_ARG;
+    return sendApp(ctx, peer_pubkey, data, len, nonce_ptr);
 }
 
-fn sendApp(ctx: ?*MeshguardContext, peer_pubkey: [*]const u8, data: [*]const u8, len: u32, out_nonce: ?[*]u8) i32 {
+fn sendApp(ctx: ?*MeshguardContext, peer_pubkey: ?[*]const u8, data: ?[*]const u8, len: u32, out_nonce: ?[*]u8) i32 {
     const c = ctx orelse return -1;
+    const peer_pk_ptr = peer_pubkey orelse return -1;
+    const empty_payload: [0]u8 = .{};
+    const payload_slice: []const u8 = if (len == 0)
+        &empty_payload
+    else if (data) |ptr|
+        ptr[0..len]
+    else
+        return -1;
     if (!c.running.load(.acquire)) return -2;
     if (len > 1024) return -3;
 
     var target_key: [32]u8 = undefined;
-    @memcpy(&target_key, peer_pubkey[0..32]);
+    @memcpy(&target_key, peer_pk_ptr[0..32]);
     const contact_wg = contactKey(c, target_key);
 
     // Copy both entries under the membership lock; never retain iterator pointers.
@@ -916,16 +1170,17 @@ fn sendApp(ctx: ?*MeshguardContext, peer_pubkey: [*]const u8, data: [*]const u8,
         }
         break :blk .{ .peer = peer, .relay = relay };
     };
+    const undeliverable_cb = @atomicLoad(?*const fn ([*]const u8, [*]const u8, u32, i32) callconv(.c) void, &c.on_undeliverable_cb, .acquire);
     // A contact that no relay describes (opaque relays) is reached through the relay only.
     const peer = snapshot.peer orelse if (contact_wg != null) contactOnlyPeer(target_key) else {
-        if (c.on_undeliverable_cb) |cb| cb(peer_pubkey, data, len, -4);
+        if (undeliverable_cb) |cb| cb(peer_pk_ptr, payload_slice.ptr, len, -4);
         return -4;
     };
     const route = appRoute(peer, snapshot.relay, c.force_app_relay);
     if (route.direct == null and route.relay == null) {
         _ = c.app_route_failed.fetchAdd(1, .release);
         const rc: i32 = if (c.force_app_relay) -11 else -10;
-        if (c.on_undeliverable_cb) |cb| cb(peer_pubkey, data, len, rc);
+        if (undeliverable_cb) |cb| cb(peer_pk_ptr, payload_slice.ptr, len, rc);
         return rc;
     }
 
@@ -935,10 +1190,10 @@ fn sendApp(ctx: ?*MeshguardContext, peer_pubkey: [*]const u8, data: [*]const u8,
     // repeated nonce would be fatal, so fail the send rather than fall back.
     zio().randomSecure(&nonce) catch return -7;
     const peer_x25519 = contact_wg orelse vouchedWgKey(target_key, peer) orelse {
-        if (c.on_undeliverable_cb) |cb| cb(peer_pubkey, data, len, -6);
+        if (undeliverable_cb) |cb| cb(peer_pk_ptr, payload_slice.ptr, len, -6);
         return -6;
     };
-    const total_len = AppPacket.seal(c.ed25519_public, c.x25519_private, target_key, peer_x25519, nonce, data[0..len], &msg_buf) catch return -7;
+    const total_len = AppPacket.seal(c.ed25519_public, c.x25519_private, target_key, peer_x25519, nonce, payload_slice, &msg_buf) catch return -7;
     const socket = c.socket orelse return -8;
     var sent_direct = false;
     if (route.direct) |ep| {
@@ -992,10 +1247,12 @@ fn validContactKeys(ed25519: [32]u8, wg: [32]u8) bool {
 /// this key, and it is reachable through the pinned relay even when the relay
 /// does not describe it. Returns 0, -1 (no context), -3 (invalid key), or -5
 /// (4096 contacts already registered).
-export fn meshguard_add_contact(ctx: ?*MeshguardContext, ed25519: [*]const u8, wg: [*]const u8) i32 {
+export fn meshguard_add_contact(ctx: ?*MeshguardContext, ed25519: ?[*]const u8, wg: ?[*]const u8) i32 {
     const c = ctx orelse return -1;
-    const identity = ed25519[0..32].*;
-    const wg_key = wg[0..32].*;
+    const ed_ptr = ed25519 orelse return -1;
+    const wg_ptr = wg orelse return -1;
+    const identity = ed_ptr[0..32].*;
+    const wg_key = wg_ptr[0..32].*;
     if (!validContactKeys(identity, wg_key)) return -3;
     c.contacts_lock.lockUncancelable(zio());
     defer c.contacts_lock.unlock(zio());
@@ -1004,12 +1261,13 @@ export fn meshguard_add_contact(ctx: ?*MeshguardContext, ed25519: [*]const u8, w
     return 0;
 }
 
-/// Forget a contact. Returns 0 when it was registered, 1 when it was not.
-export fn meshguard_remove_contact(ctx: ?*MeshguardContext, ed25519: [*]const u8) i32 {
+/// Forget a contact. Returns 0 when it was registered, 1 when it was not, -1 on NULL arg.
+export fn meshguard_remove_contact(ctx: ?*MeshguardContext, ed25519: ?[*]const u8) i32 {
     const c = ctx orelse return -1;
+    const ed_ptr = ed25519 orelse return -1;
     c.contacts_lock.lockUncancelable(zio());
     defer c.contacts_lock.unlock(zio());
-    return if (c.contacts.remove(ed25519[0..32].*)) 0 else 1;
+    return if (c.contacts.remove(ed_ptr[0..32].*)) 0 else 1;
 }
 
 export fn meshguard_clear_contacts(ctx: ?*MeshguardContext) void {
@@ -1070,9 +1328,11 @@ fn onAppStatusCallback(raw_ctx: *anyopaque, data: []const u8, src: messages.Endp
     };
     if (!relay_ep.eql(src)) return;
     if (!takeSentFrame(ctx, status.destination, status.nonce)) return;
+    recordPacketRecv(ctx);
     if (status.code == .handshake_again) ctx.last_relay_auth_ns = 0;
     enqueueStatus(ctx, status);
-    if (ctx.on_delivery_status_cb) |cb| cb(&status.destination, &status.nonce, @backingInt(status.code));
+    const cb = @atomicLoad(?*const fn ([*]const u8, [*]const u8, u8) callconv(.c) void, &ctx.on_delivery_status_cb, .acquire);
+    if (cb) |callback| callback(&status.destination, &status.nonce, @backingInt(status.code));
 }
 
 /// Single producer (the event loop); drops new statuses while the queue is full.
@@ -1099,28 +1359,31 @@ export fn meshguard_set_on_delivery_status(
     cb: ?*const fn ([*]const u8, [*]const u8, u8) callconv(.c) void,
 ) void {
     const c = ctx orelse return;
-    c.on_delivery_status_cb = cb;
+    @atomicStore(?*const fn ([*]const u8, [*]const u8, u8) callconv(.c) void, &c.on_delivery_status_cb, cb, .release);
 }
 
 /// Take the next delivery status, for hosts that poll rather than handle the
 /// callback on the event loop. Writes the destination identity (32 bytes), the
 /// frame's nonce (12 bytes) and the code. Up to 64 statuses wait; newer ones
 /// are dropped while the queue is full. Returns 0 when one was taken, 1 when
-/// none is waiting, -1 without a context.
+/// none is waiting, -1 on NULL argument.
 export fn meshguard_recv_delivery_status(
     ctx: ?*MeshguardContext,
-    out_destination: [*]u8,
-    out_nonce: [*]u8,
-    out_code: *u8,
+    out_destination: ?[*]u8,
+    out_nonce: ?[*]u8,
+    out_code: ?*u8,
 ) i32 {
     const c = ctx orelse return -1;
+    const dest_ptr = out_destination orelse return -1;
+    const nonce_ptr = out_nonce orelse return -1;
+    const code_ptr = out_code orelse return -1;
     const read_idx = c.status_read.load(.acquire);
     if (read_idx == c.status_write.load(.acquire)) return 1;
     const slot = &c.status_inbox[read_idx % c.status_inbox.len];
     if (!@atomicLoad(bool, &slot.valid, .acquire)) return 1;
-    @memcpy(out_destination[0..32], &slot.destination);
-    @memcpy(out_nonce[0..12], &slot.nonce);
-    out_code.* = slot.code;
+    @memcpy(dest_ptr[0..32], &slot.destination);
+    @memcpy(nonce_ptr[0..12], &slot.nonce);
+    code_ptr.* = slot.code;
     @atomicStore(bool, &slot.valid, false, .release);
     _ = c.status_read.fetchAdd(1, .release);
     return 0;
@@ -1149,18 +1412,25 @@ export fn meshguard_set_relay_proof_interval(ctx: ?*MeshguardContext, ms: u32) i
 
 /// Receive the next app-level message from the inbox.
 ///
-/// `out_data`:       buffer for message payload (must be >= 1024 bytes).
-/// `out_len`:        receives the actual message length.
+/// `out_data`:       caller buffer for message payload (`out_cap` bytes; up to 1024 needed).
+/// `out_cap`:        capacity of `out_data` in bytes.
+/// `out_len`:        receives the actual message length (or required length on `-12`).
 /// `out_sender`:     receives the 32-byte sender pubkey.
 ///
-/// Returns 0 if a message was received, 1 if inbox empty, -1 on error.
+/// Returns 0 if a message was received, 1 if inbox empty, -1 on NULL argument,
+/// or -12 (`MESHGUARD_ERR_BUFFER_TOO_SMALL`) if `out_cap < msg.len` (the message
+/// stays queued and `*out_len` is set to the required byte count).
 export fn meshguard_recv(
     ctx: ?*MeshguardContext,
-    out_data: [*]u8,
-    out_len: *u32,
-    out_sender: [*]u8,
+    out_data: ?[*]u8,
+    out_cap: u32,
+    out_len: ?*u32,
+    out_sender: ?[*]u8,
 ) i32 {
-    const c = ctx orelse return -1;
+    const c = ctx orelse return MESHGUARD_ERR_NULL_ARG;
+    const data_ptr = out_data orelse return MESHGUARD_ERR_NULL_ARG;
+    const len_ptr = out_len orelse return MESHGUARD_ERR_NULL_ARG;
+    const sender_ptr = out_sender orelse return MESHGUARD_ERR_NULL_ARG;
 
     const read_idx = c.inbox_read.load(.acquire);
     const write_idx = c.inbox_write.load(.acquire);
@@ -1170,9 +1440,14 @@ export fn meshguard_recv(
     const msg = &c.inbox[slot];
     if (!@atomicLoad(bool, &msg.valid, .acquire)) return 1;
 
-    @memcpy(out_data[0..msg.len], msg.data[0..msg.len]);
-    out_len.* = msg.len;
-    @memcpy(out_sender[0..32], &msg.sender_pubkey);
+    if (out_cap < msg.len) {
+        len_ptr.* = msg.len;
+        return MESHGUARD_ERR_BUFFER_TOO_SMALL;
+    }
+
+    @memcpy(data_ptr[0..msg.len], msg.data[0..msg.len]);
+    len_ptr.* = msg.len;
+    @memcpy(sender_ptr[0..32], &msg.sender_pubkey);
 
     @atomicStore(bool, &msg.valid, false, .release);
     _ = c.inbox_read.fetchAdd(1, .release);
@@ -1183,7 +1458,9 @@ export fn meshguard_recv(
 // ─── Callbacks ───
 
 /// Set the callback for incoming messages.
-/// Called from the SWIM event loop thread.
+/// Called from the SWIM event loop thread independently of `meshguard_recv`
+/// inbox fullness (messages continue firing callbacks even if the 64-slot poll
+/// queue is never drained).
 ///
 /// Signature: void callback(data_ptr, data_len, sender_pubkey_ptr)
 export fn meshguard_set_on_message(
@@ -1191,7 +1468,7 @@ export fn meshguard_set_on_message(
     cb: ?*const fn ([*]const u8, usize, [*]const u8) callconv(.c) void,
 ) void {
     const c = ctx orelse return;
-    c.on_message_cb = cb;
+    @atomicStore(?*const fn ([*]const u8, usize, [*]const u8) callconv(.c) void, &c.on_message_cb, cb, .release);
 }
 
 /// Set the callback for peer events.
@@ -1204,7 +1481,7 @@ export fn meshguard_set_on_peer_event(
     cb: ?*const fn (u8, [*]const u8) callconv(.c) void,
 ) void {
     const c = ctx orelse return;
-    c.on_peer_event_cb = cb;
+    @atomicStore(?*const fn (u8, [*]const u8) callconv(.c) void, &c.on_peer_event_cb, cb, .release);
 }
 
 /// Set the callback for undeliverable messages.
@@ -1218,7 +1495,7 @@ export fn meshguard_set_on_undeliverable(
     cb: ?*const fn ([*]const u8, [*]const u8, u32, i32) callconv(.c) void,
 ) void {
     const c = ctx orelse return;
-    c.on_undeliverable_cb = cb;
+    @atomicStore(?*const fn ([*]const u8, [*]const u8, u32, i32) callconv(.c) void, &c.on_undeliverable_cb, cb, .release);
 }
 
 // ─── Query ───
@@ -1280,14 +1557,14 @@ export fn meshguard_is_suspended(ctx: ?*MeshguardContext) bool {
     return c.suspended.load(.acquire);
 }
 
-/// Get the timestamp (epoch ms) of the last received SWIM packet.
-/// Returns 0 if no packets have been received.
+/// Get the timestamp (Unix epoch milliseconds) of the last received packet.
+/// Updated in both active and suspended modes. Returns 0 if no packets have been received.
 /// Used by the host app for heartbeat/liveness detection.
 export fn meshguard_last_recv_time(ctx: ?*MeshguardContext) u64 {
     const c = ctx orelse return 0;
-    const ns = c.last_recv_ns.load(.acquire);
-    if (ns <= 0) return 0;
-    return @intCast(@divTrunc(ns, 1_000_000));
+    const ms = c.last_recv_epoch_ms.load(.acquire);
+    if (ms <= 0) return 0;
+    return @intCast(ms);
 }
 
 /// Get our actual bound UDP port.
@@ -1297,84 +1574,67 @@ export fn meshguard_get_bound_port(ctx: ?*MeshguardContext) u16 {
     return 0;
 }
 
-/// Debug info: write diagnostic data to out buffer (at least 32 bytes).
-///   [0..2]   bound_port (LE)
-///   [2..4]   total_peers (LE)
-///   [4..6]   alive_peers (LE)
-///   [6..7]   is_running (0/1)
-///   [7..8]   has_swim (0/1)
-///   [8..10]  swim_gossip_port (LE)
-///   [10..14] membership_size (LE)
-///   [14..18] pkts_sent (LE)
-///   [18..22] pkts_recv (LE)
-export fn meshguard_debug_info(ctx: ?*MeshguardContext, out: [*]u8) void {
+/// Debug info: write 32-byte little-endian diagnostic struct to `out` (zero-initialized).
+///   [0..2]   bound_port (u16 LE)
+///   [2..4]   total_peers (u16 LE)
+///   [4..6]   alive_peers (u16 LE)
+///   [6]      is_running (0/1)
+///   [7]      has_swim (0/1)
+///   [8..10]  swim_gossip_port (u16 LE)
+///   [10..14] membership_size (u32 LE)
+///   [14..18] pkts_sent (u32 LE)
+///   [18..22] pkts_recv (u32 LE)
+///   [22..26] raw_recv (u32 LE)
+///   [26..30] tick_count (u32 LE)
+///   [30..32] reserved (zeroed)
+/// Returns 0 on success, -1 on NULL argument, -12 if `out_cap < 32`.
+export fn meshguard_debug_info(ctx: ?*MeshguardContext, out: ?[*]u8, out_cap: u32) i32 {
+    const out_ptr = out orelse return MESHGUARD_ERR_NULL_ARG;
     const c = ctx orelse {
-        @memset(out[0..22], 0);
-        return;
+        if (out_cap >= MESHGUARD_DEBUG_INFO_SIZE) @memset(out_ptr[0..MESHGUARD_DEBUG_INFO_SIZE], 0);
+        return MESHGUARD_ERR_NULL_ARG;
     };
+    if (out_cap < MESHGUARD_DEBUG_INFO_SIZE) return MESHGUARD_ERR_BUFFER_TOO_SMALL;
+    @memset(out_ptr[0..MESHGUARD_DEBUG_INFO_SIZE], 0);
+
     // SECURITY (H7): read lock over the membership reads below vs SWIM rehash.
     c.membership.lock.lockSharedUncancelable(zio());
     defer c.membership.lock.unlockShared(zio());
 
     // Bound port
     const bp = if (c.socket) |s| s.port else @as(u16, 0);
-    out[0] = @intCast(bp & 0xFF);
-    out[1] = @intCast((bp >> 8) & 0xFF);
+    std.mem.writeInt(u16, out_ptr[0..2], bp, .little);
 
     // Peer counts
-    var total: u16 = 0;
-    var alive: u16 = 0;
+    var total_count: usize = 0;
+    var alive_count: usize = 0;
     var iter = c.membership.peers.iterator();
     while (iter.next()) |entry| {
-        total += 1;
-        if (entry.value_ptr.state == .alive) alive += 1;
+        total_count += 1;
+        if (entry.value_ptr.state == .alive) alive_count += 1;
     }
-    out[2] = @intCast(total & 0xFF);
-    out[3] = @intCast((total >> 8) & 0xFF);
-    out[4] = @intCast(alive & 0xFF);
-    out[5] = @intCast((alive >> 8) & 0xFF);
+    const total: u16 = @intCast(@min(total_count, std.math.maxInt(u16)));
+    const alive: u16 = @intCast(@min(alive_count, std.math.maxInt(u16)));
+    std.mem.writeInt(u16, out_ptr[2..4], total, .little);
+    std.mem.writeInt(u16, out_ptr[4..6], alive, .little);
 
     // Flags
-    out[6] = if (c.running.load(.acquire)) 1 else 0;
-    out[7] = if (c.swim != null) 1 else 0;
+    out_ptr[6] = if (c.running.load(.acquire)) 1 else 0;
+    out_ptr[7] = c.dbg_has_swim.load(.acquire);
 
-    // SWIM gossip port
-    const gp = if (c.swim) |s| s.config.gossip_port else @as(u16, 0);
-    out[8] = @intCast(gp & 0xFF);
-    out[9] = @intCast((gp >> 8) & 0xFF);
+    // SWIM gossip port (mirrored atomically from event loop — P1-5)
+    std.mem.writeInt(u16, out_ptr[8..10], c.dbg_swim_gossip_port.load(.acquire), .little);
 
     // Membership map size
     const ms: u32 = @intCast(c.membership.peers.count());
-    out[10] = @intCast(ms & 0xFF);
-    out[11] = @intCast((ms >> 8) & 0xFF);
-    out[12] = @intCast((ms >> 16) & 0xFF);
-    out[13] = @intCast((ms >> 24) & 0xFF);
+    std.mem.writeInt(u32, out_ptr[10..14], ms, .little);
 
-    // Packet counters
-    const ps = if (c.swim) |s| s.pkts_sent else @as(u32, 0);
-    out[14] = @intCast(ps & 0xFF);
-    out[15] = @intCast((ps >> 8) & 0xFF);
-    out[16] = @intCast((ps >> 16) & 0xFF);
-    out[17] = @intCast((ps >> 24) & 0xFF);
-
-    const pr = if (c.swim) |s| s.pkts_recv else @as(u32, 0);
-    out[18] = @intCast(pr & 0xFF);
-    out[19] = @intCast((pr >> 8) & 0xFF);
-    out[20] = @intCast((pr >> 16) & 0xFF);
-    out[21] = @intCast((pr >> 24) & 0xFF);
-
-    // Raw recv (before decode) and tick count
-    const rr = if (c.swim) |s| s.raw_recv else @as(u32, 0);
-    out[22] = @intCast(rr & 0xFF);
-    out[23] = @intCast((rr >> 8) & 0xFF);
-    out[24] = @intCast((rr >> 16) & 0xFF);
-    out[25] = @intCast((rr >> 24) & 0xFF);
-
-    const tc = if (c.swim) |s| s.tick_count else @as(u32, 0);
-    out[26] = @intCast(tc & 0xFF);
-    out[27] = @intCast((tc >> 8) & 0xFF);
-    out[28] = @intCast((tc >> 16) & 0xFF);
-    out[29] = @intCast((tc >> 24) & 0xFF);
+    // Packet and tick counters (mirrored atomically from event loop — P1-5)
+    std.mem.writeInt(u32, out_ptr[14..18], c.dbg_pkts_sent.load(.acquire), .little);
+    std.mem.writeInt(u32, out_ptr[18..22], c.dbg_pkts_recv.load(.acquire), .little);
+    std.mem.writeInt(u32, out_ptr[22..26], c.dbg_raw_recv.load(.acquire), .little);
+    std.mem.writeInt(u32, out_ptr[26..30], c.dbg_tick_count.load(.acquire), .little);
+    return 0;
 }
 
 /// Get pubkeys of all alive peers.
@@ -1382,13 +1642,15 @@ export fn meshguard_debug_info(ctx: ?*MeshguardContext, out: [*]u8) void {
 /// `out_pubkeys`: flat buffer for N × 32-byte pubkeys (must be >= max_peers × 32).
 /// `max_peers`:   maximum peers to return.
 ///
-/// Returns the actual number of alive peers written.
+/// Returns the actual number of alive peers written (0 on NULL arg or max_peers == 0).
 export fn meshguard_get_peers(
     ctx: ?*MeshguardContext,
-    out_pubkeys: [*]u8,
+    out_pubkeys: ?[*]u8,
     max_peers: u32,
 ) u32 {
     const c = ctx orelse return 0;
+    const out_ptr = out_pubkeys orelse return 0;
+    if (max_peers == 0) return 0;
     // SECURITY (H7): read lock vs the SWIM thread mutating `peers`.
     c.membership.lock.lockSharedUncancelable(zio());
     defer c.membership.lock.unlockShared(zio());
@@ -1397,8 +1659,8 @@ export fn meshguard_get_peers(
     while (iter.next()) |entry| {
         if (count >= max_peers) break;
         if (entry.value_ptr.state == .alive) {
-            const offset = count * 32;
-            @memcpy(out_pubkeys[offset..][0..32], &entry.value_ptr.pubkey);
+            const offset: usize = @as(usize, count) * 32;
+            @memcpy(out_ptr[offset..][0..32], &entry.value_ptr.pubkey);
             count += 1;
         }
     }
@@ -1408,27 +1670,34 @@ export fn meshguard_get_peers(
 /// Get info about a specific peer by pubkey.
 ///
 /// `peer_pubkey`: 32-byte Ed25519 public key.
-/// `out_info`:    48-byte buffer for peer info:
-///   [0..4]   = IPv4 address (gossip endpoint)
-///   [4..6]   = gossip port (big-endian)
-///   [6..10]  = mesh IP
-///   [10..11] = state (0=alive, 1=suspected, 2=dead, 3=left)
-///   [11..12] = has_wg_pubkey (0/1)
-///   [12..44] = wg_pubkey (if has_wg_pubkey)
-///   [44..45] = connection_type (0=direct, 1=relayed, 2=unknown)
-///   [45..46] = nat_type (0=unknown, 1=public, 2=cone, 3=symmetric)
-///   [46..47] = is_relay_capable (0/1)
+/// `out_info`:    48-byte buffer (`out_cap >= 48`), zero-initialized before writing:
+///   [0..4]   = IPv4 address (gossip endpoint, 4 raw octets)
+///   [4..6]   = gossip port (u16 little-endian)
+///   [6..10]  = mesh IPv4 (4 raw octets)
+///   [10]     = state (0=alive, 1=suspected, 2=dead, 3=left)
+///   [11]     = has_wg_pubkey (0/1)
+///   [12..44] = wg_pubkey (32 bytes, zeroed if has_wg_pubkey == 0)
+///   [44]     = connection_type (0=direct, 1=relayed, 2=unknown)
+///   [45]     = nat_type (0=unknown, 1=public, 2=cone, 3=symmetric)
+///   [46]     = is_relay_capable (0/1)
+///   [47]     = reserved (always 0)
 ///
-/// Returns 0 on success, -1 if peer not found.
+/// Returns 0 on success, -1 on NULL argument or peer not found,
+/// or -12 (`MESHGUARD_ERR_BUFFER_TOO_SMALL`) if `out_cap < 48`.
 export fn meshguard_get_peer_info(
     ctx: ?*MeshguardContext,
-    peer_pubkey: [*]const u8,
-    out_info: [*]u8,
+    peer_pubkey: ?[*]const u8,
+    out_info: ?[*]u8,
+    out_cap: u32,
 ) i32 {
-    const c = ctx orelse return -1;
+    const c = ctx orelse return MESHGUARD_ERR_NULL_ARG;
+    const pk_ptr = peer_pubkey orelse return MESHGUARD_ERR_NULL_ARG;
+    const info_ptr = out_info orelse return MESHGUARD_ERR_NULL_ARG;
+    if (out_cap < MESHGUARD_PEER_INFO_SIZE) return MESHGUARD_ERR_BUFFER_TOO_SMALL;
+    @memset(info_ptr[0..MESHGUARD_PEER_INFO_SIZE], 0);
 
     var key: [32]u8 = undefined;
-    @memcpy(&key, peer_pubkey[0..32]);
+    @memcpy(&key, pk_ptr[0..32]);
 
     // SECURITY (H7): copy the peer out under a read lock vs SWIM-thread rehash.
     const peer = blk: {
@@ -1437,20 +1706,17 @@ export fn meshguard_get_peer_info(
         break :blk c.membership.peers.get(key);
     } orelse return -1;
 
-    // Gossip endpoint IP + port
+    // Gossip endpoint IP + little-endian port
     if (peer.gossip_endpoint) |ep| {
-        @memcpy(out_info[0..4], &ep.addr);
-        out_info[4] = @intCast((ep.port >> 8) & 0xFF);
-        out_info[5] = @intCast(ep.port & 0xFF);
-    } else {
-        @memset(out_info[0..6], 0);
+        @memcpy(info_ptr[0..4], &ep.addr);
+        std.mem.writeInt(u16, info_ptr[4..6], ep.port, .little);
     }
 
     // Mesh IP
-    @memcpy(out_info[6..10], &peer.mesh_ip);
+    @memcpy(info_ptr[6..10], &peer.mesh_ip);
 
     // State
-    out_info[10] = switch (peer.state) {
+    info_ptr[10] = switch (peer.state) {
         .alive => 0,
         .suspected => 1,
         .dead => 2,
@@ -1459,19 +1725,12 @@ export fn meshguard_get_peer_info(
 
     // WG pubkey
     if (peer.wg_pubkey) |wgpk| {
-        out_info[11] = 1;
-        @memcpy(out_info[12..44], &wgpk);
-    } else {
-        out_info[11] = 0;
-        @memset(out_info[12..44], 0);
+        info_ptr[11] = 1;
+        @memcpy(info_ptr[12..44], &wgpk);
     }
 
-    // Connection type: check if gossip endpoint matches a known relay peer
-    // For now, use NAT type as a heuristic:
-    //   - public NAT = direct connection likely
-    //   - cone/symmetric = may be relayed
-    //   - if peer's endpoint matches our seed servers = relayed
-    out_info[44] = switch (peer.nat_type) {
+    // Connection type heuristic
+    info_ptr[44] = switch (peer.nat_type) {
         .public => 0, // direct
         .cone => 0, // hole-punched direct
         .symmetric => 1, // likely relayed
@@ -1479,7 +1738,7 @@ export fn meshguard_get_peer_info(
     };
 
     // NAT type
-    out_info[45] = switch (peer.nat_type) {
+    info_ptr[45] = switch (peer.nat_type) {
         .unknown => 0,
         .public => 1,
         .cone => 2,
@@ -1487,7 +1746,8 @@ export fn meshguard_get_peer_info(
     };
 
     // Relay capability
-    out_info[46] = if (peer.is_relay_capable) 1 else 0;
+    info_ptr[46] = if (peer.is_relay_capable) 1 else 0;
+    // info_ptr[47] is already 0 from @memset above.
 
     return 0;
 }
@@ -1499,19 +1759,20 @@ export fn meshguard_get_peer_info(
 /// `host_str`:  Null-terminated hostname:port string (e.g., "relay.example.org:51821").
 ///
 /// Resolves the hostname via DNS A record, then delegates to meshguard_join().
-/// Returns 0 on success, -1 on failure, -11 on DNS resolution failure.
+/// Returns 0 on success, -1 on NULL argument or join failure, -11 on bad string or DNS failure.
 export fn meshguard_join_host(
     ctx: ?*MeshguardContext,
-    host_str: [*:0]const u8,
+    host_str: ?[*:0]const u8,
 ) i32 {
-    if (ctx == null) return -1;
+    const c = ctx orelse return -1;
+    const host_ptr = host_str orelse return -1;
 
     // Find the string length (null-terminated)
     var str_len: usize = 0;
-    while (host_str[str_len] != 0) : (str_len += 1) {
+    while (host_ptr[str_len] != 0) : (str_len += 1) {
         if (str_len > 255) return -11; // hostname too long
     }
-    const host_slice = host_str[0..str_len];
+    const host_slice = host_ptr[0..str_len];
 
     // Split hostname:port
     const colon_idx = std.mem.lastIndexOfScalar(u8, host_slice, ':') orelse return -11;
@@ -1525,13 +1786,34 @@ export fn meshguard_join_host(
     const addr = dns.resolveA(hostname) orelse return -11;
 
     // Delegate to meshguard_join
-    return meshguard_join(ctx, &addr, port);
+    return meshguard_join(c, &addr, port);
 }
 
 // ─── Internal: Event loop ───
 
+fn syncSwimTelemetry(
+    ctx: *MeshguardContext,
+    swim: *const SwimProtocol,
+    prev_pkts_recv: *u32,
+    prev_swim_recv_ns: *i64,
+) void {
+    const swim_recv_ns = swim.last_recv_ns.load(.acquire);
+    if (swim.pkts_recv != prev_pkts_recv.* or (swim_recv_ns != prev_swim_recv_ns.* and swim_recv_ns > 0)) {
+        prev_pkts_recv.* = swim.pkts_recv;
+        prev_swim_recv_ns.* = swim_recv_ns;
+        recordPacketRecv(ctx);
+    }
+    ctx.dbg_swim_gossip_port.store(swim.config.gossip_port, .release);
+    ctx.dbg_pkts_sent.store(swim.pkts_sent, .release);
+    ctx.dbg_pkts_recv.store(swim.pkts_recv, .release);
+    ctx.dbg_raw_recv.store(swim.raw_recv, .release);
+    ctx.dbg_tick_count.store(swim.tick_count, .release);
+}
+
 fn eventLoop(ctx: *MeshguardContext) void {
     var lan_beacon_counter: u32 = 0;
+    var prev_pkts_recv: u32 = 0;
+    var prev_swim_recv_ns: i64 = 0;
     // Opt-in diagnostics (MESHGUARD_STATS=1): once-per-second counter deltas, so
     // we can see WHICH path is hot (tick spin vs inbound flood vs rate-cap drops
     // vs hole-punch) without per-packet logging. No-op unless the env var is set.
@@ -1564,19 +1846,27 @@ fn eventLoop(ctx: *MeshguardContext) void {
             }
             if (is_suspended) {
                 // SUSPENDED: receive-only mode
+                // - Apply any host trust policy updates immediately
                 // - Poll socket for incoming packets (messages, SOS, handshakes)
+                // - Mirror last_recv_epoch_ms & atomic telemetry
                 // - Process pending ping timeouts (prevent accumulation)
                 // - Do NOT send PINGs or LAN beacons (saves battery)
-                // - Sleep longer between ticks (1s vs ~200ms)
+                // - Sleep longer between ticks (~800ms in 200ms interruptible slices)
+                applyPendingTrust(ctx, swim);
                 swim.tickReceiveOnly() catch {};
-                std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(800_000_000), .awake) catch {};
+                syncSwimTelemetry(ctx, swim, &prev_pkts_recv, &prev_swim_recv_ns);
+                var slept_ms: u32 = 0;
+                while (slept_ms < 800 and ctx.running.load(.acquire) and ctx.suspended.load(.acquire)) : (slept_ms += 200) {
+                    std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(200_000_000), .awake) catch {};
+                }
             } else {
                 // ACTIVE: full gossip + discovery
+                applyPendingTrust(ctx, swim);
                 applyPendingOrgCert(ctx, swim);
-                ctx.last_recv_ns.store(swim.last_recv_ns.load(.acquire), .release);
                 const keepalive = ctx.keepalive_ms.load(.acquire);
                 if (keepalive != 0) swim.config.gossip_interval_ms = keepalive;
                 swim.tick() catch {};
+                syncSwimTelemetry(ctx, swim, &prev_pkts_recv, &prev_swim_recv_ns);
                 maintainPinnedRelayAuthentication(ctx);
 
                 // Honor a pending resume() (requested from the host thread): do the
@@ -1669,22 +1959,33 @@ fn onLanPeerDiscovered(raw_ctx: *anyopaque, pubkey: [32]u8, addr: [4]u8, gossip_
 
 fn onPeerJoinCallback(raw_ctx: *anyopaque, peer: *const Membership.Peer) void {
     const ctx: *MeshguardContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.on_peer_event_cb) |cb| {
-        cb(1, &peer.pubkey); // 1 = joined
+    const cb = @atomicLoad(?*const fn (u8, [*]const u8) callconv(.c) void, &ctx.on_peer_event_cb, .acquire);
+    if (cb) |callback| {
+        callback(1, &peer.pubkey); // 1 = joined
     }
 }
 
 fn onPeerDeadCallback(raw_ctx: *anyopaque, pubkey: [32]u8) void {
     const ctx: *MeshguardContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.on_peer_event_cb) |cb| {
-        cb(2, &pubkey); // 2 = left/dead
+    const cb = @atomicLoad(?*const fn (u8, [*]const u8) callconv(.c) void, &ctx.on_peer_event_cb, .acquire);
+    if (cb) |callback| {
+        callback(2, &pubkey); // 2 = left/dead
     }
 }
 
 // ─── Internal: App-level message handling ───
 
-/// Decrypt and enqueue an incoming app message.
+/// Decrypt and deliver an incoming app message.
 /// Called from the SWIM event loop when we receive a 0x50-type packet for us.
+///
+/// Delivery semantics (P0-12):
+/// - If `on_message_cb` is set, it ALWAYS fires for every authenticated,
+///   non-duplicate message — even when the 64-slot `meshguard_recv` poll inbox
+///   is full (so callback-only hosts never stall after 64 messages).
+/// - The message is also enqueued to the 64-slot poll inbox whenever space is
+///   available (matching `on_delivery_status_cb` + `meshguard_recv_delivery_status`).
+/// - If neither a callback is registered nor inbox space is available, the
+///   message is dropped without consuming an `app_seen` deduplication entry.
 pub fn handleAppMessage(ctx: *MeshguardContext, data: []const u8) void {
     // Format: [0x50] [32B dest_pubkey] [32B sender_pubkey] [12B nonce] [N ciphertext] [16B tag]
     if (data.len < 1 + 32 + 32 + 12 + 16) return;
@@ -1706,7 +2007,9 @@ pub fn handleAppMessage(ctx: *MeshguardContext, data: []const u8) void {
         break :blk vouchedWgKey(peer_key, peer) orelse return;
     };
     var plaintext: [1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &plaintext);
     _ = AppPacket.open(ctx.ed25519_public, ctx.x25519_private, peer_x25519, data, &plaintext) catch return;
+    recordPacketRecv(ctx);
 
     for (ctx.app_seen) |seen| {
         if (seen.valid and std.mem.eql(u8, &seen.sender, sender_pubkey) and std.mem.eql(u8, &seen.nonce, &nonce)) {
@@ -1715,24 +2018,30 @@ pub fn handleAppMessage(ctx: *MeshguardContext, data: []const u8) void {
         }
     }
 
-    // Enqueue to inbox (Finding #8: capacity check + atomic valid)
+    const cb = @atomicLoad(?*const fn ([*]const u8, usize, [*]const u8) callconv(.c) void, &ctx.on_message_cb, .acquire);
     const read_idx = ctx.inbox_read.load(.acquire);
     const write_idx = ctx.inbox_write.load(.acquire);
-    if (write_idx -% read_idx >= 64) return; // Full — drop message
+    const has_inbox_space = (write_idx -% read_idx) < ctx.inbox.len;
+
+    // If neither callback nor poll inbox can accept the message, drop without
+    // consuming a dedup cache slot.
+    if (!has_inbox_space and cb == null) return;
 
     ctx.app_seen[ctx.app_seen_next] = .{ .valid = true, .sender = sender_pubkey[0..32].*, .nonce = nonce };
     ctx.app_seen_next = (ctx.app_seen_next + 1) % ctx.app_seen.len;
 
-    const slot = write_idx % 64;
-    ctx.inbox[slot].sender_pubkey = peer_key;
-    ctx.inbox[slot].len = @intCast(payload_len);
-    @memcpy(ctx.inbox[slot].data[0..payload_len], plaintext[0..payload_len]);
-    @atomicStore(bool, &ctx.inbox[slot].valid, true, .release);
-    _ = ctx.inbox_write.fetchAdd(1, .release);
+    if (has_inbox_space) {
+        const slot = write_idx % ctx.inbox.len;
+        ctx.inbox[slot].sender_pubkey = peer_key;
+        ctx.inbox[slot].len = @intCast(payload_len);
+        @memcpy(ctx.inbox[slot].data[0..payload_len], plaintext[0..payload_len]);
+        @atomicStore(bool, &ctx.inbox[slot].valid, true, .release);
+        _ = ctx.inbox_write.fetchAdd(1, .release);
+    }
 
-    // Fire callback if set
-    if (ctx.on_message_cb) |cb| {
-        cb(plaintext[0..payload_len].ptr, payload_len, sender_pubkey.ptr);
+    // Fire callback independently of poll inbox fullness.
+    if (cb) |callback| {
+        callback(plaintext[0..payload_len].ptr, payload_len, sender_pubkey.ptr);
     }
 }
 
@@ -1750,6 +2059,8 @@ fn onAppMessageCallback(raw_ctx: *anyopaque, data: []const u8) void {
 /// spoofer cannot forge a live WG session). False when no device exists yet.
 fn hasActiveTunnelCallback(raw_ctx: *anyopaque, wg_pubkey: [32]u8) bool {
     const ctx: *MeshguardContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.wg_lock.lockSharedUncancelable(zio());
+    defer ctx.wg_lock.unlockShared(zio());
     if (ctx.wg_device) |*dev| return dev.hasActiveTunnel(wg_pubkey);
     return false;
 }
@@ -1760,13 +2071,17 @@ fn hasActiveTunnelCallback(raw_ctx: *anyopaque, wg_pubkey: [32]u8) bool {
 /// peer isn't registered in our device.
 fn reinitiateHandshakeCallback(raw_ctx: *anyopaque, peer: *const Membership.Peer) void {
     const ctx: *MeshguardContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.wg_device) |*dev| {
-        const wg_key = peer.wg_pubkey orelse return;
-        if (std.mem.order(u8, &dev.static_public, &wg_key) != .lt) return; // only the initiator
-        const ep: messages.Endpoint = if (peer.gossip_endpoint) |e| e else if (peer.public_endpoint) |pe| pe else return;
-        if (dev.reinitiate(wg_key)) |init_msg| {
-            _ = sendWgCiphertextToPeer(ctx, peer.pubkey, std.mem.asBytes(&init_msg), ep, null);
-        } else |_| {}
+    const wg_key = peer.wg_pubkey orelse return;
+    const ep: messages.Endpoint = if (peer.gossip_endpoint) |e| e else if (peer.public_endpoint) |pe| pe else return;
+    const init_msg: ?noise.HandshakeInitiation = blk: {
+        ctx.wg_lock.lockUncancelable(zio());
+        defer ctx.wg_lock.unlock(zio());
+        const dev = if (ctx.wg_device) |*d| d else break :blk null;
+        if (std.mem.order(u8, &dev.static_public, &wg_key) != .lt) break :blk null; // only the initiator
+        break :blk dev.reinitiate(wg_key) catch null;
+    };
+    if (init_msg) |msg| {
+        _ = sendWgCiphertextToPeer(ctx, peer.pubkey, std.mem.asBytes(&msg), ep, null);
     }
 }
 
@@ -1907,6 +2222,7 @@ fn handleWgPacket(ctx: *MeshguardContext, data: []const u8, sender_addr: [4]u8, 
                 peer.endpoint_addr = sender_addr;
                 peer.endpoint_port = sender_port;
             }
+            recordPacketRecv(ctx);
 
             std.debug.print("  🔑 WG handshake init handled (slot {d}), response sent\n", .{result.slot});
         },
@@ -1927,6 +2243,7 @@ fn handleWgPacket(ctx: *MeshguardContext, data: []const u8, sender_addr: [4]u8, 
                 peer.endpoint_addr = sender_addr;
                 peer.endpoint_port = sender_port;
             }
+            recordPacketRecv(ctx);
 
             std.debug.print("  🔑 WG handshake complete (slot {d}), tunnel ready\n", .{slot});
         },
@@ -1939,6 +2256,7 @@ fn handleWgPacket(ctx: *MeshguardContext, data: []const u8, sender_addr: [4]u8, 
             var dev = &ctx.wg_device.?;
             var plaintext: [1500]u8 = undefined;
             const result = dev.decryptTransport(data, &plaintext) catch return;
+            recordPacketRecv(ctx);
 
             // identity_key is captured inside decryptTransport under the device
             // lock, so we never re-read peers[slot] here (avoids the removePeer race).
@@ -1991,6 +2309,7 @@ fn handleRelayWgPacket(ctx: *MeshguardContext, data: []const u8, sender_pubkey: 
 
             const resp_bytes: [*]const u8 = @ptrCast(&result.response);
             _ = sendRelayFrame(ctx, sender_pubkey, resp_bytes[0..@sizeOf(noise.HandshakeResponse)], relay_endpoint);
+            recordPacketRecv(ctx);
 
             std.debug.print("  🔑 WG handshake init handled via relay (slot {d})\n", .{result.slot});
         },
@@ -2002,6 +2321,7 @@ fn handleRelayWgPacket(ctx: *MeshguardContext, data: []const u8, sender_pubkey: 
             if (data.len < @sizeOf(noise.HandshakeResponse)) return;
             const msg: *const noise.HandshakeResponse = @ptrCast(@alignCast(data.ptr));
             const slot = dev.handleResponse(msg) catch return;
+            recordPacketRecv(ctx);
 
             std.debug.print("  🔑 WG handshake complete via relay (slot {d}), tunnel ready\n", .{slot});
         },
@@ -2012,6 +2332,7 @@ fn handleRelayWgPacket(ctx: *MeshguardContext, data: []const u8, sender_pubkey: 
             var dev = &ctx.wg_device.?;
             var plaintext: [1500]u8 = undefined;
             const result = dev.decryptTransport(data, &plaintext) catch return;
+            recordPacketRecv(ctx);
             const sender_identity: [32]u8 = result.identity_key;
 
             if (result.len < 4) return;
@@ -2063,14 +2384,15 @@ fn enqueueTunnelMessage(ctx: *MeshguardContext, sender_identity: [32]u8, data: [
 ///   -8: failed to send handshake packet
 export fn meshguard_tunnel_open(
     ctx: ?*MeshguardContext,
-    peer_pubkey: [*]const u8,
+    peer_pubkey: ?[*]const u8,
 ) i32 {
     const c = ctx orelse return -1;
+    const pk_ptr = peer_pubkey orelse return -1;
     if (!c.running.load(.acquire)) return -2;
     if (c.wg_device == null) return -1;
 
     var target_key: [32]u8 = undefined;
-    @memcpy(&target_key, peer_pubkey[0..32]);
+    @memcpy(&target_key, pk_ptr[0..32]);
 
     // Look up peer in membership table for endpoint and WG pubkey.
     // SECURITY (H7): copy under a read lock vs SWIM-thread rehash (released
@@ -2089,15 +2411,16 @@ export fn meshguard_tunnel_open(
     const pk = Ed25519.PublicKey.fromBytes(target_key) catch return -3;
     const mesh_ip = ip_mod.deriveFromPubkey(pk);
 
-    // Exclusive lock: adding peer + initiating handshake modifies device state
-    c.wg_lock.lockUncancelable(zio());
-    defer c.wg_lock.unlock(zio());
+    // Exclusive lock: adding peer + initiating handshake modifies device state.
+    // Released BEFORE sendWgCiphertextToPeer so membership.lock is never acquired under wg_lock.
+    const init_msg: noise.HandshakeInitiation = blk: {
+        c.wg_lock.lockUncancelable(zio());
+        defer c.wg_lock.unlock(zio());
 
-    var dev = &c.wg_device.?;
-    const slot = dev.addPeerWithMeshIp(target_key, peer_x25519, ep.addr, ep.port, mesh_ip) catch return -6;
-
-    // Initiate WG Noise IK handshake
-    const init_msg = dev.initiateHandshake(slot) catch return -7;
+        var dev = &c.wg_device.?;
+        const slot = dev.addPeerWithMeshIp(target_key, peer_x25519, ep.addr, ep.port, mesh_ip) catch return -6;
+        break :blk dev.initiateHandshake(slot) catch return -7;
+    };
 
     // Send handshake initiation packet to peer
     const init_bytes: [*]const u8 = @ptrCast(&init_msg);
@@ -2113,26 +2436,34 @@ export fn meshguard_tunnel_open(
 /// WG Type 4 transport packet over UDP.
 ///
 /// `peer_pubkey`: 32-byte Ed25519 public key of the peer.
-/// `data`:        payload to send.
-/// `len`:         payload length (max 1400 bytes, MTU limit).
+/// `data`:        payload to send (may be NULL only if `len == 0`).
+/// `len`:         payload length (max 1396 bytes: 1400 - 4 byte framing header).
 ///
 /// Returns 0 on success, negative on error.
 export fn meshguard_tunnel_send(
     ctx: ?*MeshguardContext,
-    peer_pubkey: [*]const u8,
-    data: [*]const u8,
+    peer_pubkey: ?[*]const u8,
+    data: ?[*]const u8,
     len: u32,
 ) i32 {
     const c = ctx orelse return -1;
+    const pk_ptr = peer_pubkey orelse return -1;
+    const empty_payload: [0]u8 = .{};
+    const payload_slice: []const u8 = if (len == 0)
+        &empty_payload
+    else if (data) |ptr|
+        ptr[0..len]
+    else
+        return -1;
     if (!c.running.load(.acquire)) return -2;
     if (len > 1396) return -3; // MTU limit (1400 - 4 byte framing header)
     if (c.wg_device == null) return -1;
 
     var target_key: [32]u8 = undefined;
-    @memcpy(&target_key, peer_pubkey[0..32]);
+    @memcpy(&target_key, pk_ptr[0..32]);
 
     // Shared lock for encrypt (keys are read-only, nonce is atomic)
-    // NOTE: Do NOT defer unlock — we manually unlock before I/O for rekey lock upgrade
+    // NOTE: Do NOT defer unlock — we manually unlock before I/O and rekey lock upgrade
     c.wg_lock.lockSharedUncancelable(zio());
 
     var dev = &c.wg_device.?;
@@ -2155,7 +2486,7 @@ export fn meshguard_tunnel_send(
     framed_buf[0] = 0;
     framed_buf[1] = 0;
     std.mem.writeInt(u16, framed_buf[2..4], @intCast(data_len), .little);
-    @memcpy(framed_buf[4..][0..data_len], data[0..data_len]);
+    @memcpy(framed_buf[4..][0..data_len], payload_slice);
     const framed_len = data_len + 4;
 
     // Encrypt the framed data
@@ -2165,15 +2496,10 @@ export fn meshguard_tunnel_send(
         return -5;
     };
 
-    // Finding #2 (v2): Check rekey flag, but DON'T initiate under shared lock.
-    // Save the flag, we'll upgrade to exclusive lock after releasing shared.
-    var requires_rekey = false;
-    if (peer.active_tunnel) |*tun| {
-        if (tun.needs_rekey) {
-            tun.needs_rekey = false;
-            requires_rekey = true;
-        }
-    }
+    // SECURITY (P1-5): Read-only atomic rekey check under shared lock; never mutate
+    // `needs_rekey` under shared lock and never reuse `slot` after releasing it.
+    const now_ns: i128 = @intCast(std.Io.Timestamp.now(zio(), .awake).toNanoseconds());
+    const requires_rekey = if (peer.active_tunnel) |*tun| tun.needsRekey(now_ns) else false;
 
     // Read endpoint while we have the lock
     const direct_ep = peer.endpoint();
@@ -2185,16 +2511,27 @@ export fn meshguard_tunnel_send(
     if (c.socket == null) return -6;
     if (!sendWgCiphertextToPeer(c, target_key, out_buf[0..encrypted_len], direct_ep, null)) return -7;
 
-    // Rekeying requires exclusive lock (modifies index_map)
+    // Rekeying requires exclusive lock (modifies index_map). Re-lookup peer by
+    // identity key under the exclusive lock, clear `needs_rekey` atomically,
+    // and release `wg_lock` BEFORE network I/O (preserving lock order).
     if (requires_rekey) {
-        c.wg_lock.lockUncancelable(zio());
-        defer c.wg_lock.unlock(zio());
-        if (c.wg_device) |*wd| {
-            var rekey_dev = wd;
-            if (rekey_dev.initiateHandshake(slot)) |rekey_msg| {
-                const rekey_bytes: [*]const u8 = @ptrCast(&rekey_msg);
-                _ = sendWgCiphertextToPeer(c, target_key, rekey_bytes[0..@sizeOf(noise.HandshakeInitiation)], direct_ep, null);
-            } else |_| {}
+        const rekey_send: ?struct { msg: noise.HandshakeInitiation, ep: ?messages.Endpoint } = blk: {
+            c.wg_lock.lockUncancelable(zio());
+            defer c.wg_lock.unlock(zio());
+            const rekey_dev = if (c.wg_device) |*wd| wd else break :blk null;
+            const rekey_slot = rekey_dev.findByIdentity(target_key) orelse break :blk null;
+            const rekey_peer = if (rekey_dev.peers[rekey_slot]) |*p| p else break :blk null;
+            const rekey_tun = if (rekey_peer.active_tunnel) |*t| t else break :blk null;
+            const rekey_now: i128 = @intCast(std.Io.Timestamp.now(zio(), .awake).toNanoseconds());
+            if (!rekey_tun.needsRekey(rekey_now)) break :blk null;
+            rekey_tun.clearNeedsRekey();
+            const rekey_ep = rekey_peer.endpoint();
+            const rekey_msg = rekey_dev.initiateHandshake(rekey_slot) catch break :blk null;
+            break :blk .{ .msg = rekey_msg, .ep = rekey_ep };
+        };
+        if (rekey_send) |rs| {
+            const rekey_bytes: [*]const u8 = @ptrCast(&rs.msg);
+            _ = sendWgCiphertextToPeer(c, target_key, rekey_bytes[0..@sizeOf(noise.HandshakeInitiation)], rs.ep, null);
         }
     }
 
@@ -2203,18 +2540,25 @@ export fn meshguard_tunnel_send(
 
 /// Receive the next decrypted tunnel message.
 ///
-/// `out_data`:   buffer for decrypted payload (must be >= 1500 bytes).
-/// `out_len`:    receives the actual payload length.
+/// `out_data`:   caller buffer for decrypted payload (`out_cap` bytes; up to 1500 needed).
+/// `out_cap`:    capacity of `out_data` in bytes.
+/// `out_len`:    receives the actual payload length (or required length on `-12`).
 /// `out_sender`: receives the 32-byte Ed25519 pubkey of the sender.
 ///
-/// Returns 0 if a message was received, 1 if inbox empty, -1 on error.
+/// Returns 0 if a message was received, 1 if inbox empty, -1 on NULL argument,
+/// or -12 (`MESHGUARD_ERR_BUFFER_TOO_SMALL`) if `out_cap < msg.len` (the message
+/// stays queued and `*out_len` is set to the required byte count).
 export fn meshguard_tunnel_recv(
     ctx: ?*MeshguardContext,
-    out_data: [*]u8,
-    out_len: *u32,
-    out_sender: [*]u8,
+    out_data: ?[*]u8,
+    out_cap: u32,
+    out_len: ?*u32,
+    out_sender: ?[*]u8,
 ) i32 {
-    const c = ctx orelse return -1;
+    const c = ctx orelse return MESHGUARD_ERR_NULL_ARG;
+    const data_ptr = out_data orelse return MESHGUARD_ERR_NULL_ARG;
+    const len_ptr = out_len orelse return MESHGUARD_ERR_NULL_ARG;
+    const sender_ptr = out_sender orelse return MESHGUARD_ERR_NULL_ARG;
 
     const read_idx = c.tunnel_inbox_read.load(.acquire);
     const write_idx = c.tunnel_inbox_write.load(.acquire);
@@ -2226,9 +2570,14 @@ export fn meshguard_tunnel_recv(
     // Atomic load of valid flag (acquire barrier matches producer's release)
     if (!@atomicLoad(bool, &msg.valid, .acquire)) return 1;
 
-    @memcpy(out_data[0..msg.len], msg.data[0..msg.len]);
-    out_len.* = msg.len;
-    @memcpy(out_sender[0..32], &msg.sender_identity);
+    if (out_cap < msg.len) {
+        len_ptr.* = msg.len;
+        return MESHGUARD_ERR_BUFFER_TOO_SMALL;
+    }
+
+    @memcpy(data_ptr[0..msg.len], msg.data[0..msg.len]);
+    len_ptr.* = msg.len;
+    @memcpy(sender_ptr[0..32], &msg.sender_identity);
 
     @atomicStore(bool, &msg.valid, false, .release);
     _ = c.tunnel_inbox_read.fetchAdd(1, .release);
@@ -2243,13 +2592,14 @@ export fn meshguard_tunnel_recv(
 /// `peer_pubkey`: 32-byte Ed25519 public key of the peer.
 export fn meshguard_tunnel_close(
     ctx: ?*MeshguardContext,
-    peer_pubkey: [*]const u8,
+    peer_pubkey: ?[*]const u8,
 ) void {
     const c = ctx orelse return;
+    const pk_ptr = peer_pubkey orelse return;
     if (c.wg_device == null) return;
 
     var target_key: [32]u8 = undefined;
-    @memcpy(&target_key, peer_pubkey[0..32]);
+    @memcpy(&target_key, pk_ptr[0..32]);
 
     // Exclusive lock: removing peer modifies device state
     c.wg_lock.lockUncancelable(zio());
@@ -2692,10 +3042,12 @@ test "repeated join and leave cycles stay consistent under concurrent sends" {
         fn run(c: *MeshguardContext, done: *std.atomic.Value(bool)) void {
             const target = @as([32]u8, @splat(0x55));
             const payload = "x";
+            var dbg: [32]u8 = undefined;
             while (!done.load(.acquire)) {
                 _ = meshguard_send(c, &target, payload, 1);
                 _ = meshguard_last_recv_time(c);
                 _ = meshguard_peer_count(c);
+                _ = meshguard_debug_info(c, &dbg, dbg.len);
             }
         }
     };
@@ -2717,4 +3069,408 @@ test "keepalive and relay proof intervals are bounded" {
     try std.testing.expectEqual(@as(i32, 0), meshguard_set_relay_proof_interval(ctx, 120_000));
     try std.testing.expectEqual(@as(i32, -3), meshguard_set_relay_proof_interval(ctx, 100));
     try std.testing.expectEqual(@as(u32, 25_000), ctx.keepalive_ms.load(.acquire));
+}
+
+const MsgCallbackProbe = struct {
+    var calls: u32 = 0;
+    var last_len: usize = 0;
+    var last_byte: u8 = 0;
+    var last_sender: [32]u8 = @splat(0);
+
+    fn reset() void {
+        calls = 0;
+        last_len = 0;
+        last_byte = 0;
+        last_sender = @splat(0);
+    }
+
+    fn record(data: [*]const u8, len: usize, sender: [*]const u8) callconv(.c) void {
+        calls += 1;
+        last_len = len;
+        last_byte = if (len > 0) data[0] else 0;
+        @memcpy(&last_sender, sender[0..32]);
+    }
+};
+
+test "P0-12: on_message_cb fires for 120 messages with zero meshguard_recv polling" {
+    var seed = @as([32]u8, @splat(0x71));
+    const ctx = meshguard_init(&seed, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(ctx);
+    const friend = try AppPacket.Identity.fromSeed(@as([32]u8, @splat(0x72)));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_add_contact(ctx, &friend.public_key, &friend.wg_public));
+
+    MsgCallbackProbe.reset();
+    meshguard_set_on_message(ctx, MsgCallbackProbe.record);
+
+    var buf: [AppPacket.max_packet]u8 = undefined;
+    var last_packet: [AppPacket.max_packet]u8 = undefined;
+    var last_packet_len: usize = 0;
+
+    // Deliver 120 distinct authenticated messages without ever calling meshguard_recv.
+    for (0..120) |i| {
+        var nonce: [12]u8 = @splat(0);
+        std.mem.writeInt(u32, nonce[0..4], @intCast(i + 1), .little);
+        const payload = [_]u8{ @intCast(i & 0xFF), 'm', 'g' };
+        const n = try AppPacket.seal(friend.public_key, friend.wg_private, ctx.ed25519_public, ctx.x25519_public, nonce, &payload, &buf);
+        handleAppMessage(ctx, buf[0..n]);
+        if (i == 119) {
+            @memcpy(last_packet[0..n], buf[0..n]);
+            last_packet_len = n;
+        }
+    }
+
+    try std.testing.expectEqual(@as(u32, 120), MsgCallbackProbe.calls);
+    try std.testing.expectEqual(@as(usize, 3), MsgCallbackProbe.last_len);
+    try std.testing.expectEqual(@as(u8, 119), MsgCallbackProbe.last_byte);
+    try std.testing.expectEqualSlices(u8, &friend.public_key, &MsgCallbackProbe.last_sender);
+
+    // Duplicate of message #120 must still be suppressed even though inbox is full.
+    handleAppMessage(ctx, last_packet[0..last_packet_len]);
+    try std.testing.expectEqual(@as(u32, 120), MsgCallbackProbe.calls);
+    try std.testing.expectEqual(@as(u64, 1), ctx.app_duplicate_dropped.load(.acquire));
+
+    // The poll inbox still contains the first 64 messages in FIFO order.
+    var out: [64]u8 = undefined;
+    var out_len: u32 = 0;
+    var out_sender: [32]u8 = undefined;
+    for (0..64) |i| {
+        try std.testing.expectEqual(@as(i32, 0), meshguard_recv(ctx, &out, out.len, &out_len, &out_sender));
+        try std.testing.expectEqual(@as(u32, 3), out_len);
+        try std.testing.expectEqual(@as(u8, @intCast(i)), out[0]);
+        try std.testing.expectEqualSlices(u8, &friend.public_key, &out_sender);
+    }
+    try std.testing.expectEqual(@as(i32, 1), meshguard_recv(ctx, &out, out.len, &out_len, &out_sender));
+
+    // Without a callback, once inbox fills to 64, #65 is dropped without poisoning app_seen.
+    meshguard_set_on_message(ctx, null);
+    for (0..64) |i| {
+        var nonce: [12]u8 = @splat(0xA0);
+        std.mem.writeInt(u32, nonce[0..4], @intCast(i + 1000), .little);
+        const n = try AppPacket.seal(friend.public_key, friend.wg_private, ctx.ed25519_public, ctx.x25519_public, nonce, "fill", &buf);
+        handleAppMessage(ctx, buf[0..n]);
+    }
+    var overflow_nonce: [12]u8 = @splat(0xB0);
+    overflow_nonce[0] = 99;
+    const ov_len = try AppPacket.seal(friend.public_key, friend.wg_private, ctx.ed25519_public, ctx.x25519_public, overflow_nonce, "retry", &buf);
+    handleAppMessage(ctx, buf[0..ov_len]); // dropped (inbox full, no cb)
+    // Drain 1 slot, then re-deliver the dropped packet: it must NOT be treated as duplicate.
+    try std.testing.expectEqual(@as(i32, 0), meshguard_recv(ctx, &out, out.len, &out_len, &out_sender));
+    const dup_before = ctx.app_duplicate_dropped.load(.acquire);
+    handleAppMessage(ctx, buf[0..ov_len]);
+    try std.testing.expectEqual(dup_before, ctx.app_duplicate_dropped.load(.acquire));
+}
+
+test "P0-12: meshguard_last_recv_time returns Unix epoch ms and updates in suspended mode" {
+    var seed = @as([32]u8, @splat(0x73));
+    const ctx = meshguard_init(&seed, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(ctx);
+    try std.testing.expectEqual(@as(u64, 0), meshguard_last_recv_time(ctx));
+
+    const loopback = [_]u8{ 127, 0, 0, 1 };
+    const port = meshguard_get_bound_port(ctx);
+    try std.testing.expect(port != 0);
+
+    // Enter suspended mode BEFORE joining so eventLoop starts in tickReceiveOnly()
+    // from its very first tick (guaranteeing both Pings are processed while suspended).
+    meshguard_suspend(ctx);
+    try std.testing.expect(meshguard_is_suspended(ctx));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_join(ctx, &loopback, 9));
+    defer meshguard_leave(ctx);
+
+    // Send a real SWIM Ping from a separate loopback UDP socket while ctx is suspended.
+    var sender_sock = try Udp.UdpSocket.bindAddr(loopback, 0);
+    defer sender_sock.close();
+    const peer_id = try AppPacket.Identity.fromSeed(@as([32]u8, @splat(0x74)));
+    var ping_buf: [512]u8 = undefined;
+    const ping_len = try codec.encodePing(&ping_buf, .{
+        .sender_pubkey = peer_id.public_key,
+        .seq = 1,
+        .gossip = &.{},
+    });
+    _ = try sender_sock.sendTo(ping_buf[0..ping_len], loopback, port);
+
+    // Wait up to 3s for suspended tickReceiveOnly to process the Ping and mirror epoch ms.
+    var t1: u64 = 0;
+    for (0..60) |_| {
+        t1 = meshguard_last_recv_time(ctx);
+        if (t1 > 0) break;
+        std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(50_000_000), .awake) catch {};
+    }
+    try std.testing.expect(t1 > 1_700_000_000_000);
+    const now_ms: u64 = @intCast(nowEpochMs());
+    try std.testing.expect(t1 <= now_ms + 60_000);
+    try std.testing.expect(t1 + 60_000 >= now_ms);
+
+    // Send a second Ping while still suspended and verify timestamp advances.
+    std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(25_000_000), .awake) catch {};
+    const ping2_len = try codec.encodePing(&ping_buf, .{
+        .sender_pubkey = peer_id.public_key,
+        .seq = 2,
+        .gossip = &.{},
+    });
+    _ = try sender_sock.sendTo(ping_buf[0..ping2_len], loopback, port);
+
+    var t2: u64 = t1;
+    for (0..60) |_| {
+        t2 = meshguard_last_recv_time(ctx);
+        if (t2 > t1) break;
+        std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(50_000_000), .awake) catch {};
+    }
+    try std.testing.expect(t2 > t1);
+
+    // Leaving resets last_recv_time back to 0.
+    meshguard_leave(ctx);
+    try std.testing.expectEqual(@as(u64, 0), meshguard_last_recv_time(ctx));
+}
+
+test "P0-12: v1.0 C-ABI version, out_cap bounds, zero-init, and little-endian structs" {
+    try std.testing.expectEqual(@as(u32, 2), meshguard_abi_version());
+
+    var seed = @as([32]u8, @splat(0x75));
+    const ctx = meshguard_init(&seed, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(ctx);
+
+    // Identity getters enforce out_cap and zero-init.
+    var pk32: [32]u8 = @splat(0xAA);
+    try std.testing.expectEqual(MESHGUARD_ERR_BUFFER_TOO_SMALL, meshguard_get_pubkey(ctx, &pk32, 31));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_get_pubkey(ctx, &pk32, 32));
+    try std.testing.expectEqualSlices(u8, &ctx.ed25519_public, &pk32);
+
+    try std.testing.expectEqual(MESHGUARD_ERR_BUFFER_TOO_SMALL, meshguard_get_wg_pubkey(ctx, &pk32, 31));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_get_wg_pubkey(ctx, &pk32, 32));
+    try std.testing.expectEqualSlices(u8, &ctx.x25519_public, &pk32);
+
+    try std.testing.expectEqual(MESHGUARD_ERR_BUFFER_TOO_SMALL, meshguard_get_seed(ctx, &pk32, 31));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_get_seed(ctx, &pk32, 32));
+    try std.testing.expectEqualSlices(u8, &seed, &pk32);
+
+    var b64: [45]u8 = @splat(0xAA);
+    try std.testing.expectEqual(MESHGUARD_ERR_BUFFER_TOO_SMALL, meshguard_get_pubkey_b64(ctx, &b64, 44));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_get_pubkey_b64(ctx, &b64, 45));
+    try std.testing.expectEqual(@as(u8, 0), b64[44]);
+
+    // meshguard_get_peer_info: out_cap, LE port, and zeroed trailing byte [47].
+    var peer = routeTestPeer(0x76);
+    peer.gossip_endpoint = messages.Endpoint.initV4(.{ 10, 20, 30, 40 }, 0x1234);
+    try ctx.membership.upsert(peer);
+
+    var info: [48]u8 = @splat(0xEE);
+    try std.testing.expectEqual(MESHGUARD_ERR_BUFFER_TOO_SMALL, meshguard_get_peer_info(ctx, &peer.pubkey, &info, 47));
+    try std.testing.expectEqual(@as(u8, 0xEE), info[0]); // untouched on too-small cap
+    try std.testing.expectEqual(@as(i32, 0), meshguard_get_peer_info(ctx, &peer.pubkey, &info, 48));
+    try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 40 }, info[0..4]);
+    try std.testing.expectEqual(@as(u16, 0x1234), std.mem.readInt(u16, info[4..6], .little));
+    try std.testing.expectEqual(@as(u8, 0), info[47]);
+
+    // meshguard_debug_info: out_cap, LE fields, zeroed trailing bytes [30..32].
+    var dbg: [32]u8 = @splat(0xCC);
+    try std.testing.expectEqual(MESHGUARD_ERR_BUFFER_TOO_SMALL, meshguard_debug_info(ctx, &dbg, 31));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_debug_info(ctx, &dbg, 32));
+    try std.testing.expectEqual(meshguard_get_bound_port(ctx), std.mem.readInt(u16, dbg[0..2], .little));
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, dbg[2..4], .little));
+    try std.testing.expectEqual(@as(u8, 0), dbg[30]);
+    try std.testing.expectEqual(@as(u8, 0), dbg[31]);
+
+    // meshguard_app_route_stats: out_cap and LE u64 counters.
+    var stats: [32]u8 = @splat(0xDD);
+    try std.testing.expectEqual(MESHGUARD_ERR_BUFFER_TOO_SMALL, meshguard_app_route_stats(ctx, &stats, 31));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_app_route_stats(ctx, &stats, 32));
+    try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, stats[0..8], .little));
+
+    // meshguard_recv: too-small out_cap returns -12, reports required len, does NOT drop msg.
+    const friend = try AppPacket.Identity.fromSeed(@as([32]u8, @splat(0x77)));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_add_contact(ctx, &friend.public_key, &friend.wg_public));
+    var pkt_buf: [AppPacket.max_packet]u8 = undefined;
+    handleAppMessage(ctx, try sealedFrom(friend, ctx, "hello-cap", &pkt_buf));
+
+    var small_buf: [4]u8 = undefined;
+    var req_len: u32 = 0;
+    var sender_out: [32]u8 = undefined;
+    try std.testing.expectEqual(MESHGUARD_ERR_BUFFER_TOO_SMALL, meshguard_recv(ctx, &small_buf, 4, &req_len, &sender_out));
+    try std.testing.expectEqual(@as(u32, 9), req_len);
+    var ok_buf: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(i32, 0), meshguard_recv(ctx, &ok_buf, ok_buf.len, &req_len, &sender_out));
+    try std.testing.expectEqualStrings("hello-cap", ok_buf[0..req_len]);
+
+    // meshguard_tunnel_recv: too-small out_cap returns -12 without consuming, then succeeds.
+    enqueueTunnelMessage(ctx, friend.public_key, "tunnel-frame");
+    try std.testing.expectEqual(MESHGUARD_ERR_BUFFER_TOO_SMALL, meshguard_tunnel_recv(ctx, &small_buf, 4, &req_len, &sender_out));
+    try std.testing.expectEqual(@as(u32, 12), req_len);
+    try std.testing.expectEqual(@as(i32, 0), meshguard_tunnel_recv(ctx, &ok_buf, ok_buf.len, &req_len, &sender_out));
+    try std.testing.expectEqualStrings("tunnel-frame", ok_buf[0..req_len]);
+}
+
+test "P0-12: every export handles NULL pointer arguments safely" {
+    var seed = @as([32]u8, @splat(0x78));
+    const ctx = meshguard_init(&seed, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(ctx);
+    var buf: [64]u8 = @splat(0);
+    var len: u32 = 0;
+    var code: u8 = 0;
+
+    try std.testing.expect(meshguard_init_bind(null, 0, null) == null);
+    meshguard_destroy(null);
+    try std.testing.expectEqual(@as(i32, -1), meshguard_get_pubkey(null, &buf, 32));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_get_pubkey(ctx, null, 32));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_get_wg_pubkey(ctx, null, 32));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_get_pubkey_b64(ctx, null, 45));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_get_seed(ctx, null, 32));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_join(ctx, null, 51821));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_join_ipv6(ctx, null, 51821));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_join_host(ctx, null));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_join_lan(null));
+    meshguard_leave(null);
+    try std.testing.expectEqual(@as(i32, -1), meshguard_switch_relay(ctx, &buf, true, null, 51821));
+    try std.testing.expectEqual(@as(i32, -3), meshguard_switch_relay(ctx, null, true, &buf, 51821));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_add_contact(ctx, null, &buf));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_add_contact(ctx, &buf, null));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_remove_contact(ctx, null));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_send(ctx, null, &buf, 1));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_send(ctx, &buf, null, 1));
+    try std.testing.expectEqual(@as(i32, -2), meshguard_send(ctx, &buf, null, 0)); // len==0 with NULL data reaches state check cleanly
+    try std.testing.expectEqual(@as(i32, -1), meshguard_send_ex(ctx, &buf, &buf, 1, null));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_recv(ctx, null, 64, &len, &buf));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_recv(ctx, &buf, 64, null, &buf));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_recv(ctx, &buf, 64, &len, null));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_recv_delivery_status(ctx, null, &buf, &code));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_recv_delivery_status(ctx, &buf, null, &code));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_recv_delivery_status(ctx, &buf, &buf, null));
+    try std.testing.expectEqual(@as(u32, 0), meshguard_get_peers(ctx, null, 4));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_get_peer_info(ctx, null, &buf, 48));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_get_peer_info(ctx, &buf, null, 48));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_debug_info(ctx, null, 32));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_debug_info(null, &buf, 32));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_app_route_stats(ctx, null, 32));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_app_route_stats(null, &buf, 32));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_tunnel_open(ctx, null));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_tunnel_send(ctx, null, &buf, 1));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_tunnel_send(ctx, &buf, null, 1));
+    try std.testing.expectEqual(@as(i32, -2), meshguard_tunnel_send(ctx, &buf, null, 0));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_tunnel_recv(ctx, null, 64, &len, &buf));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_tunnel_recv(ctx, &buf, 64, null, &buf));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_tunnel_recv(ctx, &buf, 64, &len, null));
+    meshguard_tunnel_close(ctx, null);
+    try std.testing.expectEqual(@as(i32, -1), meshguard_set_enforce_trust(null, true));
+    try std.testing.expect(!meshguard_is_trust_enforced(null));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_add_authorized_key(ctx, null));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_add_trusted_org(ctx, null));
+    try std.testing.expectEqual(@as(i32, -1), meshguard_clear_trust(null));
+}
+
+test "P0-12: FFI trust enforcement admits authorized peers and trusted-org certs, rejects strangers" {
+    var seed = @as([32]u8, @splat(0x79));
+    const ctx = meshguard_init(&seed, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(ctx);
+
+    const allowed = try AppPacket.Identity.fromSeed(@as([32]u8, @splat(0x7A)));
+    const stranger = try AppPacket.Identity.fromSeed(@as([32]u8, @splat(0x7B)));
+    const org_member = try AppPacket.Identity.fromSeed(@as([32]u8, @splat(0x7C)));
+    const Org = lib.identity.Org;
+    const org = Org.generateOrgKeyPair();
+    const org_pub = org.public_key.toBytes();
+
+    try std.testing.expect(!meshguard_is_trust_enforced(ctx));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_set_enforce_trust(ctx, true));
+    try std.testing.expect(meshguard_is_trust_enforced(ctx));
+
+    // Invalid non-canonical Ed25519 key is rejected with -3.
+    var bad_key = @as([32]u8, @splat(0xFF));
+    bad_key[31] = 0x7F;
+    try std.testing.expectEqual(@as(i32, -3), meshguard_add_authorized_key(ctx, &bad_key));
+    try std.testing.expectEqual(@as(i32, -3), meshguard_add_trusted_org(ctx, &bad_key));
+
+    // Idempotent adds succeed.
+    try std.testing.expectEqual(@as(i32, 0), meshguard_add_authorized_key(ctx, &allowed.public_key));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_add_authorized_key(ctx, &allowed.public_key));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_add_trusted_org(ctx, &org_pub));
+    try std.testing.expectEqual(@as(i32, 0), meshguard_add_trusted_org(ctx, &org_pub));
+
+    const loopback = [_]u8{ 127, 0, 0, 1 };
+    const port = meshguard_get_bound_port(ctx);
+    try std.testing.expectEqual(@as(i32, 0), meshguard_join(ctx, &loopback, 9));
+    defer meshguard_leave(ctx);
+
+    var sender_sock = try Udp.UdpSocket.bindAddr(loopback, 0);
+    defer sender_sock.close();
+    var ping_buf: [700]u8 = undefined;
+
+    // 1. Stranger without cert or authorized key is rejected.
+    const s_len = try codec.encodePing(&ping_buf, .{
+        .sender_pubkey = stranger.public_key,
+        .seq = 1,
+        .gossip = &.{},
+    });
+    _ = try sender_sock.sendTo(ping_buf[0..s_len], loopback, port);
+    std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(150_000_000), .awake) catch {};
+    try std.testing.expectEqual(@as(u32, 0), meshguard_peer_count(ctx));
+
+    // 2. Authorized key peer is admitted.
+    const a_len = try codec.encodePing(&ping_buf, .{
+        .sender_pubkey = allowed.public_key,
+        .seq = 2,
+        .gossip = &.{},
+    });
+    _ = try sender_sock.sendTo(ping_buf[0..a_len], loopback, port);
+    for (0..40) |_| {
+        if (meshguard_peer_count(ctx) >= 1) break;
+        std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(50_000_000), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 1), meshguard_peer_count(ctx));
+
+    // 3. Peer presenting a valid cert from trusted org is admitted.
+    const now: i64 = @intCast(std.Io.Timestamp.now(zio(), .real).toSeconds());
+    const cert = try Org.issueCertificateV2(org, org_member.public_key, org_member.wg_public, "member", now + 3600);
+    var cert_wire: [messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
+    cert.serialize(&cert_wire);
+    const o_len = try codec.encodePing(&ping_buf, .{
+        .sender_pubkey = org_member.public_key,
+        .seq = 3,
+        .gossip = &.{},
+        .org_cert = cert_wire,
+        .has_org_cert = true,
+    });
+    _ = try sender_sock.sendTo(ping_buf[0..o_len], loopback, port);
+    for (0..40) |_| {
+        if (meshguard_peer_count(ctx) >= 2) break;
+        std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(50_000_000), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 2), meshguard_peer_count(ctx));
+
+    // 4. Clearing trust empties lists but keeps enforcement enabled (fail-closed) across leave/rejoin.
+    try std.testing.expectEqual(@as(i32, 0), meshguard_clear_trust(ctx));
+    try std.testing.expect(meshguard_is_trust_enforced(ctx));
+    meshguard_leave(ctx);
+    try std.testing.expectEqual(@as(i32, 0), meshguard_join(ctx, &loopback, 9));
+    _ = try sender_sock.sendTo(ping_buf[0..a_len], loopback, port);
+    std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(150_000_000), .awake) catch {};
+    try std.testing.expectEqual(@as(u32, 0), meshguard_peer_count(ctx));
+}
+
+test "P1-5: meshguard_tunnel_send clears needs_rekey atomically under exclusive lock" {
+    var seed_a = @as([32]u8, @splat(0x7D));
+    var seed_b = @as([32]u8, @splat(0x7E));
+    const alice = meshguard_init(&seed_a, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(alice);
+    const bob = meshguard_init(&seed_b, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(bob);
+
+    const loopback = [_]u8{ 127, 0, 0, 1 };
+    const bob_port = meshguard_get_bound_port(bob);
+    const alice_port = meshguard_get_bound_port(alice);
+
+    // Complete a direct Noise IK handshake between alice.wg_device and bob.wg_device.
+    const slot_a = try alice.wg_device.?.addPeerWithMeshIp(bob.ed25519_public, bob.x25519_public, loopback, bob_port, .{ 10, 99, 0, 2 });
+    _ = try bob.wg_device.?.addPeerWithMeshIp(alice.ed25519_public, alice.x25519_public, loopback, alice_port, .{ 10, 99, 0, 1 });
+    const init_msg = try alice.wg_device.?.initiateHandshake(slot_a);
+    const resp = try bob.wg_device.?.handleInitiation(&init_msg, loopback);
+    _ = try alice.wg_device.?.handleResponse(&resp.response);
+
+    // Mark active tunnel as needing rekey, send via meshguard_tunnel_send, and verify
+    // rekey clears needs_rekey atomically and initiates a new handshake.
+    alice.running.store(true, .release);
+    defer alice.running.store(false, .release);
+    @atomicStore(bool, &alice.wg_device.?.peers[slot_a].?.active_tunnel.?.needs_rekey, true, .release);
+    const payload = "rekey-trigger";
+    try std.testing.expectEqual(@as(i32, 0), meshguard_tunnel_send(alice, &bob.ed25519_public, payload, payload.len));
+    try std.testing.expect(!@atomicLoad(bool, &alice.wg_device.?.peers[slot_a].?.active_tunnel.?.needs_rekey, .acquire));
 }

@@ -109,6 +109,8 @@ How other hosts load the library:
 #include <unistd.h>
 
 int main(void) {
+    if (meshguard_abi_version() != MESHGUARD_ABI_VERSION) return 1;
+
     /* Load a persisted 32-byte seed instead of NULL to keep the identity. */
     meshguard_context *ctx = meshguard_init(NULL, 0);
     if (!ctx) return 1;
@@ -119,10 +121,10 @@ int main(void) {
     const char *relay_host = "relay.example.net:51821";
     if (meshguard_join_host(ctx, (const uint8_t *)relay_host) != 0) return 1;
 
-    uint8_t data[1024], sender[32];
+    uint8_t data[MESHGUARD_MAX_APP_PAYLOAD], sender[MESHGUARD_PUBKEY_SIZE];
     uint32_t len;
     for (int i = 0; i < 600; i++) {               /* poll for 30 seconds */
-        while (meshguard_recv(ctx, data, &len, sender) == 0)
+        while (meshguard_recv(ctx, data, sizeof(data), &len, sender) == 0)
             printf("message of %u bytes\n", len);
         usleep(50 * 1000);
     }
@@ -164,9 +166,10 @@ The model is the same on every platform:
   `meshguard_set_on_delivery_status`) run on the event-loop thread. Their
   pointers are valid only during the call. Return quickly, and never call
   `meshguard_leave`, `meshguard_destroy` or `meshguard_switch_relay` for the
-  same context from a callback. Message callbacks do not consume the receive
-  queue, so keep draining it. Runtimes that cannot run code synchronously on a
-  foreign thread should poll instead.
+  same context from a callback. Message callbacks fire independently of
+  `meshguard_recv` inbox fullness, so callback-only hosts do not need to drain
+  the poll queue. Runtimes that cannot run code synchronously on a foreign
+  thread should poll instead.
 - Several contexts can run in one process, for example one per relay.
 
 ## Linux and FreeBSD specifics
