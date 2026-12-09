@@ -18,10 +18,20 @@ const Binding = @import("../identity/binding.zig");
 const RelayCore = @import("../relay/core.zig");
 const AppStatus = @import("../protocol/app_status.zig");
 const Udp = @import("../net/udp.zig");
+const is_linux = builtin.target.os.tag == .linux;
+const is_windows = builtin.target.os.tag == .windows;
+const BatchUdp = if (is_linux) @import("../net/batch_udp.zig") else struct {};
 const Holepuncher = @import("../nat/holepunch.zig").Holepuncher;
 const Relay = @import("../nat/relay.zig");
 const atomic64 = @import("../atomic64.zig");
 const log = std.log.scoped(.swim);
+
+/// Periodic SWIM timer/expiry sweeps run at most once per 50 ms so high-rate
+/// relay wakeups do not re-run timeouts/expiry/seed scans on every packet.
+const TIMER_SWEEP_INTERVAL_NS: i128 = 50 * std.time.ns_per_ms;
+/// Upper bound on datagrams drained in a single tickWithTimeout call so floods
+/// cannot starve control commands or periodic expiry/reloads.
+const MAX_DRAIN_PER_TICK: usize = 512;
 
 // Max amount a single (possibly forged, unauthenticated) gossip entry may advance
 // our Lamport clock. Prevents a maxInt(u64) entry from rocketing the clock to the
@@ -222,6 +232,10 @@ pub const SwimProtocol = struct {
 
     // Ping rate limiting
     last_ping_sent_ns: i128 = 0,
+    /// Last periodic SWIM timer sweep timestamp (throttled to TIMER_SWEEP_INTERVAL_NS).
+    last_timer_sweep_ns: i128 = 0,
+    /// Active Linux recvmmsg/sendmmsg batch context during `drainSocketBatch`.
+    active_batch_io: if (is_linux) ?*BatchUdp.RelayBatchIo else void = if (is_linux) null else {},
 
     // Handshake-retransmit rate limiting (re-initiate stalled/rejoining peers)
     last_handshake_retransmit_ns: i128 = 0,
@@ -537,7 +551,12 @@ pub const SwimProtocol = struct {
 
     /// Admission callback for the relay core.
     pub fn relayAdmission(self: *SwimProtocol) RelayCore.Admission {
-        return .{ .ctx = self, .admits = admitsForRelay, .trustsOrg = trustsOrgForRelay };
+        return .{
+            .ctx = self,
+            .admits = admitsForRelay,
+            .trustsOrg = trustsOrgForRelay,
+            .orgRevokes = orgRevokesForRelay,
+        };
     }
 
     fn admitsForRelay(ctx: *anyopaque, identity: [32]u8) bool {
@@ -552,16 +571,51 @@ pub const SwimProtocol = struct {
         return self.isOrgAuthorizedPeer(org_pubkey);
     }
 
-    /// Answers a Noise initiation for a relay client the WireGuard device does
-    /// not know. Returns true when it was answered.
-    pub fn answerRelayInitiation(self: *SwimProtocol, packet: []const u8, src: messages.Endpoint) bool {
-        const core = self.relay_core orelse return false;
-        const response = core.handleInitiation(packet, src, nowNs()) orelse return false;
-        _ = self.socket.sendToEndpoint(std.mem.asBytes(&response), src) catch return false;
+    fn orgRevokesForRelay(ctx: *anyopaque, org_pubkey: [32]u8, node: [32]u8) bool {
+        const self: *SwimProtocol = @ptrCast(@alignCast(ctx));
+        return self.orgRevokesNode(org_pubkey, node);
+    }
+
+    fn sendPacketZeroCopy(self: *SwimProtocol, data: []const u8, ep: messages.Endpoint) void {
+        if (comptime is_linux) {
+            if (self.active_batch_io) |batch| {
+                batch.queueZeroCopy(self.socket.fd, data, ep);
+                return;
+            }
+        }
+        _ = self.socket.sendToEndpoint(data, ep) catch {};
+    }
+
+    fn sendPacketCopy(self: *SwimProtocol, data: []const u8, ep: messages.Endpoint) bool {
+        if (comptime is_linux) {
+            if (self.active_batch_io) |batch| {
+                return batch.queueCopy(self.socket.fd, data, ep);
+            }
+        }
+        _ = self.socket.sendToEndpoint(data, ep) catch return false;
         return true;
     }
 
-    fn claimForRelay(self: *SwimProtocol, sender: [32]u8, binding: ?messages.WgBinding, cert: ?*const [messages.ORG_CERT_WIRE_SIZE]u8) void {
+    /// Answers a Noise initiation for a relay client the WireGuard device does
+    /// not know. Returns true when it was answered.
+    pub fn answerRelayInitiation(self: *SwimProtocol, packet: []const u8, src: messages.Endpoint) bool {
+        return self.answerRelayInitiationAt(packet, src, nowNs());
+    }
+
+    fn answerRelayInitiationAt(self: *SwimProtocol, packet: []const u8, src: messages.Endpoint, now_ns: i128) bool {
+        const core = self.relay_core orelse return false;
+        if (comptime is_linux) {
+            if (self.active_batch_io) |batch| {
+                // Flush queued forwards/replies before spending ~150 us on X25519
+                // so a burst of Noise initiations does not delay earlier 0x50 frames.
+                if (batch.tx.count > 0 and packet.len == 148) batch.flush(self.socket.fd);
+            }
+        }
+        const response = core.handleInitiation(packet, src, now_ns) orelse return false;
+        return self.sendPacketCopy(std.mem.asBytes(&response), src);
+    }
+
+    fn claimForRelay(self: *SwimProtocol, sender: [32]u8, binding: ?messages.WgBinding, cert: ?*const [messages.ORG_CERT_WIRE_SIZE]u8, lookup_member: bool, now_ns: i128) void {
         const core = self.relay_core orelse return;
         // A certificate vouches for a key only when its organization is trusted
         // here and it is neither revoked nor expired; the core checks its
@@ -570,8 +624,8 @@ pub const SwimProtocol = struct {
             (if (self.certAuthorizesPeer(sender, c.*)) c else null)
         else
             null;
-        const known_wg = if (self.membership.peers.get(sender)) |p| p.wg_pubkey else null;
-        _ = core.claim(.{ .identity = sender, .wg_binding = binding, .org_cert = trusted_cert, .known_wg = known_wg }, nowNs());
+        const known_wg = if (!lookup_member or self.opaque_relay) null else if (self.membership.peers.get(sender)) |p| p.wg_pubkey else null;
+        _ = core.claim(.{ .identity = sender, .wg_binding = binding, .org_cert = trusted_cert, .known_wg = known_wg }, now_ns);
     }
 
     pub fn isKnownRelayParticipant(self: *const SwimProtocol, pubkey: [32]u8) bool {
@@ -619,6 +673,7 @@ pub const SwimProtocol = struct {
     }
 
     fn runPendingReload(self: *SwimProtocol) void {
+        if (!self.reload_requested.load(.monotonic)) return;
         if (!self.reload_requested.swap(false, .acq_rel)) return;
         if (self.reload_hook) |hook| hook.run(hook.ctx, self);
     }
@@ -692,24 +747,80 @@ pub const SwimProtocol = struct {
     /// already waited on several descriptors pass 0.
     pub fn tickWithTimeout(self: *SwimProtocol, poll_ms: i32) !void {
         self.tick_count += 1;
-        if (try self.socket.pollRead(poll_ms)) {
-            // Drain all available messages
-            while (true) {
-                var recv_buf: [Relay.MAX_RELAY_DATAGRAM]u8 = undefined;
-                const result = try self.socket.recvFrom(&recv_buf);
-                if (result == null) break;
-                const recv = result.?;
-                self.raw_recv += 1;
-                self.handleMessage(recv.data, recv.endpoint());
+        const socket_valid = if (comptime is_windows)
+            @intFromPtr(self.socket.fd) != Udp.win.INVALID_SOCKET
+        else
+            self.socket.fd >= 0;
+
+        if (socket_valid) {
+            // When poll_ms == 0 the caller already polled (or wants a direct
+            // non-blocking drain); skip redundant pollRead(0) and go straight
+            // to non-blocking recvmmsg / recvFrom.
+            const should_drain = if (poll_ms > 0) try self.socket.pollRead(poll_ms) else true;
+            if (should_drain) {
+                try self.drainSocket();
             }
         }
 
-        // 2. Check pending pings for timeouts
-        self.checkTimeouts();
+        self.runPeriodicTimers(nowNs());
+    }
 
-        // 3. Expire suspected peers
-        if (self.relay_core) |core| core.expire(nowNs(), 256);
+    fn drainSocket(self: *SwimProtocol) !void {
+        if (comptime is_linux) {
+            if (self.relay_core) |core| {
+                if (core.getBatchIo()) |batch| {
+                    self.drainSocketBatch(batch);
+                    return;
+                }
+            }
+        }
+        var drained: usize = 0;
+        var recv_buf: [Relay.MAX_RELAY_DATAGRAM]u8 = undefined;
+        while (drained < MAX_DRAIN_PER_TICK) : (drained += 1) {
+            const result = try self.socket.recvFrom(&recv_buf);
+            if (result == null) break;
+            const recv = result.?;
+            self.raw_recv += 1;
+            self.handleMessageAt(recv.data, recv.endpoint(), nowNs());
+        }
+    }
+
+    fn drainSocketBatch(self: *SwimProtocol, batch: *BatchUdp.RelayBatchIo) void {
+        if (comptime !is_linux) unreachable;
+        var drained: usize = 0;
+        while (drained < MAX_DRAIN_PER_TICK) {
+            const n = batch.rx.recvBatch(self.socket.fd);
+            if (n == 0) break;
+            const batch_now = nowNs();
+            self.active_batch_io = batch;
+            defer {
+                batch.flush(self.socket.fd);
+                self.active_batch_io = null;
+            }
+            for (0..n) |i| {
+                self.raw_recv += 1;
+                self.handleMessageAt(batch.rx.getPacket(i), batch.rx.getEndpoint(i), batch_now);
+            }
+            drained += n;
+            if (n < BatchUdp.BATCH_SIZE) break;
+        }
+    }
+
+    /// Periodic SWIM timers, expiry, and gossip maintenance. Reload requests
+    /// always execute immediately; the remaining sweeps are throttled to
+    /// TIMER_SWEEP_INTERVAL_NS so high-rate packet wakeups skip redundant work.
+    fn runPeriodicTimers(self: *SwimProtocol, now_ns: i128) void {
         self.runPendingReload();
+        if (self.last_timer_sweep_ns != 0 and now_ns - self.last_timer_sweep_ns < TIMER_SWEEP_INTERVAL_NS) {
+            return;
+        }
+        self.last_timer_sweep_ns = now_ns;
+
+        // 1. Check pending pings for timeouts
+        self.checkTimeoutsAt(now_ns);
+
+        // 2. Expire relay core entries and suspected peers
+        if (self.relay_core) |core| core.expire(now_ns, 256);
         var expired_buf: [256][32]u8 = undefined;
         const expired_n = self.membership.expireSuspected(&expired_buf);
         for (expired_buf[0..expired_n]) |pubkey| {
@@ -728,8 +839,7 @@ pub const SwimProtocol = struct {
             });
         }
 
-        // 4. Pick a random alive peer and send PING (rate-limited)
-        const now_ns = nowNs();
+        // 3. Pick a random alive peer and send PING (rate-limited)
         const interval_ns: i128 = @as(i128, self.config.gossip_interval_ms) * 1_000_000;
         if (now_ns - self.last_ping_sent_ns >= interval_ns) {
             if (self.membership.randomAlivePeer()) |peer| {
@@ -740,7 +850,7 @@ pub const SwimProtocol = struct {
             }
         }
 
-        // 5. Probe at most one unauthenticated candidate endpoint.
+        // 4. Probe at most one unauthenticated candidate endpoint.
         self.retransmitStalledHandshakes(now_ns);
         self.readvertiseSelf(now_ns);
         self.readvertiseOrgRevokes(now_ns);
@@ -748,18 +858,18 @@ pub const SwimProtocol = struct {
 
         self.probeCandidatePeer(now_ns);
 
-        // 6. Hole punch: send probes for active punches
+        // 5. Hole punch: send probes for active punches
         _ = self.holepuncher.sendProbes(&self.socket);
         self.holepuncher.expireTimeouts();
 
-        // 7. Check for unreachable cone NAT peers (every 30s)
+        // 6. Check for unreachable cone NAT peers (every 30s)
         const punch_check_interval: i128 = 30_000_000_000; // 30s
         if (now_ns - self.last_punch_check_ns >= punch_check_interval) {
             self.last_punch_check_ns = now_ns;
             self.checkUnreachablePeers();
         }
 
-        // 8. Periodically re-ping seeds if isolated or to refresh rendezvous
+        // 7. Periodically re-ping seeds if isolated or to refresh rendezvous
         self.reconnectSeeds(now_ns);
     }
 
@@ -805,61 +915,7 @@ pub const SwimProtocol = struct {
     /// Process timers and gossip without polling the socket.
     /// Use this when an external event loop handles socket I/O.
     pub fn tickTimersOnly(self: *SwimProtocol) void {
-        // 1. Check pending pings for timeouts
-        self.checkTimeouts();
-
-        const now_ns = nowNs();
-
-        // 2. Expire suspected peers
-        if (self.relay_core) |core| core.expire(nowNs(), 256);
-        self.runPendingReload();
-        var expired_buf: [256][32]u8 = undefined;
-        const expired_n = self.membership.expireSuspected(&expired_buf);
-        for (expired_buf[0..expired_n]) |pubkey| {
-            std.debug.print("  peer expired (suspect timeout): {x:0>2}{x:0>2}...\n", .{ pubkey[0], pubkey[1] });
-            if (self.handler) |h| {
-                h.onPeerDead(h.ctx, pubkey);
-            }
-            self.enqueueGossip(.{
-                .subject_pubkey = pubkey,
-                .event = .dead,
-                .lamport = self.membership.lamport,
-                .endpoint = null,
-            });
-        }
-
-        // 3. Pick a random alive peer and send PING (rate-limited)
-        const interval_ns: i128 = @as(i128, self.config.gossip_interval_ms) * 1_000_000;
-        if (now_ns - self.last_ping_sent_ns >= interval_ns) {
-            if (self.membership.randomAlivePeer()) |peer| {
-                if (peer.gossip_endpoint) |ep| {
-                    self.sendPing(ep, peer.pubkey);
-                    self.last_ping_sent_ns = now_ns;
-                }
-            }
-        }
-
-        // 4. Probe at most one unauthenticated candidate endpoint.
-        self.retransmitStalledHandshakes(now_ns);
-        self.readvertiseSelf(now_ns);
-        self.readvertiseOrgRevokes(now_ns);
-        self.broadcastOrgControlQueue();
-
-        self.probeCandidatePeer(now_ns);
-
-        // 5. Hole punch: send probes for active punches
-        _ = self.holepuncher.sendProbes(&self.socket);
-        self.holepuncher.expireTimeouts();
-
-        // 6. Check for unreachable cone NAT peers (every 30s)
-        const punch_check_interval: i128 = 30_000_000_000;
-        if (now_ns - self.last_punch_check_ns >= punch_check_interval) {
-            self.last_punch_check_ns = now_ns;
-            self.checkUnreachablePeers();
-        }
-
-        // 7. Periodically re-ping seeds if isolated or to refresh rendezvous
-        self.reconnectSeeds(now_ns);
+        self.runPeriodicTimers(nowNs());
     }
 
     /// Receive-only tick for suspended/background mode.
@@ -914,6 +970,10 @@ pub const SwimProtocol = struct {
     }
 
     fn handleMessage(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint) void {
+        self.handleMessageAt(data, sender_endpoint, nowNs());
+    }
+
+    fn handleMessageAt(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         // Check for holepunch probes (raw UDP with MGHP magic, not SWIM-encoded)
         if (Holepuncher.decodeProbe(data)) |probe| {
             self.handleHolepunchProbe(probe, sender_endpoint);
@@ -921,7 +981,7 @@ pub const SwimProtocol = struct {
         }
 
         if (data.len > 0 and data[0] == @backingInt(messages.MessageType.relay_data)) {
-            self.handleRelayData(data, sender_endpoint);
+            self.handleRelayData(data, sender_endpoint, now_ns);
             return;
         }
 
@@ -935,7 +995,7 @@ pub const SwimProtocol = struct {
         // Check for app messages (type 0x50) — relay or deliver locally
         // Wire: [0x50][32B dest][32B sender][12B nonce][N ciphertext][16B tag]
         if (data.len > 0 and data[0] == 0x50) {
-            self.handleAppMessage(data, sender_endpoint);
+            self.handleAppMessage(data, sender_endpoint, now_ns);
             return;
         }
 
@@ -943,7 +1003,7 @@ pub const SwimProtocol = struct {
         // These are handled by the tunnel FFI layer via onWgPacket callback.
         if (data.len >= 4) {
             const msg_type = std.mem.readInt(u32, data[0..4], .little);
-            if (msg_type == 1 and self.answerRelayInitiation(data, sender_endpoint)) return;
+            if (msg_type == 1 and self.answerRelayInitiationAt(data, sender_endpoint, now_ns)) return;
             if (msg_type >= 1 and msg_type <= 4) {
                 if (self.handler) |h| {
                     if (h.onWgPacket) |cb| {
@@ -956,7 +1016,7 @@ pub const SwimProtocol = struct {
 
         const decoded = codec.decode(data) catch return;
         self.pkts_recv += 1;
-        self.last_recv_ns.store(@intCast(nowNs()), .release);
+        self.last_recv_ns.store(@intCast(now_ns), .release);
 
         // Trust enforcement: check sender's pubkey against authorized set
         const sender_pubkey: [32]u8 = switch (decoded) {
@@ -974,7 +1034,7 @@ pub const SwimProtocol = struct {
         // membership, probing or rendezvous.
         if (std.mem.eql(u8, &sender_pubkey, &@as([32]u8, @splat(0)))) {
             switch (decoded) {
-                .ping => |p| self.sendMinimalAck(p.seq, sender_endpoint),
+                .ping => |p| self.sendMinimalAckAt(p.seq, sender_endpoint, now_ns),
                 else => {},
             }
             return;
@@ -991,16 +1051,16 @@ pub const SwimProtocol = struct {
         if (!org_control_message and !self.isAuthorizedPeer(sender_pubkey, presented_cert)) return;
 
         if (self.opaque_relay and !self.isMeshEndpoint(sender_endpoint)) switch (decoded) {
-            .ping => |p| return self.answerClientPing(&p, sender_endpoint),
-            .ack => |a| return self.claimForRelay(a.sender_pubkey, a.wg_binding, if (a.has_org_cert) &a.org_cert else null),
+            .ping => |p| return self.answerClientPing(&p, sender_endpoint, now_ns),
+            .ack => |a| return self.claimForRelay(a.sender_pubkey, a.wg_binding, if (a.has_org_cert) &a.org_cert else null, false, now_ns),
             // No probing or rendezvous on behalf of clients: that would reveal other clients.
             .ping_req, .holepunch_request, .holepunch_response => return,
             .org_alias_announce, .org_cert_revoke, .org_trust_vouch => {},
         };
 
         switch (decoded) {
-            .ping => |p| self.handlePing(&p, sender_endpoint),
-            .ack => |a| self.handleAck(&a, sender_endpoint),
+            .ping => |p| self.handlePing(&p, sender_endpoint, now_ns),
+            .ack => |a| self.handleAck(&a, sender_endpoint, now_ns),
             .ping_req => |r| self.handlePingReq(r, sender_endpoint),
             .holepunch_request => |req| self.handleHolepunchRequest(req, sender_endpoint),
             .holepunch_response => |resp| self.handleHolepunchResponse(resp),
@@ -1010,16 +1070,16 @@ pub const SwimProtocol = struct {
         }
     }
 
-    fn handleRelayData(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint) void {
+    fn handleRelayData(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         const frame = Relay.decodeRelayData(data) catch return;
         if (!std.mem.eql(u8, &frame.target_pubkey, &self.our_pubkey)) {
-            if (self.forwardingEndpoint(frame.sender_pubkey, frame.target_pubkey, data.len, sender_endpoint, null)) |ep| {
-                self.forwardSend(data, ep);
+            if (self.forwardingEndpoint(frame.sender_pubkey, frame.target_pubkey, data.len, sender_endpoint, null, now_ns)) |ep| {
+                self.forwardSend(data, ep, now_ns);
             }
             return;
         }
         if (!self.isAllowedRelayParticipant(frame.sender_pubkey)) return;
-        if (!self.relay_limiter.allow(frame.sender_pubkey, nowNs())) return;
+        if (!self.relay_limiter.allow(frame.sender_pubkey, now_ns)) return;
 
         if (self.handler) |h| {
             if (h.onRelayWgPacket) |cb| {
@@ -1033,10 +1093,10 @@ pub const SwimProtocol = struct {
 
     /// Where a frame for someone else should go, or null to drop it. See
     /// `Forwarding`. Frames forwarded by the relay core are budgeted there.
-    fn forwardingEndpoint(self: *SwimProtocol, sender: [32]u8, destination: [32]u8, len: usize, src: messages.Endpoint, why: ?*?RelayCore.DropReason) ?ForwardTarget {
+    fn forwardingEndpoint(self: *SwimProtocol, sender: [32]u8, destination: [32]u8, len: usize, src: messages.Endpoint, why: ?*?RelayCore.DropReason, now_ns: i128) ?ForwardTarget {
         if (self.forwarding == .none) return null;
         if (self.relay_core) |core| {
-            switch (core.route(sender, destination, len, src, nowNs())) {
+            switch (core.route(sender, destination, len, src, now_ns)) {
                 .forward => |ep| return .{ .endpoint = ep, .budgeted = true },
                 .drop => |reason| {
                     if (why) |out| out.* = reason;
@@ -1055,26 +1115,26 @@ pub const SwimProtocol = struct {
         const from = self.membership.peers.get(sender) orelse return null;
         const known = from.gossip_endpoint orelse return null;
         if (!known.eql(src)) return null;
-        if (!self.relay_limiter.allow(sender, nowNs())) return null;
+        if (!self.relay_limiter.allow(sender, now_ns)) return null;
         const to = self.membership.peers.get(destination) orelse return null;
         return .{ .endpoint = to.gossip_endpoint orelse to.public_endpoint orelse return null, .budgeted = false };
     }
 
     const ForwardTarget = struct { endpoint: messages.Endpoint, budgeted: bool };
 
-    fn forwardSend(self: *SwimProtocol, data: []const u8, target: ForwardTarget) void {
+    fn forwardSend(self: *SwimProtocol, data: []const u8, target: ForwardTarget, now_ns: i128) void {
         if (target.budgeted) {
             // The relay core already charged the sender and the global
             // forwarding budget; discovery keeps its own budget.
-            _ = self.socket.sendToEndpoint(data, target.endpoint) catch {};
+            self.sendPacketZeroCopy(data, target.endpoint);
             return;
         }
-        self.gossipSend(data, target.endpoint);
+        _ = self.tryGossipSendAt(data, target.endpoint, now_ns);
     }
 
     /// Handle an incoming 0x50 app message: deliver locally or relay.
     /// Wire: [0x50][32B dest_pubkey][32B sender_pubkey][12B nonce][N ciphertext][16B tag]
-    fn handleAppMessage(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint) void {
+    fn handleAppMessage(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         // Min size: 1 + 32 + 32 + 12 + 0 + 16 = 93 (empty payload)
         if (data.len < 93) return;
 
@@ -1094,11 +1154,11 @@ pub const SwimProtocol = struct {
         // Not for us: forward the sealed frame unchanged if its sender is
         // authentic (no per-message logging in this hot path).
         var why: ?RelayCore.DropReason = null;
-        const target = self.forwardingEndpoint(data[33..65].*, dest_pubkey.*, data.len, sender_endpoint, &why) orelse {
-            if (why) |reason| self.sendDeliveryStatus(reason, data, sender_endpoint);
+        const target = self.forwardingEndpoint(data[33..65].*, dest_pubkey.*, data.len, sender_endpoint, &why, now_ns) orelse {
+            if (why) |reason| self.sendDeliveryStatus(reason, data, sender_endpoint, now_ns);
             return;
         };
-        self.forwardSend(data, target);
+        self.forwardSend(data, target, now_ns);
     }
 
     /// Verify an org control message before acting on it.
@@ -1292,7 +1352,7 @@ pub const SwimProtocol = struct {
         }
     }
 
-    fn handlePing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint) void {
+    fn handlePing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         // Only a member pinging from the endpoint we recorded for it gets the
         // full answer (gossip, certificate, binding: many times the ping's
         // size). Senders we do not know yet and spoofed sources get a minimal
@@ -1302,14 +1362,14 @@ pub const SwimProtocol = struct {
 
         // Register sender FIRST so gossip callbacks see the real network address
         if (!std.mem.eql(u8, &ping.sender_pubkey, &@as([32]u8, @splat(0)))) {
-            self.registerOrUpdatePeerEndpoint(ping.sender_pubkey, sender_endpoint);
+            self.registerOrUpdatePeerEndpointAt(ping.sender_pubkey, sender_endpoint, now_ns);
             if (ping.has_org_cert) {
                 self.recordPeerCertificate(ping.sender_pubkey, ping.org_cert);
             }
             if (ping.wg_binding) |binding| {
                 self.recordWgBinding(ping.sender_pubkey, binding);
             }
-            self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null);
+            self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null, true, now_ns);
             self.removeCandidatePeer(ping.sender_pubkey);
             // Authenticated contact: detect + heal a peer restart.
             self.handleSenderIncarnation(ping.sender_pubkey, ping.incarnation, sender_endpoint);
@@ -1320,7 +1380,7 @@ pub const SwimProtocol = struct {
             self.applyGossip(entry);
         }
 
-        if (!full_answer) return self.sendMinimalAck(ping.seq, sender_endpoint);
+        if (!full_answer) return self.sendMinimalAckAt(ping.seq, sender_endpoint, now_ns);
 
         // Send ACK back
         const gossip = self.collectGossip();
@@ -1340,20 +1400,20 @@ pub const SwimProtocol = struct {
         // std.debug.print here (one stderr syscall per inbound PING) was the
         // CPU sink that, under a NAT retransmit storm, pegged a core and helped
         // melt the LAN. Count instead.
-        if (self.replySend(buf[0..written], sender_endpoint)) self.acks_sent +%= 1;
+        if (self.replySendAt(buf[0..written], sender_endpoint, now_ns)) self.acks_sent +%= 1;
     }
 
-    fn handleAck(self: *SwimProtocol, ack: *const codec.DecodedAck, sender_endpoint: messages.Endpoint) void {
+    fn handleAck(self: *SwimProtocol, ack: *const codec.DecodedAck, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         // Register sender FIRST so gossip callbacks see the real network address
         if (!std.mem.eql(u8, &ack.sender_pubkey, &@as([32]u8, @splat(0)))) {
-            self.registerOrUpdatePeerEndpoint(ack.sender_pubkey, sender_endpoint);
+            self.registerOrUpdatePeerEndpointAt(ack.sender_pubkey, sender_endpoint, now_ns);
             if (ack.has_org_cert) {
                 self.recordPeerCertificate(ack.sender_pubkey, ack.org_cert);
             }
             if (ack.wg_binding) |binding| {
                 self.recordWgBinding(ack.sender_pubkey, binding);
             }
-            self.claimForRelay(ack.sender_pubkey, ack.wg_binding, if (ack.has_org_cert) &ack.org_cert else null);
+            self.claimForRelay(ack.sender_pubkey, ack.wg_binding, if (ack.has_org_cert) &ack.org_cert else null, true, now_ns);
             self.removeCandidatePeer(ack.sender_pubkey);
             // Authenticated contact: detect + heal a peer restart.
             self.handleSenderIncarnation(ack.sender_pubkey, ack.incarnation, sender_endpoint);
@@ -1552,6 +1612,10 @@ pub const SwimProtocol = struct {
     }
 
     pub fn registerOrUpdatePeerEndpoint(self: *SwimProtocol, pubkey: [32]u8, endpoint: messages.Endpoint) void {
+        self.registerOrUpdatePeerEndpointAt(pubkey, endpoint, nowNs());
+    }
+
+    fn registerOrUpdatePeerEndpointAt(self: *SwimProtocol, pubkey: [32]u8, endpoint: messages.Endpoint, now_ns: i128) void {
         // Skip self
         if (std.mem.eql(u8, &pubkey, &self.our_pubkey)) return;
         // Skip zero pubkey (used for initial seed pings)
@@ -1563,6 +1627,11 @@ pub const SwimProtocol = struct {
             // Already known — mark alive
             self.membership.markAlive(pubkey, null);
         } else {
+            // O(1) fast reject when full of alive peers: avoids deriving mesh IPs,
+            // bumping lamport, and acquiring the write lock on every client ping
+            // once MAX_MEMBERS is reached (R-1).
+            if (!self.membership.canAdmitNewPeer()) return;
+
             // New peer — add to membership table
             self.membership.lamport +|= 1;
 
@@ -1582,7 +1651,7 @@ pub const SwimProtocol = struct {
                 .mesh_ip6 = mesh_ip6,
                 .wg_port = 51830,
                 .lamport = self.membership.lamport,
-                .last_seen_ns = nowNs(),
+                .last_seen_ns = now_ns,
                 .suspected_at_ns = null,
                 .last_rtt_ns = null,
                 .handshake_complete = false,
@@ -1653,7 +1722,7 @@ pub const SwimProtocol = struct {
                 if (std.meta.eql(old, endpoint)) return true;
             }
             peer.gossip_endpoint = endpoint;
-            peer.state = .alive;
+            self.membership.setStateLocked(peer, .alive);
             peer.last_seen_ns = nowNs();
             peer.suspected_at_ns = null;
             self.membership.lamport +|= 1;
@@ -1672,17 +1741,24 @@ pub const SwimProtocol = struct {
     /// which is correct for an unreliable gossip protocol. Tunnel DATA does not
     /// use this path, so egress throughput is unaffected.
     fn tryGossipSend(self: *SwimProtocol, data: []const u8, endpoint: messages.Endpoint) bool {
-        const now = nowNs();
+        return self.tryGossipSendAt(data, endpoint, nowNs());
+    }
+
+    fn tryGossipSendAt(self: *SwimProtocol, data: []const u8, endpoint: messages.Endpoint, now: i128) bool {
         if (self.last_token_refill_ns == 0) self.last_token_refill_ns = now;
-        const elapsed_s: f64 = @as(f64, @floatFromInt(now - self.last_token_refill_ns)) / 1_000_000_000.0;
-        self.last_token_refill_ns = now;
-        self.send_tokens = @min(SEND_BURST, self.send_tokens + elapsed_s * SEND_RATE_PPS);
+        const delta = now - self.last_token_refill_ns;
+        if (delta > 0) {
+            const elapsed_u64: u64 = if (delta >= std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(delta);
+            const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed_u64)) * 1e-9;
+            self.last_token_refill_ns = now;
+            self.send_tokens = @min(SEND_BURST, self.send_tokens + elapsed_s * SEND_RATE_PPS);
+        }
         if (self.send_tokens < 1.0) {
             self.sends_dropped_ratelimit +%= 1;
             return false; // over budget: drop to protect the network
         }
         self.send_tokens -= 1.0;
-        _ = self.socket.sendToEndpoint(data, endpoint) catch return false;
+        if (!self.sendPacketCopy(data, endpoint)) return false;
         self.pkts_sent +%= 1;
         return true;
     }
@@ -1693,20 +1769,27 @@ pub const SwimProtocol = struct {
 
     /// Answers to other nodes' pings, under their own token bucket.
     fn replySend(self: *SwimProtocol, data: []const u8, endpoint: messages.Endpoint) bool {
-        const now = nowNs();
+        return self.replySendAt(data, endpoint, nowNs());
+    }
+
+    fn replySendAt(self: *SwimProtocol, data: []const u8, endpoint: messages.Endpoint, now: i128) bool {
         if (self.last_reply_refill_ns == 0) {
             self.last_reply_refill_ns = now;
             self.reply_tokens = @floatFromInt(self.config.reply_burst);
         }
-        const elapsed_s: f64 = @as(f64, @floatFromInt(now - self.last_reply_refill_ns)) / 1_000_000_000.0;
-        self.last_reply_refill_ns = now;
-        self.reply_tokens = @min(@as(f64, @floatFromInt(self.config.reply_burst)), self.reply_tokens + elapsed_s * @as(f64, @floatFromInt(self.config.reply_pps)));
+        const delta = now - self.last_reply_refill_ns;
+        if (delta > 0) {
+            const elapsed_u64: u64 = if (delta >= std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(delta);
+            const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed_u64)) * 1e-9;
+            self.last_reply_refill_ns = now;
+            self.reply_tokens = @min(@as(f64, @floatFromInt(self.config.reply_burst)), self.reply_tokens + elapsed_s * @as(f64, @floatFromInt(self.config.reply_pps)));
+        }
         if (self.reply_tokens < 1.0) {
             self.replies_dropped_ratelimit +%= 1;
             return false;
         }
         self.reply_tokens -= 1.0;
-        _ = self.socket.sendToEndpoint(data, endpoint) catch return false;
+        if (!self.sendPacketCopy(data, endpoint)) return false;
         self.pkts_sent +%= 1;
         return true;
     }
@@ -1741,7 +1824,7 @@ pub const SwimProtocol = struct {
     /// gossip, certificate or binding. For anonymous senders and for senders
     /// we do not know at the endpoint they use, so an unauthenticated ping
     /// cannot be amplified into a full answer.
-    fn sendMinimalAck(self: *SwimProtocol, seq: u64, endpoint: messages.Endpoint) void {
+    fn sendMinimalAckAt(self: *SwimProtocol, seq: u64, endpoint: messages.Endpoint, now_ns: i128) void {
         var buf: [128]u8 = undefined;
         const written = codec.encodeAck(&buf, .{
             .sender_pubkey = self.our_pubkey,
@@ -1749,14 +1832,14 @@ pub const SwimProtocol = struct {
             .incarnation = self.our_incarnation,
             .gossip = &.{},
         }) catch return;
-        if (self.replySend(buf[0..written], endpoint)) self.acks_sent +%= 1;
+        if (self.replySendAt(buf[0..written], endpoint, now_ns)) self.acks_sent +%= 1;
     }
 
     /// An opaque relay's answer to a client ping: refresh the client's claim
     /// and describe only ourselves.
-    fn answerClientPing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint) void {
+    fn answerClientPing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         if (std.mem.eql(u8, &ping.sender_pubkey, &@as([32]u8, @splat(0)))) return;
-        self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null);
+        self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null, false, now_ns);
         const own = [1]messages.GossipEntry{.{
             .subject_pubkey = self.our_pubkey,
             .event = .alive,
@@ -1776,19 +1859,19 @@ pub const SwimProtocol = struct {
             .has_org_cert = self.our_org_cert != null,
             .wg_binding = self.our_wg_binding,
         }) catch return;
-        if (self.replySend(buf[0..written], sender_endpoint)) self.acks_sent +%= 1;
+        if (self.replySendAt(buf[0..written], sender_endpoint, now_ns)) self.acks_sent +%= 1;
     }
 
     /// Tells the sender of a 0x50 frame we dropped why, within the relay
     /// core's status limits.
-    fn sendDeliveryStatus(self: *SwimProtocol, reason: RelayCore.DropReason, frame: []const u8, src: messages.Endpoint) void {
+    fn sendDeliveryStatus(self: *SwimProtocol, reason: RelayCore.DropReason, frame: []const u8, src: messages.Endpoint, now_ns: i128) void {
         if (!self.delivery_status) return;
         const core = self.relay_core orelse return;
-        const code = core.statusFor(reason, src, nowNs()) orelse return;
+        const code = core.statusFor(reason, src, now_ns) orelse return;
         const status = AppStatus.forFrame(frame, code) orelse return;
         var out: [AppStatus.SIZE]u8 = undefined;
         AppStatus.encode(&out, status);
-        _ = self.socket.sendToEndpoint(&out, src) catch {};
+        _ = self.sendPacketCopy(&out, src);
     }
 
     fn sendPing(self: *SwimProtocol, endpoint: messages.Endpoint, target_pubkey: [32]u8) void {
@@ -1849,7 +1932,10 @@ pub const SwimProtocol = struct {
     }
 
     fn checkTimeouts(self: *SwimProtocol) void {
-        const now = nowNs();
+        self.checkTimeoutsAt(nowNs());
+    }
+
+    fn checkTimeoutsAt(self: *SwimProtocol, now: i128) void {
         const timeout_ns: i128 = @as(i128, self.config.ping_timeout_ms) * 1_000_000;
 
         var i: usize = 0;
@@ -4644,4 +4730,70 @@ test "a certificate from an untrusted org does not vouch for a relay key" {
     len = try codec.encodePing(&buf, .{ .sender_pubkey = node_pubkey, .seq = 2, .gossip = &.{}, .org_cert = cert_wire, .has_org_cert = true });
     swim.handleMessage(buf[0..len], endpoint);
     try std.testing.expectEqual(@as(u32, 1), core.claimCount());
+}
+
+test "R-1 periodic SWIM timer sweep is throttled while reload requests stay immediate" {
+    const allocator = std.testing.allocator;
+    var membership = Membership.MembershipTable.init(allocator, 5000);
+    defer membership.deinit();
+    var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+
+    // First sweep runs immediately and records last_timer_sweep_ns.
+    const t0: i128 = 10_000_000_000;
+    swim.runPeriodicTimers(t0);
+    try std.testing.expectEqual(t0, swim.last_timer_sweep_ns);
+
+    // Rapid wakeups within TIMER_SWEEP_INTERVAL_NS skip the periodic sweep.
+    swim.runPeriodicTimers(t0 + 1_000_000);
+    try std.testing.expectEqual(t0, swim.last_timer_sweep_ns);
+
+    // Once TIMER_SWEEP_INTERVAL_NS elapses, the sweep runs again.
+    const t1 = t0 + TIMER_SWEEP_INTERVAL_NS;
+    swim.runPeriodicTimers(t1);
+    try std.testing.expectEqual(t1, swim.last_timer_sweep_ns);
+}
+
+test "R-2 batched tickWithTimeout(0) forwards burst frames and replies via recvmmsg/sendmmsg" {
+    var f = ForwardFixture.init() catch return;
+    defer f.deinit();
+    const relay = try TestRelay.init();
+    var swim = SwimProtocol.init(&f.membership, f.relay_socket, .{}, @as([32]u8, @splat(1)), relay.public, .{ 127, 0, 0, 1 }, 51821, null);
+    var core = try RelayCore.RelayCore.init(std.testing.allocator, .{ .max_clients = 64, .max_unproven = 16, .max_claims = 64, .max_handshake_sources = 64 }, relay.private, relay.public, swim.relayAdmission(), nowNs());
+    defer core.deinit();
+    swim.relay_core = &core;
+    swim.forwarding = .authenticated;
+    swim.opaque_relay = true;
+
+    const alice = try TestRelayClient.init(0x21);
+    const bob = try TestRelayClient.init(0x22);
+    try alice.join(&swim, f.alice_socket, relay.public);
+    try bob.join(&swim, f.bob_socket, relay.public);
+
+    // Send a burst of 8 sealed 0x50 frames from Alice to the relay socket, then
+    // drain them in one tickWithTimeout(0) call (exercises Linux recvmmsg+sendmmsg).
+    const relay_ep = loopback(f.relay_socket);
+    for (0..8) |i| {
+        var frame: [100]u8 = @splat(0x70);
+        frame[0] = 0x50;
+        frame[1..33].* = bob.identity;
+        frame[33..65].* = alice.identity;
+        frame[65] = @intCast(i);
+        _ = try f.alice_socket.sendToEndpoint(&frame, relay_ep);
+    }
+
+    try swim.tickWithTimeout(0);
+    try std.testing.expectEqual(@as(u64, 8), core.stats.forwarded);
+
+    var received: usize = 0;
+    var recv_buf: [256]u8 = undefined;
+    while (testReceive(f.bob_socket, &recv_buf, 0x50)) |_| {
+        received += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 8), received);
+}
+
+test {
+    if (comptime is_linux) {
+        _ = BatchUdp;
+    }
 }

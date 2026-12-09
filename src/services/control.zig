@@ -291,6 +291,14 @@ pub fn appendJsonEscaped(buf: []u8, pos: *usize, str: []const u8) bool {
     return true;
 }
 
+fn decodeBase64Exact(comptime N: usize, decoder: std.base64.Base64Decoder, src: []const u8) ?[N]u8 {
+    const decoded_len = decoder.calcSizeForSlice(src) catch return null;
+    if (decoded_len != N) return null;
+    var out: [N]u8 = undefined;
+    decoder.decode(&out, src) catch return null;
+    return out;
+}
+
 pub fn parsePubkey(input: []const u8) ?[32]u8 {
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
     if (trimmed.len == 64) {
@@ -299,16 +307,9 @@ pub fn parsePubkey(input: []const u8) ?[32]u8 {
         return out;
     }
     if (trimmed.len == 43 or trimmed.len == 44) {
-        var out: [32]u8 = undefined;
-        if (std.base64.standard.Decoder.decode(&out, trimmed)) |_| {
-            return out;
-        } else |_| {}
-        if (std.base64.url_safe_no_pad.Decoder.decode(&out, trimmed)) |_| {
-            return out;
-        } else |_| {}
-        if (std.base64.url_safe.Decoder.decode(&out, trimmed)) |_| {
-            return out;
-        } else |_| {}
+        if (decodeBase64Exact(32, std.base64.standard.Decoder, trimmed)) |out| return out;
+        if (decodeBase64Exact(32, std.base64.url_safe_no_pad.Decoder, trimmed)) |out| return out;
+        if (decodeBase64Exact(32, std.base64.url_safe.Decoder, trimmed)) |out| return out;
     }
     return null;
 }
@@ -549,6 +550,13 @@ pub const ControlSocket = struct {
     /// Listener I/O buffers, allocated by listen() and freed by deinit().
     command_buf: ?[]u8 = null,
     response_buf: ?[]u8 = null,
+    /// Throttle repeated empty `accept()` syscalls when `poll()` is called on
+    /// every high-rate relay wakeup (R-2). Reset immediately when a client is handled.
+    last_empty_poll_ns: i128 = 0,
+    poll_skips: u8 = 0,
+    /// Stays false until any transfer command or wire frame is observed, letting
+    /// `transfersActive()` and `tickTransfers()` short-circuit without locking.
+    transfers_touched: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -591,6 +599,7 @@ pub const ControlSocket = struct {
     /// Unframed / non-MGAPP1 plaintext stays on the legacy queue (truncate as before).
     pub fn pushMessage(self: *ControlSocket, sender: [32]u8, data: []const u8) bool {
         if (transfer_wire.looksLikeTransferFrame(data)) {
+            self.transfers_touched.store(true, .release);
             self.transfers.handleFrame(sender, data, nowMonotonicNs(), nowUnixSecs());
             return true;
         }
@@ -738,13 +747,21 @@ pub const ControlSocket = struct {
         return self.server orelse -1;
     }
 
+    /// Alias of `listenerFd()` for event loops multiplexing the control listener
+    /// with UDP/TUN sockets and calling `pollNow()` only when readable (R-2).
+    pub fn getPollFd(self: *const ControlSocket) if (is_windows) i32 else posix.fd_t {
+        return self.listenerFd();
+    }
+
     /// Whether transfers need frequent ticks for pacing and retransmission.
     pub fn transfersActive(self: *ControlSocket) bool {
+        if (!self.transfers_touched.load(.acquire)) return false;
         return self.transfers.active();
     }
 
     /// Drive transfer retransmission and expiry. Call from every event loop iteration.
     pub fn tickTransfers(self: *ControlSocket) void {
+        if (!self.transfers_touched.load(.acquire)) return;
         self.transfers.tick(nowMonotonicNs());
     }
 
@@ -855,6 +872,9 @@ pub const ControlSocket = struct {
         }
     }
 
+    const EMPTY_POLL_THROTTLE_NS: i128 = 5 * std.time.ns_per_ms;
+    const EMPTY_POLL_MAX_SKIPS: u8 = 32;
+
     pub fn poll(self: *ControlSocket) bool {
         if (comptime is_windows) {
             return self.pollWindows();
@@ -863,8 +883,30 @@ pub const ControlSocket = struct {
         }
     }
 
+    /// Drain pending control connections immediately without empty-poll throttling.
+    /// Intended for event loops whose `poll()` already observed readability on `getPollFd()`.
+    pub fn pollNow(self: *ControlSocket) bool {
+        if (comptime is_windows) {
+            return self.pollWindows();
+        } else {
+            const sock = self.server orelse return false;
+            return self.pollUnixNow(sock);
+        }
+    }
+
     fn pollUnix(self: *ControlSocket) bool {
         const sock = self.server orelse return false;
+        if (self.last_empty_poll_ns != 0) {
+            const now = nowMonotonicNs();
+            if (now - self.last_empty_poll_ns < EMPTY_POLL_THROTTLE_NS and self.poll_skips < EMPTY_POLL_MAX_SKIPS) {
+                self.poll_skips += 1;
+                return false;
+            }
+        }
+        return self.pollUnixNow(sock);
+    }
+
+    fn pollUnixNow(self: *ControlSocket, sock: posix.socket_t) bool {
         var handled = false;
         while (true) {
             const client = std.c.accept(sock, null, null);
@@ -874,6 +916,8 @@ pub const ControlSocket = struct {
             handled = true;
             if (comptime !is_linux) break;
         }
+        self.poll_skips = 0;
+        self.last_empty_poll_ns = if (handled) 0 else nowMonotonicNs();
         return handled;
     }
 
@@ -1101,6 +1145,7 @@ pub const ControlSocket = struct {
     }
 
     fn handleTransferCommand(self: *ControlSocket, cmd: []const u8, buf: []u8) usize {
+        self.transfers_touched.store(true, .release);
         var args = std.mem.tokenizeAny(u8, cmd, " \t");
         const verb = args.next() orelse return formatError(buf, "unknown command");
         const b64 = std.base64.standard;
@@ -1368,19 +1413,9 @@ pub const ControlSocket = struct {
     }
 
     fn formatStatus(self: *ControlSocket, buf: []u8) usize {
-        var alive: usize = 0;
-        var suspected: usize = 0;
-        var dead: usize = 0;
-
-        var iter = self.membership.peers.iterator();
-        while (iter.next()) |entry| {
-            switch (entry.value_ptr.state) {
-                .alive => alive += 1,
-                .suspected => suspected += 1,
-                .dead => dead += 1,
-                .left => {},
-            }
-        }
+        const alive = self.membership.countByState(.alive);
+        const suspected = self.membership.countByState(.suspected);
+        const dead = self.membership.countByState(.dead);
 
         const our_pubkey_hex = std.fmt.bytesToHex(self.our_pubkey, .lower);
         var relay_buf: [512]u8 = undefined;
@@ -2592,6 +2627,8 @@ test "XFER commands move a verified file between two control sockets over sealed
     const data_start = std.mem.indexOf(u8, resp[0..len], "\"data\":\"").? + 8;
     const data_end = std.mem.indexOfScalarPos(u8, resp[0..len], data_start, '"').?;
     var got: [5000]u8 = undefined;
+    const got_len = try std.base64.standard.Decoder.calcSizeForSlice(resp[data_start..data_end]);
+    try std.testing.expectEqual(got.len, got_len);
     try std.base64.standard.Decoder.decode(&got, resp[data_start..data_end]);
     try std.testing.expectEqualSlices(u8, &file, &got);
     len = b.handleCommand(try std.fmt.bufPrint(&cmd, "XFERDONE {s}", .{&id}), &resp);
@@ -2600,4 +2637,87 @@ test "XFER commands move a verified file between two control sockets over sealed
     // Transfer frames never reach application or legacy queues.
     try std.testing.expectEqual(@as(usize, 0), b.getMessageCount());
     try std.testing.expectEqualStrings("{\"empty\":true}\n", resp[0..b.handleCommand("APPRECV shots", &resp)]);
+}
+
+test "P0-4 parsePubkey rejects unpadded 44-char and short-padded Base64 without buffer overflow" {
+    // 44 unpadded Base64 chars decode to 33 bytes (1-byte stack overflow pre-fix!).
+    const unpadded_std = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    try std.testing.expectEqual(@as(usize, 44), unpadded_std.len);
+    try std.testing.expect(parsePubkey(unpadded_std) == null);
+
+    // 44 unpadded URL-safe Base64 chars also decode to 33 bytes.
+    const unpadded_url = "--------------------------------------------";
+    try std.testing.expectEqual(@as(usize, 44), unpadded_url.len);
+    try std.testing.expect(parsePubkey(unpadded_url) == null);
+
+    // 44 double-padded Base64 chars decode to only 31 bytes (would leave byte 31 uninitialized).
+    const short_padded = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    try std.testing.expectEqual(@as(usize, 44), short_padded.len);
+    try std.testing.expect(parsePubkey(short_padded) == null);
+
+    // 43 chars ending in '=' is invalid for both padded and unpadded decoders.
+    const bad_43 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    try std.testing.expectEqual(@as(usize, 43), bad_43.len);
+    try std.testing.expect(parsePubkey(bad_43) == null);
+
+    // Valid 32-byte key still parses across standard, url_safe_no_pad, and url_safe.
+    var raw: [32]u8 = undefined;
+    for (&raw, 0..) |*byte, idx| byte.* = @intCast(idx * 7 + 3);
+    var std_buf: [44]u8 = undefined;
+    const std_b64 = std.base64.standard.Encoder.encode(&std_buf, &raw);
+    try std.testing.expectEqualSlices(u8, &raw, &parsePubkey(std_b64).?);
+
+    var url_nopad_buf: [43]u8 = undefined;
+    const url_nopad = std.base64.url_safe_no_pad.Encoder.encode(&url_nopad_buf, &raw);
+    try std.testing.expectEqualSlices(u8, &raw, &parsePubkey(url_nopad).?);
+
+    var url_pad_buf: [44]u8 = undefined;
+    const url_pad = std.base64.url_safe.Encoder.encode(&url_pad_buf, &raw);
+    try std.testing.expectEqualSlices(u8, &raw, &parsePubkey(url_pad).?);
+}
+
+test "R-2 ControlSocket getPollFd, throttled empty poll, and pollNow work cleanly" {
+    if (comptime is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const dir_path = try std.fmt.allocPrint(allocator, "/tmp/mg-ctrl-r2-{s}", .{temp.sub_path});
+    defer allocator.free(dir_path);
+    var sock_dir = try std.Io.Dir.cwd().createDirPathOpen(zio(), dir_path, .{});
+    defer {
+        sock_dir.close(zio());
+        std.Io.Dir.cwd().deleteTree(zio(), dir_path) catch {};
+    }
+    const path = try std.fmt.allocPrint(allocator, "{s}/control.sock", .{dir_path});
+    defer allocator.free(path);
+
+    var membership = Membership.MembershipTable.init(allocator, 10);
+    defer membership.deinit();
+    var control = try ControlSocket.init(allocator, &membership, @as([32]u8, @splat(1)), .{ 10, 99, 0, 1 }, @as([32]u8, @splat(2)), path);
+    defer control.deinit(allocator);
+    try std.testing.expectEqual(@as(posix.fd_t, -1), control.getPollFd());
+
+    try control.listen();
+    try std.testing.expect(control.getPollFd() >= 0);
+
+    // First empty poll arms throttle; second immediate poll skips accept().
+    try std.testing.expect(!control.poll());
+    try std.testing.expect(control.last_empty_poll_ns != 0);
+    try std.testing.expect(!control.poll());
+    try std.testing.expectEqual(@as(u8, 1), control.poll_skips);
+
+    // Connect a client and send STATUS; pollNow() services it immediately even within throttle window.
+    const addr = try initUnixSocketAddress(path);
+    const client = try linuxSocket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    defer closeSocket(client);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.connect(client, @ptrCast(&addr.addr), addr.len));
+    writeSocket(client, "STATUS\n");
+
+    try std.testing.expect(control.pollNow());
+    try std.testing.expectEqual(@as(i128, 0), control.last_empty_poll_ns);
+    try std.testing.expectEqual(@as(u8, 0), control.poll_skips);
+
+    var resp_buf: [512]u8 = undefined;
+    const n = try readUnixLine(client, &resp_buf, 1000);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..n], "\"running\":true") != null);
 }

@@ -32,14 +32,22 @@
 //! attacker-chosen keys cannot be aimed at one bucket.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const messages = @import("../protocol/messages.zig");
 const Noise = @import("../wireguard/noise.zig");
+const wg_crypto = @import("../wireguard/crypto.zig");
 const Binding = @import("../identity/binding.zig");
 const Org = @import("../identity/org.zig");
 const AppStatus = @import("../protocol/app_status.zig");
+const BatchUdp = if (builtin.target.os.tag == .linux) @import("../net/batch_udp.zig") else struct {};
+const Blake2s256 = std.crypto.hash.blake2.Blake2s256;
+const Blake2s128 = std.crypto.hash.blake2.Blake2s128;
+const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 
 const ns_per_s: i128 = std.time.ns_per_s;
 const NONE: u32 = std.math.maxInt(u32);
+const NOISE_CONSTRUCTION: []const u8 = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+const NOISE_IDENTIFIER: []const u8 = "WireGuard v1 zx2c4 Jason@zx2c4.com";
 
 fn zio() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -123,8 +131,15 @@ pub const Admission = struct {
     /// identity with a key they hold, so until the caller supplies this no
     /// certificate vouches.
     trustsOrg: *const fn (ctx: *anyopaque, org_pubkey: [32]u8) bool = trustNoOrg,
+    /// Whether `org_pubkey` has revoked `node` (either the client itself or a
+    /// delegated issuer). Used on `trust_epoch` re-checks of certificate claims.
+    orgRevokes: *const fn (ctx: *anyopaque, org_pubkey: [32]u8, node: [32]u8) bool = revokesNone,
 
     fn trustNoOrg(_: *anyopaque, _: [32]u8) bool {
+        return false;
+    }
+
+    fn revokesNone(_: *anyopaque, _: [32]u8, _: [32]u8) bool {
         return false;
     }
 };
@@ -142,26 +157,61 @@ pub const Stats = struct {
     }
 };
 
+const TOKEN_SCALE: u64 = 1_000_000_000; // 1 token = 10^9 nanotokens
+const RATE_SHIFT: u6 = 16; // fixed-point rate in 1/65536 tokens/s (= nanotokens/ns)
+
+const BucketSpec = struct {
+    rate_x65536: u64,
+    burst_scaled: u64,
+
+    fn init(rate: f64, burst: f64) BucketSpec {
+        const max_u64_f: f64 = @floatFromInt(std.math.maxInt(u64) / 2);
+        const rate_x65536: u64 = if (rate > 0 and std.math.isFinite(rate))
+            @intFromFloat(@min(rate * @as(f64, @floatFromInt(@as(u64, 1) << RATE_SHIFT)), max_u64_f))
+        else
+            0;
+        const burst_scaled: u64 = if (burst > 0 and std.math.isFinite(burst))
+            @intFromFloat(@min(burst * @as(f64, @floatFromInt(TOKEN_SCALE)), max_u64_f))
+        else
+            0;
+        return .{ .rate_x65536 = rate_x65536, .burst_scaled = burst_scaled };
+    }
+};
+
 const TokenBucket = struct {
-    tokens: f64,
+    tokens: u64,
     updated_ns: i128,
 
-    fn full(burst: f64, now_ns: i128) TokenBucket {
-        return .{ .tokens = burst, .updated_ns = now_ns };
+    fn full(spec: BucketSpec, now_ns: i128) TokenBucket {
+        return .{ .tokens = spec.burst_scaled, .updated_ns = now_ns };
     }
 
-    fn take(self: *TokenBucket, rate: f64, burst: f64, cost: f64, now_ns: i128) bool {
-        const elapsed: f64 = @floatFromInt(@max(now_ns - self.updated_ns, 0));
-        self.tokens = @min(burst, self.tokens + elapsed / @as(f64, @floatFromInt(ns_per_s)) * rate);
-        self.updated_ns = now_ns;
-        if (self.tokens < cost) return false;
-        self.tokens -= cost;
+    fn take(self: *TokenBucket, spec: BucketSpec, cost: u64, now_ns: i128) bool {
+        const delta = now_ns - self.updated_ns;
+        if (delta > 0) {
+            const elapsed_ns: u64 = if (delta >= std.math.maxInt(u64))
+                std.math.maxInt(u64)
+            else
+                @intCast(delta);
+            const added_128: u128 = std.math.mulWide(u64, elapsed_ns, spec.rate_x65536) >> RATE_SHIFT;
+            const added: u64 = if (added_128 >= spec.burst_scaled)
+                spec.burst_scaled
+            else
+                @intCast(added_128);
+            if (added > 0 or self.tokens >= spec.burst_scaled or spec.rate_x65536 == 0) {
+                self.tokens = @min(spec.burst_scaled, self.tokens +| added);
+                self.updated_ns = now_ns;
+            }
+        }
+        const cost_scaled = cost *| TOKEN_SCALE;
+        if (self.tokens < cost_scaled) return false;
+        self.tokens -= cost_scaled;
         return true;
     }
 
     /// Returns a charge that was not used after all.
-    fn refund(self: *TokenBucket, burst: f64, cost: f64) void {
-        self.tokens = @min(burst, self.tokens + cost);
+    fn refund(self: *TokenBucket, spec: BucketSpec, cost: u64) void {
+        self.tokens = @min(spec.burst_scaled, self.tokens +| (cost *| TOKEN_SCALE));
     }
 };
 
@@ -214,13 +264,29 @@ const KeyMap = std.HashMapUnmanaged([32]u8, u32, KeyContext([32]u8), std.hash_ma
 /// refilled entries are dropped, and new sources are refused until room frees.
 const SourceLimiter = struct {
     map: SourceMap = .{},
-    per_source: f64,
-    source_burst: f64,
-    overall: f64,
+    source_spec: BucketSpec,
+    overall_spec: BucketSpec,
     overall_bucket: TokenBucket,
-    overall_burst: f64,
+    refill_ns: i128,
     max_sources: u32,
     trusted: ?[16]u8,
+
+    fn init(per_source: f64, source_burst: f64, overall: f64, overall_burst: f64, max_sources: u32, trusted: ?[16]u8, now_ns: i128) SourceLimiter {
+        const source_spec = BucketSpec.init(per_source, source_burst);
+        const overall_spec = BucketSpec.init(overall, overall_burst);
+        const refill_ns: i128 = if (per_source > 0 and std.math.isFinite(per_source) and source_burst >= 0 and std.math.isFinite(source_burst))
+            @intFromFloat(@min(source_burst / per_source * @as(f64, @floatFromInt(ns_per_s)), 1e30))
+        else
+            std.math.maxInt(i128) / 2;
+        return .{
+            .source_spec = source_spec,
+            .overall_spec = overall_spec,
+            .overall_bucket = TokenBucket.full(overall_spec, now_ns),
+            .refill_ns = refill_ns,
+            .max_sources = max_sources,
+            .trusted = trusted,
+        };
+    }
 
     /// The source's own bucket is charged first: a source past its share is
     /// refused before it can touch the budget everyone shares, so one
@@ -233,12 +299,12 @@ const SourceLimiter = struct {
                 if (self.map.count() >= self.max_sources) return false;
             }
             const entry = self.map.getOrPutContext(allocator, key, ctx) catch return false;
-            entry.value_ptr.* = TokenBucket.full(self.source_burst, now_ns);
+            entry.value_ptr.* = TokenBucket.full(self.source_spec, now_ns);
             break :blk entry.value_ptr;
         };
-        if (!bucket.take(self.per_source, self.source_burst, 1, now_ns)) return false;
-        if (!self.overall_bucket.take(self.overall, self.overall_burst, 1, now_ns)) {
-            bucket.refund(self.source_burst, 1);
+        if (!bucket.take(self.source_spec, 1, now_ns)) return false;
+        if (!self.overall_bucket.take(self.overall_spec, 1, now_ns)) {
+            bucket.refund(self.source_spec, 1);
             return false;
         }
         return true;
@@ -251,12 +317,11 @@ const SourceLimiter = struct {
 
     /// Forgets sources whose buckets have refilled completely.
     fn prune(self: *SourceLimiter, ctx: KeyContext(EndpointKey), now_ns: i128) void {
-        const refill_ns: i128 = @intFromFloat(self.source_burst / self.per_source * @as(f64, @floatFromInt(ns_per_s)));
         var stale: [256]EndpointKey = undefined;
         var n: usize = 0;
         var it = self.map.iterator();
         while (it.next()) |entry| {
-            if (now_ns - entry.value_ptr.updated_ns >= refill_ns) {
+            if (now_ns - entry.value_ptr.updated_ns >= self.refill_ns) {
                 stale[n] = entry.key_ptr.*;
                 n += 1;
                 if (n == stale.len) break;
@@ -272,11 +337,16 @@ const SourceMap = std.HashMapUnmanaged(EndpointKey, TokenBucket, KeyContext(Endp
 pub const Conn = struct {
     wg: [32]u8,
     endpoint: ?messages.Endpoint = null,
+    /// Cached DH(relay_static_private, wg) so 15s re-proofs skip one X25519 scalarmult.
+    /// Zeroized on `releaseConn` and `RelayCore.deinit`.
+    precomputed_ss: ?[32]u8 = null,
     /// Newest Noise TAI64N timestamp accepted for this key.
     latest_tai64n: [12]u8 = std.mem.zeroes([12]u8),
     last_seen_ns: i128,
     packets: TokenBucket,
     bytes: TokenBucket,
+    /// Monotonic slot generation to validate `Claim.conn_idx` across slot reuse.
+    generation: u32 = 0,
     prev: u32 = NONE,
     next: u32 = NONE,
     in_use: bool = false,
@@ -286,7 +356,14 @@ pub const Conn = struct {
 pub const Claim = struct {
     identity: [32]u8,
     wg: [32]u8,
+    /// Cached index into `conns.items` (validated with `conn_gen` + `in_use`).
+    conn_idx: u32 = NONE,
+    conn_gen: u32 = 0,
     key_source: KeySource,
+    /// Organization that issued the admitting certificate, if any.
+    cert_org_pubkey: ?[32]u8 = null,
+    /// Delegated issuer key for v2 delegated certs, if any.
+    cert_issuer_pubkey: ?[32]u8 = null,
     /// Wall-clock expiry of the certificate that admitted it (0 = none).
     cert_expires_at: i64 = 0,
     trust_epoch: u64,
@@ -309,7 +386,11 @@ fn Pool(comptime T: type) type {
             const items = try allocator.alloc(T, n);
             errdefer allocator.free(items);
             const free = try allocator.alloc(u32, n);
-            for (items) |*item| item.in_use = false;
+            for (items) |*item| {
+                item.in_use = false;
+                if (@hasField(T, "generation")) item.generation = 0;
+                if (@hasField(T, "precomputed_ss")) item.precomputed_ss = null;
+            }
             for (free, 0..) |*slot, i| slot.* = n - 1 - @as(u32, @intCast(i));
             return .{ .items = items, .free = free, .free_count = n };
         }
@@ -365,6 +446,10 @@ pub const RelayCore = struct {
     config: Config,
     static_private: [32]u8,
     static_public: [32]u8,
+    /// Precomputed WireGuard Noise IK static responder state (R-3).
+    mac1_key: [32]u8,
+    init_chaining_key: [32]u8,
+    init_hash: [32]u8,
     admission: Admission,
     seed: u64,
 
@@ -378,12 +463,19 @@ pub const RelayCore = struct {
     claim_lru: Lru(Claim) = .{},
     by_identity: KeyMap = .{},
 
+    client_pkt_spec: BucketSpec,
+    client_byte_spec: BucketSpec,
+    forward_spec: BucketSpec,
+    lru_touch_ns: i128,
+
     handshake_sources: SourceLimiter,
     status_sources: SourceLimiter,
     forward_budget: TokenBucket,
     next_index: u32,
     trust_epoch: u64 = 1,
     stats: Stats = .{},
+    /// Lazily allocated Linux recvmmsg/sendmmsg buffers owned by this RelayCore.
+    batch_io: if (builtin.target.os.tag == .linux) ?*BatchUdp.RelayBatchIo else void = if (builtin.target.os.tag == .linux) null else {},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -400,34 +492,65 @@ pub const RelayCore = struct {
         var claims = try Pool(Claim).init(allocator, config.max_claims);
         errdefer claims.deinit(allocator);
 
+        var mac1_key: [32]u8 = undefined;
+        {
+            var h = Blake2s256.init(.{});
+            h.update("mac1----");
+            h.update(&static_public);
+            h.final(&mac1_key);
+        }
+        var init_chaining_key: [32]u8 = undefined;
+        Blake2s256.hash(NOISE_CONSTRUCTION, &init_chaining_key, .{});
+        var init_hash: [32]u8 = undefined;
+        {
+            var h = Blake2s256.init(.{});
+            h.update(&init_chaining_key);
+            h.update(NOISE_IDENTIFIER);
+            h.final(&init_hash);
+        }
+        wg_crypto.mixHash(&init_hash, &static_public);
+
+        const client_pkt_spec = BucketSpec.init(config.client_pps, config.client_burst);
+        const client_byte_spec = BucketSpec.init(config.client_bytes_per_s, config.client_byte_burst);
+        const forward_spec = BucketSpec.init(config.forward_pps, config.forward_burst);
+        const min_timeout = @min(config.client_idle_timeout_ns, config.unproven_timeout_ns);
+        const lru_touch_ns: i128 = @min(ns_per_s, @max(@as(i128, 1), @divTrunc(min_timeout, 4)));
+
         var core = RelayCore{
             .allocator = allocator,
             .config = config,
             .static_private = static_private,
             .static_public = static_public,
+            .mac1_key = mac1_key,
+            .init_chaining_key = init_chaining_key,
+            .init_hash = init_hash,
             .admission = admission,
             .seed = std.mem.readInt(u64, seed_bytes[0..8], .little),
             .conns = conns,
             .claims = claims,
-            .forward_budget = TokenBucket.full(config.forward_burst, now_ns),
-            .handshake_sources = .{
-                .per_source = config.handshakes_per_source_per_s,
-                .source_burst = config.handshake_source_burst,
-                .overall = config.handshake_pps,
-                .overall_bucket = TokenBucket.full(config.handshake_burst, now_ns),
-                .overall_burst = config.handshake_burst,
-                .max_sources = config.max_handshake_sources,
-                .trusted = config.trusted_handshake_source,
-            },
-            .status_sources = .{
-                .per_source = config.statuses_per_source_per_s,
-                .source_burst = config.status_source_burst,
-                .overall = config.status_pps,
-                .overall_bucket = TokenBucket.full(config.status_burst, now_ns),
-                .overall_burst = config.status_burst,
-                .max_sources = config.max_handshake_sources,
-                .trusted = null,
-            },
+            .client_pkt_spec = client_pkt_spec,
+            .client_byte_spec = client_byte_spec,
+            .forward_spec = forward_spec,
+            .lru_touch_ns = lru_touch_ns,
+            .forward_budget = TokenBucket.full(forward_spec, now_ns),
+            .handshake_sources = SourceLimiter.init(
+                config.handshakes_per_source_per_s,
+                config.handshake_source_burst,
+                config.handshake_pps,
+                config.handshake_burst,
+                config.max_handshake_sources,
+                config.trusted_handshake_source,
+                now_ns,
+            ),
+            .status_sources = SourceLimiter.init(
+                config.statuses_per_source_per_s,
+                config.status_source_burst,
+                config.status_pps,
+                config.status_burst,
+                config.max_handshake_sources,
+                null,
+                now_ns,
+            ),
             .next_index = std.mem.readInt(u32, seed_bytes[8..12], .little),
         };
         errdefer core.deinitMaps();
@@ -439,6 +562,16 @@ pub const RelayCore = struct {
         return core;
     }
 
+    pub fn getBatchIo(self: *RelayCore) if (builtin.target.os.tag == .linux) ?*BatchUdp.RelayBatchIo else void {
+        if (comptime builtin.target.os.tag != .linux) return;
+        if (self.batch_io) |io| return io;
+        const io = self.allocator.create(BatchUdp.RelayBatchIo) catch return null;
+        io.* = .{};
+        io.initInPlace();
+        self.batch_io = io;
+        return io;
+    }
+
     fn deinitMaps(self: *RelayCore) void {
         self.by_wg.deinit(self.allocator);
         self.by_endpoint.deinit(self.allocator);
@@ -448,6 +581,21 @@ pub const RelayCore = struct {
     }
 
     pub fn deinit(self: *RelayCore) void {
+        if (comptime builtin.target.os.tag == .linux) {
+            if (self.batch_io) |io| {
+                self.allocator.destroy(io);
+                self.batch_io = null;
+            }
+        }
+        for (self.conns.items) |*conn| {
+            if (conn.precomputed_ss) |*ss| {
+                std.crypto.secureZero(u8, ss);
+                conn.precomputed_ss = null;
+            }
+            if (conn.in_use) {
+                std.crypto.secureZero(u8, &conn.latest_tai64n);
+            }
+        }
         self.deinitMaps();
         self.conns.deinit(self.allocator);
         self.claims.deinit(self.allocator);
@@ -484,11 +632,38 @@ pub const RelayCore = struct {
         return &self.conns.items[i];
     }
 
+    fn resolveConnIndex(self: *const RelayCore, c: *const Claim) ?u32 {
+        if (c.conn_idx != NONE) {
+            const conn = &self.conns.items[c.conn_idx];
+            if (conn.in_use and conn.generation == c.conn_gen) {
+                return c.conn_idx;
+            }
+        }
+        return self.by_wg.getContext(c.wg, self.keyCtx());
+    }
+
+    fn resolveConnIndexMut(self: *RelayCore, c: *Claim) ?u32 {
+        if (c.conn_idx != NONE) {
+            const conn = &self.conns.items[c.conn_idx];
+            if (conn.in_use and conn.generation == c.conn_gen) {
+                return c.conn_idx;
+            }
+        }
+        const i = self.by_wg.getContext(c.wg, self.keyCtx()) orelse {
+            c.conn_idx = NONE;
+            c.conn_gen = 0;
+            return null;
+        };
+        c.conn_idx = i;
+        c.conn_gen = self.conns.items[i].generation;
+        return i;
+    }
+
     /// Where an identity can be reached, if its key is proven.
     pub fn endpointOf(self: *const RelayCore, identity: [32]u8) ?messages.Endpoint {
         const claim_ = self.claimOf(identity) orelse return null;
-        const conn = self.connOf(claim_.wg) orelse return null;
-        return conn.endpoint;
+        const ci = self.resolveConnIndex(claim_) orelse return null;
+        return self.conns.items[ci].endpoint;
     }
 
     pub fn keySourceOf(self: *const RelayCore, identity: [32]u8) ?KeySource {
@@ -520,26 +695,39 @@ pub const RelayCore = struct {
     /// caller has already checked admission. Returns false when no
     /// vouched-for key is available or the tables are full of proven work.
     pub fn claim(self: *RelayCore, input: ClaimInput, now_ns: i128) bool {
-        const current = self.claimOf(input.identity);
+        const existing_i = self.by_identity.getContext(input.identity, self.keyCtx());
+        const current: ?*Claim = if (existing_i) |idx| &self.claims.items[idx] else null;
         const vouched = self.vouchedKey(input, current) orelse return false;
-        const conn = self.ensureConn(vouched.wg, now_ns) orelse {
+        const conn_i = self.ensureConnIndex(vouched.wg, now_ns) orelse {
             self.stats.dropped[@backingInt(DropReason.overloaded)] += 1;
             return false;
         };
-        conn.last_seen_ns = now_ns;
-        self.touchConn(conn);
+        const conn = &self.conns.items[conn_i];
+        if (now_ns - conn.last_seen_ns >= self.lru_touch_ns) {
+            conn.last_seen_ns = now_ns;
+            self.touchConnIndex(conn_i);
+        }
 
-        if (current) |c| {
+        if (existing_i) |i| {
+            const c = &self.claims.items[i];
             c.wg = vouched.wg;
+            c.conn_idx = conn_i;
+            c.conn_gen = conn.generation;
             c.key_source = vouched.source;
-            if (vouched.cert_expires_at != 0) c.cert_expires_at = vouched.cert_expires_at;
+            if (vouched.source == .certificate) {
+                c.cert_expires_at = vouched.cert_expires_at;
+                c.cert_org_pubkey = vouched.cert_org_pubkey;
+                c.cert_issuer_pubkey = vouched.cert_issuer_pubkey;
+            } else if (vouched.cert_expires_at != 0) {
+                c.cert_expires_at = vouched.cert_expires_at;
+            }
             // The caller just admitted this identity (a renewed pass, a
             // reload that still trusts it), so the cached decision is fresh.
             c.trust_epoch = self.trust_epoch;
-            c.last_seen_ns = now_ns;
-            const i = self.by_identity.getContext(input.identity, self.keyCtx()).?;
-            self.claim_lru.remove(self.claims.items, i);
-            self.claim_lru.pushBack(self.claims.items, i);
+            if (now_ns - c.last_seen_ns >= self.lru_touch_ns) {
+                c.last_seen_ns = now_ns;
+                self.touchClaimIndex(i);
+            }
             return true;
         }
 
@@ -550,7 +738,11 @@ pub const RelayCore = struct {
         self.claims.items[i] = .{
             .identity = input.identity,
             .wg = vouched.wg,
+            .conn_idx = conn_i,
+            .conn_gen = conn.generation,
             .key_source = vouched.source,
+            .cert_org_pubkey = vouched.cert_org_pubkey,
+            .cert_issuer_pubkey = vouched.cert_issuer_pubkey,
             .cert_expires_at = vouched.cert_expires_at,
             .trust_epoch = self.trust_epoch,
             .last_seen_ns = now_ns,
@@ -565,7 +757,13 @@ pub const RelayCore = struct {
         return true;
     }
 
-    const Vouched = struct { wg: [32]u8, source: KeySource, cert_expires_at: i64 = 0 };
+    const Vouched = struct {
+        wg: [32]u8,
+        source: KeySource,
+        cert_expires_at: i64 = 0,
+        cert_org_pubkey: ?[32]u8 = null,
+        cert_issuer_pubkey: ?[32]u8 = null,
+    };
 
     fn vouchedKey(self: *const RelayCore, input: ClaimInput, current: ?*const Claim) ?Vouched {
         if (input.org_cert) |cert_wire| {
@@ -575,10 +773,31 @@ pub const RelayCore = struct {
             // organisation of the sender's own making must not rebind an
             // admitted identity to a key the sender holds.
             if (cert.boundWgPubkey()) |wg| if (self.admission.trustsOrg(self.admission.ctx, cert.org_pubkey)) {
-                const seen = if (current) |c| c.key_source == .certificate and std.mem.eql(u8, &c.wg, &wg) else false;
-                const valid = cert.isValidAt(wallSeconds(), self.config.cert_skew_s);
+                const incoming_issuer: ?[32]u8 = if (cert.isDelegated()) cert.issuer_pubkey else null;
+                const not_revoked = !self.admission.orgRevokes(self.admission.ctx, cert.org_pubkey, input.identity) and
+                    (if (incoming_issuer) |issuer| !self.admission.orgRevokes(self.admission.ctx, cert.org_pubkey, issuer) else true);
+                const seen = if (current) |c| blk: {
+                    const same_org = if (c.cert_org_pubkey) |opk| std.mem.eql(u8, &opk, &cert.org_pubkey) else false;
+                    const same_issuer = if (c.cert_issuer_pubkey) |ci|
+                        if (incoming_issuer) |ii| std.mem.eql(u8, &ci, &ii) else false
+                    else
+                        incoming_issuer == null;
+                    break :blk c.key_source == .certificate and
+                        std.mem.eql(u8, &c.wg, &wg) and
+                        std.mem.eql(u8, &cert.node_pubkey, &input.identity) and
+                        c.cert_expires_at == cert.expires_at and
+                        same_org and
+                        same_issuer;
+                } else false;
+                const valid = not_revoked and cert.isValidAt(wallSeconds(), self.config.cert_skew_s);
                 if (valid and (seen or (std.mem.eql(u8, &cert.node_pubkey, &input.identity) and Org.verifyCertificate(&cert)))) {
-                    return .{ .wg = wg, .source = .certificate, .cert_expires_at = cert.expires_at };
+                    return .{
+                        .wg = wg,
+                        .source = .certificate,
+                        .cert_expires_at = cert.expires_at,
+                        .cert_org_pubkey = cert.org_pubkey,
+                        .cert_issuer_pubkey = incoming_issuer,
+                    };
                 }
             };
         }
@@ -594,7 +813,13 @@ pub const RelayCore = struct {
         if (current) |c| {
             // A bare ping keeps the key vouched for earlier.
             if (c.key_source != .legacy_gossip or self.config.legacy_wg_binding) {
-                return .{ .wg = c.wg, .source = c.key_source, .cert_expires_at = c.cert_expires_at };
+                return .{
+                    .wg = c.wg,
+                    .source = c.key_source,
+                    .cert_expires_at = c.cert_expires_at,
+                    .cert_org_pubkey = c.cert_org_pubkey,
+                    .cert_issuer_pubkey = c.cert_issuer_pubkey,
+                };
             }
         }
         if (input.known_wg) |wg| {
@@ -604,19 +829,22 @@ pub const RelayCore = struct {
         return null;
     }
 
-    fn ensureConn(self: *RelayCore, wg: [32]u8, now_ns: i128) ?*Conn {
-        if (self.connOf(wg)) |conn| return conn;
+    fn ensureConnIndex(self: *RelayCore, wg: [32]u8, now_ns: i128) ?u32 {
+        if (self.by_wg.getContext(wg, self.keyCtx())) |existing_i| return existing_i;
         if (self.unproven.len >= self.config.max_unproven) self.evictOldestUnproven();
         const i = self.conns.take() orelse blk: {
             self.evictOldestUnproven();
             self.expireConns(now_ns, 4);
             break :blk self.conns.take() orelse return null;
         };
+        const next_gen = self.conns.items[i].generation +% 1;
+        const gen: u32 = if (next_gen == 0) 1 else next_gen;
         self.conns.items[i] = .{
             .wg = wg,
             .last_seen_ns = now_ns,
-            .packets = TokenBucket.full(self.config.client_burst, now_ns),
-            .bytes = TokenBucket.full(self.config.client_byte_burst, now_ns),
+            .packets = TokenBucket.full(self.client_pkt_spec, now_ns),
+            .bytes = TokenBucket.full(self.client_byte_spec, now_ns),
+            .generation = gen,
             .in_use = true,
         };
         self.by_wg.putContext(self.allocator, wg, i, self.keyCtx()) catch {
@@ -624,7 +852,7 @@ pub const RelayCore = struct {
             return null;
         };
         self.unproven.pushBack(self.conns.items, i);
-        return &self.conns.items[i];
+        return i;
     }
 
     fn evictOldestUnproven(self: *RelayCore) void {
@@ -642,7 +870,7 @@ pub const RelayCore = struct {
         var i = self.claim_lru.head;
         while (i != NONE) : (i = self.claims.items[i].next) {
             const c = &self.claims.items[i];
-            const proven = if (self.connOf(c.wg)) |conn| conn.endpoint != null else false;
+            const proven = if (self.resolveConnIndex(c)) |ci| self.conns.items[ci].endpoint != null else false;
             if (!proven) break;
         }
         if (i == NONE) return null;
@@ -653,6 +881,67 @@ pub const RelayCore = struct {
 
     // ─── Endpoint proof ───
 
+    fn verifyMac1Cached(self: *const RelayCore, msg: *const Noise.HandshakeInitiation) bool {
+        const msg_bytes = std.mem.asBytes(msg);
+        var expected: [16]u8 = undefined;
+        Blake2s128.hash(msg_bytes[0..116], &expected, .{ .key = &self.mac1_key });
+        return std.crypto.timing_safe.eql([16]u8, expected, msg.mac1);
+    }
+
+    fn decryptInitiatorStaticCached(self: *const RelayCore, msg: *const Noise.HandshakeInitiation) !Noise.NoisePreamble {
+        var chaining_key = self.init_chaining_key;
+        var hash = self.init_hash;
+
+        // e: Extract ephemeral
+        const e = msg.ephemeral;
+        wg_crypto.mixHash(&hash, &e);
+        chaining_key = wg_crypto.kdf1(chaining_key, &e).ck;
+
+        // es: DH(our_static_private, initiator_ephemeral)
+        var dh_es = try std.crypto.dh.X25519.scalarmult(self.static_private, e);
+        defer std.crypto.secureZero(u8, &dh_es);
+        const ck_es = wg_crypto.kdf2(chaining_key, &dh_es);
+        chaining_key = ck_es.ck;
+        var key = ck_es.key;
+        defer std.crypto.secureZero(u8, &key);
+
+        // s: Decrypt initiator's static public key
+        var initiator_static: [32]u8 = undefined;
+        const nonce: [12]u8 = @splat(0);
+        ChaCha20Poly1305.decrypt(
+            &initiator_static,
+            msg.encrypted_static[0..32],
+            msg.encrypted_static[32..48].*,
+            &hash,
+            nonce,
+            key,
+        ) catch return error.DecryptionFailed;
+        wg_crypto.mixHash(&hash, &msg.encrypted_static);
+
+        return .{
+            .initiator_static = initiator_static,
+            .chaining_key = chaining_key,
+            .hash = hash,
+            .ephemeral = e,
+        };
+    }
+
+    fn getOrComputePrecomputedSS(self: *const RelayCore, conn: *Conn) ![32]u8 {
+        if (conn.precomputed_ss) |ss| return ss;
+        const computed = std.crypto.dh.X25519.scalarmult(self.static_private, conn.wg) catch
+            return error.WeakPublicKey;
+        var all_zero = true;
+        for (computed) |byte| {
+            if (byte != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) return error.WeakPublicKey;
+        conn.precomputed_ss = computed;
+        return computed;
+    }
+
     /// Answers a Noise initiation, proving the source endpoint for the
     /// initiator's WireGuard key. Returns the response to send back, or null
     /// when the packet is not a valid, fresh initiation for a claimed key.
@@ -661,19 +950,25 @@ pub const RelayCore = struct {
         if (std.mem.readInt(u32, packet[0..4], .little) != 1) return null;
         var msg: Noise.HandshakeInitiation = undefined;
         @memcpy(std.mem.asBytes(&msg), packet);
-        if (!Noise.verifyMac1(self.static_public, &msg)) return null;
+        if (!self.verifyMac1Cached(&msg)) return null;
         if (!self.handshake_sources.allow(self.allocator, self.epCtx(), src, now_ns)) {
             self.stats.handshakes_refused += 1;
             return null;
         }
 
-        const preamble = Noise.decryptInitiatorStatic(self.static_private, self.static_public, &msg) catch return null;
+        const preamble = self.decryptInitiatorStaticCached(&msg) catch return null;
         const i = self.by_wg.getContext(preamble.initiator_static, self.keyCtx()) orelse return null;
         const conn = &self.conns.items[i];
 
-        var hs = Noise.Handshake.init(self.static_private, self.static_public, conn.wg) catch return null;
+        const precomputed_ss = self.getOrComputePrecomputedSS(conn) catch return null;
+        var hs = Noise.Handshake{
+            .static_private = self.static_private,
+            .static_public = self.static_public,
+            .remote_static = conn.wg,
+            .precomputed_ss = precomputed_ss,
+            .latest_timestamp = conn.latest_tai64n,
+        };
         defer hs.deinit();
-        hs.latest_timestamp = conn.latest_tai64n;
         hs.consumeInitiationFast(&msg, preamble) catch return null;
         self.next_index +%= 1;
         const response = hs.createResponse(self.next_index) catch return null;
@@ -707,7 +1002,7 @@ pub const RelayCore = struct {
         }
         conn.endpoint = src;
         conn.last_seen_ns = now_ns;
-        self.touchConn(conn);
+        self.touchConnIndex(i);
         self.stats.proofs += 1;
     }
 
@@ -753,36 +1048,71 @@ pub const RelayCore = struct {
     fn decide(self: *RelayCore, sender: [32]u8, destination: [32]u8, len: usize, src: messages.Endpoint, now_ns: i128) Route {
         const ci = self.by_endpoint.getContext(EndpointKey.of(src), self.epCtx()) orelse return .{ .drop = .unproven_sender };
         const conn = &self.conns.items[ci];
-        const claim_ = self.claimOf(sender) orelse return .{ .drop = .spoofed_sender };
-        if (!std.mem.eql(u8, &claim_.wg, &conn.wg)) return .{ .drop = .spoofed_sender };
+        const claim_i = self.by_identity.getContext(sender, self.keyCtx()) orelse return .{ .drop = .spoofed_sender };
+        const claim_ = &self.claims.items[claim_i];
+        if (claim_.conn_idx != ci or claim_.conn_gen != conn.generation) {
+            if (!std.mem.eql(u8, &claim_.wg, &conn.wg)) return .{ .drop = .spoofed_sender };
+            claim_.conn_idx = ci;
+            claim_.conn_gen = conn.generation;
+        }
         if (!self.stillAdmitted(claim_)) return .{ .drop = .not_admitted };
 
-        const bytes: f64 = @floatFromInt(len);
-        if (!conn.packets.take(self.config.client_pps, self.config.client_burst, 1, now_ns)) return .{ .drop = .rate_limited };
-        if (!conn.bytes.take(self.config.client_bytes_per_s, self.config.client_byte_burst, bytes, now_ns)) return .{ .drop = .rate_limited };
-        conn.last_seen_ns = now_ns;
-        self.touchConn(conn);
+        if (!conn.packets.take(self.client_pkt_spec, 1, now_ns)) return .{ .drop = .rate_limited };
+        if (!conn.bytes.take(self.client_byte_spec, @intCast(len), now_ns)) return .{ .drop = .rate_limited };
+        if (now_ns - conn.last_seen_ns >= self.lru_touch_ns) {
+            conn.last_seen_ns = now_ns;
+            self.touchConnIndex(ci);
+        }
         // An active sender is neither the oldest claim nor an idle one.
-        claim_.last_seen_ns = now_ns;
-        self.touchClaim(claim_);
+        if (now_ns - claim_.last_seen_ns >= self.lru_touch_ns) {
+            claim_.last_seen_ns = now_ns;
+            self.touchClaimIndex(claim_i);
+        }
 
-        const dest_ep = self.endpointOf(destination) orelse return .{ .drop = .unknown_destination };
-        if (!self.forward_budget.take(self.config.forward_pps, self.config.forward_burst, 1, now_ns)) return .{ .drop = .overloaded };
+        const dest_claim_i = self.by_identity.getContext(destination, self.keyCtx()) orelse return .{ .drop = .unknown_destination };
+        const dest_claim = &self.claims.items[dest_claim_i];
+        const dest_conn_i = self.resolveConnIndexMut(dest_claim) orelse return .{ .drop = .unknown_destination };
+        const dest_ep = self.conns.items[dest_conn_i].endpoint orelse return .{ .drop = .unknown_destination };
+        if (!self.forward_budget.take(self.forward_spec, 1, now_ns)) return .{ .drop = .overloaded };
         return .{ .forward = dest_ep };
     }
 
     fn stillAdmitted(self: *RelayCore, c: *Claim) bool {
         if (c.cert_expires_at != 0 and wallSeconds() >= c.cert_expires_at +| self.config.cert_skew_s) {
-            return self.recheck(c);
+            // Certificate expired: only allow if independently admitted without it.
+            if (!self.admission.admits(self.admission.ctx, c.identity)) return false;
+            c.trust_epoch = self.trust_epoch;
+            c.cert_expires_at = 0;
+            c.cert_org_pubkey = null;
+            c.cert_issuer_pubkey = null;
+            return true;
         }
         if (c.trust_epoch == self.trust_epoch) return true;
         return self.recheck(c);
     }
 
     fn recheck(self: *RelayCore, c: *Claim) bool {
+        if (c.cert_org_pubkey) |org_pk| {
+            const org_ok = self.admission.trustsOrg(self.admission.ctx, org_pk) and
+                !self.admission.orgRevokes(self.admission.ctx, org_pk, c.identity) and
+                (if (c.cert_issuer_pubkey) |issuer| !self.admission.orgRevokes(self.admission.ctx, org_pk, issuer) else true);
+            if (org_ok) {
+                // SECURITY (P0-9): preserve `cert_expires_at` across trust_epoch
+                // bumps so a reload or unrelated revocation never disables expiry.
+                c.trust_epoch = self.trust_epoch;
+                return true;
+            }
+            // Org is no longer trusted or node/issuer was revoked; check if
+            // independently admitted (e.g., explicit authorized key).
+            if (!self.admission.admits(self.admission.ctx, c.identity)) return false;
+            c.trust_epoch = self.trust_epoch;
+            c.cert_org_pubkey = null;
+            c.cert_issuer_pubkey = null;
+            c.cert_expires_at = 0;
+            return true;
+        }
         if (!self.admission.admits(self.admission.ctx, c.identity)) return false;
         c.trust_epoch = self.trust_epoch;
-        c.cert_expires_at = 0;
         return true;
     }
 
@@ -822,15 +1152,16 @@ pub const RelayCore = struct {
         self.releaseClaim(i);
     }
 
-    fn touchConn(self: *RelayCore, conn: *Conn) void {
-        const i: u32 = @intCast((@intFromPtr(conn) - @intFromPtr(self.conns.items.ptr)) / @sizeOf(Conn));
+    fn touchConnIndex(self: *RelayCore, i: u32) void {
+        const conn = &self.conns.items[i];
+        if (conn.next == NONE) return;
         const list = if (conn.endpoint != null) &self.proven else &self.unproven;
         list.remove(self.conns.items, i);
         list.pushBack(self.conns.items, i);
     }
 
-    fn touchClaim(self: *RelayCore, c: *Claim) void {
-        const i: u32 = @intCast((@intFromPtr(c) - @intFromPtr(self.claims.items.ptr)) / @sizeOf(Claim));
+    fn touchClaimIndex(self: *RelayCore, i: u32) void {
+        if (self.claims.items[i].next == NONE) return;
         self.claim_lru.remove(self.claims.items, i);
         self.claim_lru.pushBack(self.claims.items, i);
     }
@@ -845,6 +1176,10 @@ pub const RelayCore = struct {
             self.unproven.remove(self.conns.items, i);
         }
         _ = self.by_wg.removeContext(conn.wg, self.keyCtx());
+        if (conn.precomputed_ss) |*ss| {
+            std.crypto.secureZero(u8, ss);
+            conn.precomputed_ss = null;
+        }
         std.crypto.secureZero(u8, &conn.latest_tai64n);
         conn.endpoint = null;
         self.conns.give(i);
@@ -869,6 +1204,8 @@ const TestAdmission = struct {
     denied: ?[32]u8 = null,
     /// The one organisation whose certificates vouch (none by default).
     trusted_org: ?[32]u8 = null,
+    /// When set, `orgRevokes` reports this node as revoked under `trusted_org`.
+    revoked_node: ?[32]u8 = null,
 
     fn admits(ctx: *anyopaque, identity: [32]u8) bool {
         const self: *TestAdmission = @ptrCast(@alignCast(ctx));
@@ -882,8 +1219,15 @@ const TestAdmission = struct {
         return std.mem.eql(u8, &trusted, &org_pubkey);
     }
 
+    fn orgRevokes(ctx: *anyopaque, org_pubkey: [32]u8, node: [32]u8) bool {
+        const self: *TestAdmission = @ptrCast(@alignCast(ctx));
+        const trusted = self.trusted_org orelse return false;
+        const revoked = self.revoked_node orelse return false;
+        return std.mem.eql(u8, &trusted, &org_pubkey) and std.mem.eql(u8, &revoked, &node);
+    }
+
     fn get(self: *TestAdmission) Admission {
-        return .{ .ctx = self, .admits = admits, .trustsOrg = trustsOrg };
+        return .{ .ctx = self, .admits = admits, .trustsOrg = trustsOrg, .orgRevokes = orgRevokes };
     }
 };
 
@@ -1484,4 +1828,217 @@ test "endpoint keys distinguish ports and fold IPv6 sources to /64" {
     var v6b = v6a;
     v6b[15] = 9;
     try testing.expectEqualSlices(u8, &EndpointKey.sourceOf(messages.Endpoint.initV6(v6a, 1)).bytes, &EndpointKey.sourceOf(messages.Endpoint.initV6(v6b, 2)).bytes);
+}
+
+test "R-3 caches precomputed_ss on Conn, reuses on re-proof, and refreshes on WG key rotation" {
+    var relay = try TestRelay.init();
+    var core = try relay.core(smallConfig());
+    defer core.deinit();
+    var alice = try TestClient.init(1);
+
+    try testing.expect(core.claim(alice.claimInput(), 0));
+    const conn_before = core.connOf(alice.wg_public).?;
+    // Lazy: not computed until first Noise initiation passes MAC1 + static decrypt.
+    try testing.expect(conn_before.precomputed_ss == null);
+
+    // First handshake populates precomputed_ss and completes client Noise session.
+    var hs1 = try Noise.Handshake.init(alice.wg_private, alice.wg_public, relay.public);
+    defer hs1.deinit();
+    var eph1: [32]u8 = undefined;
+    zio().random(&eph1);
+    var ts1 = std.mem.zeroes([12]u8);
+    std.mem.writeInt(u64, ts1[0..8], 0x4000000000000001, .big);
+    const init1 = try hs1.createInitiationWithEntropy(10, eph1, ts1);
+    const resp1 = core.handleInitiation(std.mem.asBytes(&init1), addr(1, 4000), 10) orelse return error.NoResponse;
+    try hs1.consumeResponse(&resp1);
+    try testing.expect(conn_before.precomputed_ss != null);
+    const expected_ss = try X25519.scalarmult(relay.private, alice.wg_public);
+    try testing.expectEqualSlices(u8, &expected_ss, &conn_before.precomputed_ss.?);
+
+    // Second handshake (re-proof) reuses cached precomputed_ss and completes cleanly.
+    var hs2 = try Noise.Handshake.init(alice.wg_private, alice.wg_public, relay.public);
+    defer hs2.deinit();
+    var eph2: [32]u8 = undefined;
+    zio().random(&eph2);
+    var ts2 = std.mem.zeroes([12]u8);
+    std.mem.writeInt(u64, ts2[0..8], 0x4000000000000002, .big);
+    const init2 = try hs2.createInitiationWithEntropy(11, eph2, ts2);
+    const resp2 = core.handleInitiation(std.mem.asBytes(&init2), addr(1, 4001), 20) orelse return error.NoResponse;
+    try hs2.consumeResponse(&resp2);
+
+    // Rotating Alice's WG key gets a new Conn with fresh precomputed_ss.
+    var new_priv = @as([32]u8, @splat(0x79));
+    new_priv[0] &= 248;
+    new_priv[31] &= 127;
+    new_priv[31] |= 64;
+    const new_pub = X25519.recoverPublicKey(new_priv);
+    const new_binding = try Binding.signWithSeed(@as([32]u8, @splat(1)), new_pub);
+    try testing.expect(core.claim(.{ .identity = alice.identity, .wg_binding = new_binding }, 30));
+    const conn_new = core.connOf(new_pub).?;
+    try testing.expect(conn_new.precomputed_ss == null);
+
+    var hs3 = try Noise.Handshake.init(new_priv, new_pub, relay.public);
+    defer hs3.deinit();
+    var eph3: [32]u8 = undefined;
+    zio().random(&eph3);
+    var ts3 = std.mem.zeroes([12]u8);
+    std.mem.writeInt(u64, ts3[0..8], 0x4000000000000003, .big);
+    const init3 = try hs3.createInitiationWithEntropy(12, eph3, ts3);
+    const resp3 = core.handleInitiation(std.mem.asBytes(&init3), addr(1, 4002), 30) orelse return error.NoResponse;
+    try hs3.consumeResponse(&resp3);
+    const expected_new_ss = try X25519.scalarmult(relay.private, new_pub);
+    try testing.expectEqualSlices(u8, &expected_new_ss, &conn_new.precomputed_ss.?);
+}
+
+test "R-4 Claim conn_idx generation check handles Conn eviction and slot reuse safely" {
+    var relay = try TestRelay.init();
+    var config = smallConfig();
+    config.max_clients = 4;
+    config.max_unproven = 2;
+    config.max_claims = 8;
+    var core = try relay.core(config);
+    defer core.deinit();
+
+    var alice = try TestClient.init(1);
+    var bob = try TestClient.init(2);
+    var carol = try TestClient.init(3);
+    var dave = try TestClient.init(4);
+
+    try proveClient(&core, relay.public, &alice, addr(1, 4000), 0);
+    try proveClient(&core, relay.public, &bob, addr(2, 4000), 0);
+    // Carol claims (unproven) at slot X; Dave & Eve evict Carol's unproven Conn slot.
+    try testing.expect(core.claim(carol.claimInput(), 0));
+    try testing.expect(core.claim(dave.claimInput(), 0));
+    var eve = try TestClient.init(5);
+    try testing.expect(core.claim(eve.claimInput(), 0)); // evicts Carol's unproven Conn
+
+    // Eve proves into Carol's recycled Conn slot (same slot index, bumped generation!).
+    const eve_init = try eve.initiation(relay.public);
+    try testing.expect(core.handleInitiation(&eve_init, addr(5, 4000), 1) != null);
+
+    // Carol's stale Claim must NEVER alias Eve's proven Conn slot!
+    try testing.expect(core.endpointOf(carol.identity) == null);
+    try testing.expectEqual(Route{ .drop = .unknown_destination }, core.route(alice.identity, carol.identity, 100, addr(1, 4000), 2));
+    try testing.expectEqual(Route{ .drop = .spoofed_sender }, core.route(carol.identity, bob.identity, 100, addr(5, 4000), 2));
+    // Eve herself forwards cleanly.
+    try testing.expect(core.route(eve.identity, bob.identity, 100, addr(5, 4000), 2) == .forward);
+}
+
+test "P0-9 recheck preserves cert_expires_at on trust_epoch bump and enforces expiry and org revocation" {
+    var relay = try TestRelay.init();
+    var config = smallConfig();
+    config.cert_skew_s = 60;
+    var core = try relay.core(config);
+    defer core.deinit();
+
+    const org = Org.generateOrgKeyPair();
+    relay.admission.trusted_org = org.public_key.toBytes();
+
+    var alice = try TestClient.init(1);
+    var bob = try TestClient.init(2);
+    // Simulate an --opaque relay where `admits(alice)` returns false (not in
+    // membership or authorized_keys) so admission relies solely on the org cert.
+    relay.admission.denied = alice.identity;
+
+    const now_s = wallSeconds();
+    const expires_at = now_s + 100;
+    const cert = try Org.issueCertificateV2(org, alice.identity, alice.wg_public, "alice", expires_at);
+    var cert_wire: [messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
+    cert.serialize(&cert_wire);
+
+    try testing.expect(core.claim(.{ .identity = alice.identity, .org_cert = &cert_wire }, 0));
+    const alice_init = try alice.initiation(relay.public);
+    try testing.expect(core.handleInitiation(&alice_init, addr(1, 4000), 0) != null);
+    try proveClient(&core, relay.public, &bob, addr(2, 4000), 0);
+
+    // Trust epoch bump (e.g., unrelated reload): cert is still valid and org is
+    // trusted, so Alice stays admitted AND her cert_expires_at is NOT zeroed!
+    core.bumpTrustEpoch();
+    try testing.expect(core.route(alice.identity, bob.identity, 100, addr(1, 4000), 1) == .forward);
+    try testing.expectEqual(expires_at, core.claimOf(alice.identity).?.cert_expires_at);
+
+    // Once past expiry + skew, Alice is dropped because cert_expires_at survived recheck().
+    core.claimOf(alice.identity).?.cert_expires_at = now_s - config.cert_skew_s - 5;
+    try testing.expectEqual(Route{ .drop = .not_admitted }, core.route(alice.identity, bob.identity, 100, addr(1, 4000), 2));
+
+    // Restore valid expiry, then revoke Alice via org revocation + epoch bump -> dropped.
+    core.claimOf(alice.identity).?.cert_expires_at = expires_at;
+    relay.admission.revoked_node = alice.identity;
+    core.bumpTrustEpoch();
+    try testing.expectEqual(Route{ .drop = .not_admitted }, core.route(alice.identity, bob.identity, 100, addr(1, 4000), 3));
+
+    // Unrevoke Alice, then untrust the org + epoch bump -> dropped.
+    relay.admission.revoked_node = null;
+    core.bumpTrustEpoch();
+    try testing.expect(core.route(alice.identity, bob.identity, 100, addr(1, 4000), 4) == .forward);
+    relay.admission.trusted_org = null;
+    core.bumpTrustEpoch();
+    try testing.expectEqual(Route{ .drop = .not_admitted }, core.route(alice.identity, bob.identity, 100, addr(1, 4000), 5));
+}
+
+test "R-4 integer TokenBucket supports fractional rates without float division" {
+    const spec = BucketSpec.init(0.5, 2.0);
+    var b = TokenBucket.full(spec, 0);
+    try testing.expect(b.take(spec, 1, 0));
+    try testing.expect(b.take(spec, 1, 0));
+    try testing.expect(!b.take(spec, 1, 0));
+    // After 1s at 0.5/s: only 0.5 tokens — still not enough for 1.
+    try testing.expect(!b.take(spec, 1, ns_per_s));
+    // After 2.1s at 0.5/s: >= 1 token — allowed!
+    try testing.expect(b.take(spec, 1, 21 * (ns_per_s / 10)));
+    try testing.expect(!b.take(spec, 1, 21 * (ns_per_s / 10)));
+}
+
+test "P0-9 forged non-delegated cert copy cannot strip cert_issuer_pubkey or bypass issuer revocation" {
+    var relay = try TestRelay.init();
+    var core = try relay.core(smallConfig());
+    defer core.deinit();
+
+    const org = Org.generateOrgKeyPair();
+    const issuer = Org.generateOrgKeyPair();
+    relay.admission.trusted_org = org.public_key.toBytes();
+
+    var alice = try TestClient.init(1);
+    var bob = try TestClient.init(2);
+    // Simulate --opaque relay where admission depends solely on the delegated org cert.
+    relay.admission.denied = alice.identity;
+
+    const now_s = wallSeconds();
+    const expires_at = now_s + 300;
+    const cert = try Org.issueDelegatedCertificateV2(org, issuer, alice.identity, alice.wg_public, "alice", expires_at);
+    var cert_wire: [messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
+    cert.serialize(&cert_wire);
+
+    try testing.expect(core.claim(.{ .identity = alice.identity, .org_cert = &cert_wire }, 0));
+    const alice_init = try alice.initiation(relay.public);
+    try testing.expect(core.handleInitiation(&alice_init, addr(1, 4000), 0) != null);
+    try proveClient(&core, relay.public, &bob, addr(2, 4000), 0);
+
+    // Delegated issuer is recorded on the claim.
+    try testing.expectEqualSlices(u8, &issuer.public_key.toBytes(), &core.claimOf(alice.identity).?.cert_issuer_pubkey.?);
+
+    // Attacker modifies the wire cert to clear CERT_FLAG_DELEGATED (byte 122 bit 0)
+    // while keeping wg, expires_at, and org_pubkey identical (invalid signature).
+    var forged = cert;
+    forged.flags &= ~Org.CERT_FLAG_DELEGATED;
+    forged.issuer_pubkey = std.mem.zeroes([32]u8);
+    var forged_wire: [messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
+    forged.serialize(&forged_wire);
+
+    // Presenting the tampered cert must NOT match `seen` or strip `cert_issuer_pubkey`.
+    try testing.expect(core.claim(.{ .identity = alice.identity, .org_cert = &forged_wire }, 1));
+    try testing.expect(core.claimOf(alice.identity).?.cert_issuer_pubkey != null);
+    try testing.expectEqualSlices(u8, &issuer.public_key.toBytes(), &core.claimOf(alice.identity).?.cert_issuer_pubkey.?);
+
+    // Revoking the delegated issuer + bumping trust epoch must drop Alice's frames!
+    relay.admission.revoked_node = issuer.public_key.toBytes();
+    core.bumpTrustEpoch();
+    try testing.expectEqual(Route{ .drop = .not_admitted }, core.route(alice.identity, bob.identity, 100, addr(1, 4000), 2));
+
+    // A fresh claim presenting a cert from the revoked issuer must also be rejected.
+    const carol = try TestClient.init(3);
+    const carol_cert = try Org.issueDelegatedCertificateV2(org, issuer, carol.identity, carol.wg_public, "carol", expires_at);
+    var carol_wire: [messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
+    carol_cert.serialize(&carol_wire);
+    try testing.expect(!core.claim(.{ .identity = carol.identity, .org_cert = &carol_wire }, 3));
 }
