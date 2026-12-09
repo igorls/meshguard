@@ -82,6 +82,31 @@ fn setNonBlocking(fd: posix.socket_t) !void {
     }
 }
 
+fn setCloexec(fd: posix.socket_t) !void {
+    const flags = posix.system.fcntl(fd, posix.F.GETFD, @as(usize, 0));
+    switch (posix.errno(flags)) {
+        .SUCCESS => {},
+        else => return error.SocketSetupFailed,
+    }
+
+    const rc = posix.system.fcntl(
+        fd,
+        posix.F.SETFD,
+        @as(usize, @intCast(flags)) | @as(usize, std.c.FD_CLOEXEC),
+    );
+    switch (posix.errno(rc)) {
+        .SUCCESS => {},
+        else => return error.SocketSetupFailed,
+    }
+}
+
+fn setNoSigpipe(fd: posix.socket_t) void {
+    if (comptime builtin.target.os.tag == .macos) {
+        var one: c_int = 1;
+        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+}
+
 fn closeSocket(fd: posix.socket_t) void {
     _ = std.c.close(fd);
 }
@@ -122,25 +147,234 @@ fn initUnixSocketAddress(path: []const u8) !UnixSocketAddress {
 }
 
 fn writeSocket(fd: posix.socket_t, data: []const u8) void {
-    _ = std.c.write(fd, data.ptr, data.len);
-}
-
-/// Write a whole response; large transfer responses exceed one socket buffer.
-fn writeAllSocket(fd: posix.socket_t, data: []const u8) void {
-    var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-    const deadline = nowMilliSecs() + 2000;
+    const flags: u32 = if (comptime is_linux or builtin.target.os.tag == .freebsd)
+        std.c.MSG.NOSIGNAL
+    else
+        0;
     var sent: usize = 0;
     while (sent < data.len) {
-        const n = std.c.write(fd, data[sent..].ptr, data.len - sent);
+        const n = std.c.send(fd, data[sent..].ptr, data.len - sent, flags);
         if (n > 0) {
             sent += @intCast(n);
             continue;
         }
-        if (n < 0 and std.posix.errno(n) != .AGAIN and std.posix.errno(n) != .INTR) return;
-        const remaining: i32 = @intCast(@max(0, deadline - nowMilliSecs()));
-        if (remaining == 0) return;
-        fds[0].revents = 0;
-        _ = posix.poll(&fds, remaining) catch return;
+        if (n < 0 and posix.errno(n) == .INTR) continue;
+        return;
+    }
+}
+
+const NonBlockIoResult = union(enum) {
+    bytes: usize,
+    would_block,
+    eof,
+    failed,
+};
+
+fn readSocketNonBlocking(fd: posix.socket_t, out: []u8) NonBlockIoResult {
+    if (out.len == 0) return .{ .bytes = 0 };
+    var retries: usize = 0;
+    while (retries < 4) : (retries += 1) {
+        const n = std.c.read(fd, out.ptr, out.len);
+        if (n > 0) return .{ .bytes = @intCast(n) };
+        if (n == 0) return .eof;
+        switch (posix.errno(n)) {
+            .INTR => continue,
+            .AGAIN => return .would_block,
+            else => return .failed,
+        }
+    }
+    return .would_block;
+}
+
+fn sendSocketNonBlocking(fd: posix.socket_t, data: []const u8) NonBlockIoResult {
+    if (data.len == 0) return .{ .bytes = 0 };
+    const flags: u32 = if (comptime is_linux or builtin.target.os.tag == .freebsd)
+        std.c.MSG.NOSIGNAL
+    else
+        0;
+    var retries: usize = 0;
+    while (retries < 4) : (retries += 1) {
+        const n = std.c.send(fd, data.ptr, data.len, flags);
+        if (n > 0) return .{ .bytes = @intCast(n) };
+        if (n == 0) return .would_block;
+        switch (posix.errno(n)) {
+            .INTR => continue,
+            .AGAIN => return .would_block,
+            else => return .failed,
+        }
+    }
+    return .would_block;
+}
+
+fn acceptClientUnix(sock: posix.socket_t) ?posix.socket_t {
+    if (comptime is_windows) unreachable;
+    if (comptime is_linux) {
+        var retries: usize = 0;
+        while (retries < 4) : (retries += 1) {
+            const rc = std.os.linux.accept4(
+                sock,
+                null,
+                null,
+                std.os.linux.SOCK.NONBLOCK | std.os.linux.SOCK.CLOEXEC,
+            );
+            const sgn: isize = @bitCast(rc);
+            if (sgn < 0) {
+                const err: posix.E = @fromBackingInt(@intCast(@as(u16, @intCast(-sgn))));
+                if (err == .INTR) continue;
+                return null;
+            }
+            return @intCast(rc);
+        }
+        return null;
+    } else {
+        var retries: usize = 0;
+        while (retries < 4) : (retries += 1) {
+            const client = std.c.accept(sock, null, null);
+            if (client < 0) {
+                if (posix.errno(client) == .INTR) continue;
+                return null;
+            }
+            setNonBlocking(client) catch {
+                closeSocket(client);
+                return null;
+            };
+            setCloexec(client) catch {
+                closeSocket(client);
+                return null;
+            };
+            setNoSigpipe(client);
+            return client;
+        }
+        return null;
+    }
+}
+
+const UnixMuxInterest = enum(u8) {
+    none = 0,
+    read = 1,
+    write = 2,
+};
+
+fn unixMuxCreate() posix.fd_t {
+    if (comptime is_windows) unreachable;
+    if (comptime is_linux) {
+        const rc = std.os.linux.epoll_create1(std.os.linux.EPOLL.CLOEXEC);
+        const sgn: isize = @bitCast(rc);
+        if (sgn < 0) return -1;
+        return @intCast(rc);
+    }
+    if (comptime has_getpeereid) {
+        const kq = std.c.kqueue();
+        if (kq < 0) return -1;
+        setCloexec(kq) catch {
+            closeSocket(kq);
+            return -1;
+        };
+        return kq;
+    }
+    return -1;
+}
+
+fn unixMuxAdd(mux_fd: posix.fd_t, fd: posix.socket_t, interest: UnixMuxInterest) bool {
+    if (comptime is_windows) unreachable;
+    if (mux_fd < 0 or interest == .none) return false;
+    if (comptime is_linux) {
+        const io_ev: u32 = if (interest == .read) std.os.linux.EPOLL.IN else std.os.linux.EPOLL.OUT;
+        var ev = std.os.linux.epoll_event{
+            .events = io_ev | std.os.linux.EPOLL.ERR | std.os.linux.EPOLL.HUP,
+            .data = .{ .fd = fd },
+        };
+        const rc = std.os.linux.epoll_ctl(mux_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev);
+        return @as(isize, @bitCast(rc)) == 0;
+    }
+    if (comptime has_getpeereid) {
+        const filter: i16 = if (interest == .read) @as(i16, std.c.EVFILT.READ) else @as(i16, std.c.EVFILT.WRITE);
+        var change = [_]std.c.Kevent{.{
+            .ident = @intCast(fd),
+            .filter = filter,
+            .flags = std.c.EV.ADD | std.c.EV.ENABLE,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        }};
+        var empty: [1]std.c.Kevent = undefined;
+        return std.c.kevent(mux_fd, &change, 1, &empty, 0, null) >= 0;
+    }
+    return false;
+}
+
+fn unixMuxUpdate(mux_fd: posix.fd_t, fd: posix.socket_t, old_interest: UnixMuxInterest, new_interest: UnixMuxInterest) bool {
+    if (comptime is_windows) unreachable;
+    if (mux_fd < 0 or new_interest == .none) return false;
+    if (old_interest == new_interest) return true;
+    if (comptime is_linux) {
+        const io_ev: u32 = if (new_interest == .read) std.os.linux.EPOLL.IN else std.os.linux.EPOLL.OUT;
+        var ev = std.os.linux.epoll_event{
+            .events = io_ev | std.os.linux.EPOLL.ERR | std.os.linux.EPOLL.HUP,
+            .data = .{ .fd = fd },
+        };
+        const rc = std.os.linux.epoll_ctl(mux_fd, std.os.linux.EPOLL.CTL_MOD, fd, &ev);
+        return @as(isize, @bitCast(rc)) == 0;
+    }
+    if (comptime has_getpeereid) {
+        var changes: [2]std.c.Kevent = undefined;
+        var count: c_int = 0;
+        if (old_interest != .none) {
+            changes[@intCast(count)] = .{
+                .ident = @intCast(fd),
+                .filter = if (old_interest == .read) @as(i16, std.c.EVFILT.READ) else @as(i16, std.c.EVFILT.WRITE),
+                .flags = std.c.EV.DELETE,
+                .fflags = 0,
+                .data = 0,
+                .udata = 0,
+            };
+            count += 1;
+        }
+        changes[@intCast(count)] = .{
+            .ident = @intCast(fd),
+            .filter = if (new_interest == .read) @as(i16, std.c.EVFILT.READ) else @as(i16, std.c.EVFILT.WRITE),
+            .flags = std.c.EV.ADD | std.c.EV.ENABLE,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        };
+        count += 1;
+        var empty: [1]std.c.Kevent = undefined;
+        return std.c.kevent(mux_fd, &changes, count, &empty, 0, null) >= 0;
+    }
+    return false;
+}
+
+fn unixMuxRemove(mux_fd: posix.fd_t, fd: posix.socket_t, old_interest: UnixMuxInterest) void {
+    if (comptime is_windows) unreachable;
+    if (mux_fd < 0 or old_interest == .none) return;
+    if (comptime is_linux) {
+        _ = std.os.linux.epoll_ctl(mux_fd, std.os.linux.EPOLL.CTL_DEL, fd, null);
+    } else if (comptime has_getpeereid) {
+        var change = [_]std.c.Kevent{.{
+            .ident = @intCast(fd),
+            .filter = if (old_interest == .read) @as(i16, std.c.EVFILT.READ) else @as(i16, std.c.EVFILT.WRITE),
+            .flags = std.c.EV.DELETE,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        }};
+        var empty: [1]std.c.Kevent = undefined;
+        _ = std.c.kevent(mux_fd, &change, 1, &empty, 0, null);
+    }
+}
+
+fn unixMuxDrain(mux_fd: posix.fd_t) void {
+    if (comptime is_windows) unreachable;
+    if (mux_fd < 0) return;
+    if (comptime is_linux) {
+        var events: [MAX_UNIX_CLIENTS + 2]std.os.linux.epoll_event = undefined;
+        _ = std.os.linux.epoll_wait(mux_fd, &events, @intCast(events.len), 0);
+    } else if (comptime has_getpeereid) {
+        var empty_changes: [1]std.c.Kevent = undefined;
+        var events: [MAX_UNIX_CLIENTS + 2]std.c.Kevent = undefined;
+        const zero_ts = std.c.timespec{ .sec = 0, .nsec = 0 };
+        _ = std.c.kevent(mux_fd, &empty_changes, 0, &events, @intCast(events.len), &zero_ts);
     }
 }
 
@@ -178,17 +412,51 @@ const win = if (is_windows) struct {
     extern "kernel32" fn WaitNamedPipeW(lpNamedPipeName: LPCWSTR, nTimeOut: DWORD) callconv(.winapi) BOOL;
     extern "kernel32" fn CancelSynchronousIo(hThread: HANDLE) callconv(.winapi) BOOL;
     extern "kernel32" fn GetNamedPipeServerProcessId(Pipe: HANDLE, ServerProcessId: *DWORD) callconv(.winapi) BOOL;
+    extern "kernel32" fn GetNamedPipeClientProcessId(Pipe: HANDLE, ClientProcessId: *DWORD) callconv(.winapi) BOOL;
     extern "kernel32" fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) callconv(.winapi) ?HANDLE;
     extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
+    extern "kernel32" fn GetCurrentThread() callconv(.winapi) HANDLE;
+    extern "kernel32" fn LocalFree(hMem: ?*anyopaque) callconv(.winapi) ?*anyopaque;
     extern "advapi32" fn OpenProcessToken(ProcessHandle: HANDLE, DesiredAccess: DWORD, TokenHandle: *HANDLE) callconv(.winapi) BOOL;
+    extern "advapi32" fn OpenThreadToken(ThreadHandle: HANDLE, DesiredAccess: DWORD, OpenAsSelf: BOOL, TokenHandle: *HANDLE) callconv(.winapi) BOOL;
+    extern "advapi32" fn ImpersonateNamedPipeClient(hNamedPipe: HANDLE) callconv(.winapi) BOOL;
+    extern "advapi32" fn RevertToSelf() callconv(.winapi) BOOL;
     extern "advapi32" fn GetTokenInformation(TokenHandle: HANDLE, TokenInformationClass: c_int, TokenInformation: ?*anyopaque, TokenInformationLength: DWORD, ReturnLength: *DWORD) callconv(.winapi) BOOL;
     extern "advapi32" fn EqualSid(pSid1: *anyopaque, pSid2: *anyopaque) callconv(.winapi) BOOL;
     extern "advapi32" fn IsWellKnownSid(pSid: *anyopaque, WellKnownSidType: c_int) callconv(.winapi) BOOL;
     extern "advapi32" fn CreateWellKnownSid(WellKnownSidType: c_int, DomainSid: ?*anyopaque, pSid: ?*anyopaque, cbSid: *DWORD) callconv(.winapi) BOOL;
     extern "advapi32" fn DuplicateToken(ExistingTokenHandle: HANDLE, ImpersonationLevel: c_int, DuplicateTokenHandle: *HANDLE) callconv(.winapi) BOOL;
     extern "advapi32" fn CheckTokenMembership(TokenHandle: ?HANDLE, SidToCheck: *anyopaque, IsMember: *BOOL) callconv(.winapi) BOOL;
+    extern "advapi32" fn ConvertSidToStringSidW(Sid: *anyopaque, StringSid: *?[*]u16) callconv(.winapi) BOOL;
+    extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        StringSecurityDescriptor: LPCWSTR,
+        StringSDRevision: DWORD,
+        SecurityDescriptor: *?*anyopaque,
+        SecurityDescriptorSize: ?*DWORD,
+    ) callconv(.winapi) BOOL;
+    extern "advapi32" fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        SecurityDescriptor: *anyopaque,
+        RequestedStringSDRevision: DWORD,
+        SecurityInformation: DWORD,
+        StringSecurityDescriptor: *?[*]u16,
+        StringSecurityDescriptorLen: ?*DWORD,
+    ) callconv(.winapi) BOOL;
+    extern "advapi32" fn GetKernelObjectSecurity(
+        Handle: HANDLE,
+        RequestedInformation: DWORD,
+        pSecurityDescriptor: ?*anyopaque,
+        nLength: DWORD,
+        lpnLengthNeeded: *DWORD,
+    ) callconv(.winapi) BOOL;
+
+    const SECURITY_ATTRIBUTES = extern struct {
+        nLength: DWORD,
+        lpSecurityDescriptor: ?*anyopaque,
+        bInheritHandle: BOOL,
+    };
 
     const FALSE: BOOL = @fromBackingInt(@intCast(0));
+    const TRUE: BOOL = @fromBackingInt(@intCast(1));
     const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
     const TOKEN_QUERY: DWORD = 0x0008;
     const TOKEN_DUPLICATE: DWORD = 0x0002;
@@ -197,6 +465,11 @@ const win = if (is_windows) struct {
     const WinLocalSystemSid: c_int = 22;
     const WinBuiltinAdministratorsSid: c_int = 26;
     const SECURITY_MAX_SID_SIZE: usize = 68;
+    const SDDL_REVISION_1: DWORD = 1;
+    const DACL_SECURITY_INFORMATION: DWORD = 0x00000004;
+    const PIPE_REJECT_REMOTE_CLIENTS: DWORD = 0x00000008;
+    const PIPE_BUFFER_SIZE: DWORD = 65536;
+    const ERROR_ACCESS_DENIED: windows.Win32Error = @fromBackingInt(@intCast(5));
     /// CreateFileW flags: ask for identification-level impersonation only, so a
     /// rogue pipe server cannot impersonate the connecting (administrator) client.
     const SECURITY_SQOS_PRESENT: DWORD = 0x00100000;
@@ -218,6 +491,97 @@ pub const MAX_TRANSFER_IO: usize = 48 * 1024;
 /// Command and response lines, sized for base64 transfer payloads.
 pub const MAX_COMMAND_LINE: usize = MAX_TRANSFER_IO * 4 / 3 + 1024;
 pub const MAX_RESPONSE_LINE: usize = MAX_TRANSFER_IO * 4 / 3 + 1024;
+
+// Bounded non-blocking Unix client table parameters (P0-8).
+const MAX_UNIX_CLIENTS: usize = 32;
+const MAX_UNIX_ACCEPTS_PER_TICK: usize = 16;
+const MAX_UNIX_NON_OWNER_PER_UID: usize = 4;
+const MAX_UNIX_NON_OWNER_TOTAL: usize = 16;
+const NON_OWNER_MAX_LINE: usize = 256;
+const OWNER_INITIAL_READ_CAP: usize = 512;
+const MAX_UNIX_IO_STEPS_PER_CLIENT: usize = 8;
+const UNIX_CLIENT_READ_TIMEOUT_NS: i128 = 1000 * std.time.ns_per_ms;
+const UNIX_CLIENT_WRITE_TIMEOUT_NS: i128 = 1000 * std.time.ns_per_ms;
+
+const UnixClientState = enum {
+    empty,
+    reading,
+    writing,
+};
+
+const UnixClient = if (!is_windows) struct {
+    fd: posix.socket_t = -1,
+    state: UnixClientState = .empty,
+    uid: std.c.uid_t = 0,
+    owner_authorized: bool = false,
+    deadline_ns: i128 = 0,
+    mux_interest: UnixMuxInterest = .none,
+    read_buf: ?[]u8 = null,
+    read_len: usize = 0,
+    write_buf: ?[]u8 = null,
+    write_len: usize = 0,
+    write_pos: usize = 0,
+} else struct {};
+
+const RelayStatusSnapshot = struct {
+    active: bool = false,
+    forwarding: [32]u8 = undefined,
+    forwarding_len: usize = 0,
+    clients: usize = 0,
+    proven: usize = 0,
+    claims: usize = 0,
+    forwarded: u64 = 0,
+    proofs: u64 = 0,
+    handshakes_refused: u64 = 0,
+    dropped_unproven_sender: u64 = 0,
+    dropped_spoofed_sender: u64 = 0,
+    dropped_not_admitted: u64 = 0,
+    dropped_rate_limited: u64 = 0,
+    dropped_unknown_destination: u64 = 0,
+    dropped_overloaded: u64 = 0,
+
+    fn fromCore(core: *const RelayCore.RelayCore, forwarding: []const u8) RelayStatusSnapshot {
+        const s = core.stats;
+        var snap = RelayStatusSnapshot{
+            .active = true,
+            .clients = core.connCount(),
+            .proven = core.provenCount(),
+            .claims = core.claimCount(),
+            .forwarded = s.forwarded,
+            .proofs = s.proofs,
+            .handshakes_refused = s.handshakes_refused,
+            .dropped_unproven_sender = s.droppedFor(.unproven_sender),
+            .dropped_spoofed_sender = s.droppedFor(.spoofed_sender),
+            .dropped_not_admitted = s.droppedFor(.not_admitted),
+            .dropped_rate_limited = s.droppedFor(.rate_limited),
+            .dropped_unknown_destination = s.droppedFor(.unknown_destination),
+            .dropped_overloaded = s.droppedFor(.overloaded),
+        };
+        const n = @min(forwarding.len, snap.forwarding.len);
+        @memcpy(snap.forwarding[0..n], forwarding[0..n]);
+        snap.forwarding_len = n;
+        return snap;
+    }
+
+    fn format(self: *const RelayStatusSnapshot, buf: []u8) []const u8 {
+        if (!self.active) return "";
+        return std.fmt.bufPrint(buf, ",\"relay\":{{\"forwarding\":\"{s}\",\"clients\":{d},\"proven\":{d},\"claims\":{d},\"forwarded\":{d},\"proofs\":{d},\"handshakes_refused\":{d},\"dropped\":{{\"unproven_sender\":{d},\"spoofed_sender\":{d},\"not_admitted\":{d},\"rate_limited\":{d},\"unknown_destination\":{d},\"overloaded\":{d}}}}}", .{
+            self.forwarding[0..self.forwarding_len],
+            self.clients,
+            self.proven,
+            self.claims,
+            self.forwarded,
+            self.proofs,
+            self.handshakes_refused,
+            self.dropped_unproven_sender,
+            self.dropped_spoofed_sender,
+            self.dropped_not_admitted,
+            self.dropped_rate_limited,
+            self.dropped_unknown_destination,
+            self.dropped_overloaded,
+        }) catch "";
+    }
+};
 
 pub const QueuedMessage = struct {
     sender_pubkey: [32]u8,
@@ -516,17 +880,33 @@ pub const ControlSocket = struct {
     control_thread: ?std.Thread = null,
     windows_stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     windows_exited: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    windows_writing_reply: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     membership: *Membership.MembershipTable,
     our_pubkey: [32]u8,
     our_mesh_ip: [4]u8,
     stop_flag: ?*std.atomic.Value(bool) = null,
     our_wg_private: [32]u8,
-    /// Relay forwarding counters for STATUS. Read without the event loop's
-    /// cooperation on Windows, so values may be momentarily stale.
+    /// Relay forwarding counters for STATUS. On Windows, `pollWindows()` snapshots
+    /// `relay_core` onto the main thread under `win_state_lock` so the pipe worker
+    /// never races main-thread `RelayCore` mutations (P0-7).
     relay_core: ?*const RelayCore.RelayCore = null,
     relay_forwarding: []const u8 = "none",
     /// Set by RELOAD; the event loop re-reads trust lists.
     reload_flag: ?*std.atomic.Value(bool) = null,
+
+    // Synchronized snapshot of main-thread-owned fields for the Windows pipe thread.
+    win_state_lock: std.Io.Mutex = .init,
+    win_relay_snapshot: RelayStatusSnapshot = .{},
+    win_reload_flag: ?*std.atomic.Value(bool) = null,
+    win_stop_flag: ?*std.atomic.Value(bool) = null,
+    win_send_fn: ?SendDatagramFn = null,
+    win_send_ctx: ?*anyopaque = null,
+    win_polled_once: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    // Bounded non-blocking Unix client table + OS readiness multiplexer (P0-8).
+    unix_mux_fd: if (is_windows) i32 else posix.fd_t = -1,
+    unix_clients: if (is_windows) [0]UnixClient else [MAX_UNIX_CLIENTS]UnixClient = if (is_windows) .{} else @splat(.{}),
+    unix_active_clients: usize = 0,
 
     // In-memory incoming legacy message queue (unframed / non-MGAPP1 plaintext)
     queue: [MAX_QUEUED_MESSAGES]QueuedMessage = undefined,
@@ -592,6 +972,9 @@ pub const ControlSocket = struct {
 
     pub fn setStopFlag(self: *ControlSocket, stop_flag: *std.atomic.Value(bool)) void {
         self.stop_flag = stop_flag;
+        self.win_state_lock.lockUncancelable(zio());
+        defer self.win_state_lock.unlock(zio());
+        self.win_stop_flag = stop_flag;
     }
 
     /// Demux incoming decrypted 0x50 plaintext.
@@ -732,6 +1115,12 @@ pub const ControlSocket = struct {
     pub fn setSendHandler(self: *ControlSocket, ctx: *anyopaque, send_fn: SendDatagramFn) void {
         self.send_ctx = ctx;
         self.send_fn = send_fn;
+        {
+            self.win_state_lock.lockUncancelable(zio());
+            defer self.win_state_lock.unlock(zio());
+            self.win_send_ctx = ctx;
+            self.win_send_fn = send_fn;
+        }
         // `self` is at its final address once the daemon wires its sender.
         self.transfers.setSender(self, transferSend);
     }
@@ -747,9 +1136,13 @@ pub const ControlSocket = struct {
         return self.server orelse -1;
     }
 
-    /// Alias of `listenerFd()` for event loops multiplexing the control listener
-    /// with UDP/TUN sockets and calling `pollNow()` only when readable (R-2).
+    /// Descriptor for event loops multiplexing control socket readiness with UDP/TUN
+    /// sockets and calling `pollNow()` only when readable (R-2 / P0-8).
+    /// On Unix, returns the epoll/kqueue fd aggregating both the listening socket and
+    /// any active non-blocking client sockets so split writes wake the loop promptly.
     pub fn getPollFd(self: *const ControlSocket) if (is_windows) i32 else posix.fd_t {
+        if (comptime is_windows) return -1;
+        if (self.unix_mux_fd >= 0) return self.unix_mux_fd;
         return self.listenerFd();
     }
 
@@ -760,7 +1153,13 @@ pub const ControlSocket = struct {
     }
 
     /// Drive transfer retransmission and expiry. Call from every event loop iteration.
+    /// Also reaps timed-out Unix control clients when any are active (P0-8).
     pub fn tickTransfers(self: *ControlSocket) void {
+        if (comptime !is_windows) {
+            if (self.unix_active_clients > 0) {
+                _ = self.reapExpiredUnixClients(nowMonotonicNs());
+            }
+        }
         if (!self.transfers_touched.load(.acquire)) return;
         self.transfers.tick(nowMonotonicNs());
     }
@@ -781,17 +1180,19 @@ pub const ControlSocket = struct {
     }
 
     fn listenUnix(self: *ControlSocket) !void {
+        if (comptime is_windows) unreachable;
         try removeStaleUnixSocket(self.socket_path);
 
         const addr = try initUnixSocketAddress(self.socket_path);
         const sock_type = if (comptime is_linux)
-            posix.SOCK.STREAM | posix.SOCK.NONBLOCK
+            posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC
         else
             posix.SOCK.STREAM;
         const sock = try linuxSocket(posix.AF.UNIX, sock_type, 0);
         errdefer closeSocket(sock);
         if (comptime !is_linux) {
             try setNonBlocking(sock);
+            try setCloexec(sock);
         }
 
         // The socket is created world-writable (0666): STATUS and PEERS are public,
@@ -810,43 +1211,114 @@ pub const ControlSocket = struct {
             return error.ListenFailed;
         }
 
+        const mux_fd = unixMuxCreate();
+        if (mux_fd >= 0) {
+            if (unixMuxAdd(mux_fd, sock, .read)) {
+                self.unix_mux_fd = mux_fd;
+            } else {
+                closeSocket(mux_fd);
+                self.unix_mux_fd = -1;
+            }
+        } else {
+            self.unix_mux_fd = -1;
+        }
+
         self.server = sock;
         self.bound_socket_stat = bound_stat;
+    }
+
+    fn syncWindowsState(self: *ControlSocket) void {
+        const snap = if (self.relay_core) |core|
+            RelayStatusSnapshot.fromCore(core, self.relay_forwarding)
+        else
+            RelayStatusSnapshot{};
+        self.win_state_lock.lockUncancelable(zio());
+        defer self.win_state_lock.unlock(zio());
+        self.win_relay_snapshot = snap;
+        self.win_reload_flag = self.reload_flag;
+        self.win_stop_flag = self.stop_flag;
+        self.win_send_fn = self.send_fn;
+        self.win_send_ctx = self.send_ctx;
     }
 
     fn listenWindows(self: *ControlSocket) !void {
         if (comptime !is_windows) return;
         var name_buf: [512]u16 = undefined;
         const pipe_name = try windowsPipeNameZ(self.socket_path, &name_buf);
+
+        // SECURITY (P0-7): enforce an explicit protected DACL allowing ONLY
+        // LocalSystem, elevated Builtin Administrators, and this daemon's user
+        // SID, and reject remote SMB clients. Never fall back to a NULL DACL.
+        const sd = try windowsPipeCreateSecurityDescriptor();
+        defer _ = win.LocalFree(sd);
+        var sa = win.SECURITY_ATTRIBUTES{
+            .nLength = @sizeOf(win.SECURITY_ATTRIBUTES),
+            .lpSecurityDescriptor = sd,
+            .bInheritHandle = win.FALSE,
+        };
+
         // Reserve the name synchronously: duplicate daemons must not share it.
         const pipe_handle = win.CreateNamedPipeW(
             pipe_name,
             0x00000003 | 0x00080000, // PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
-            0, // PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT
+            win.PIPE_REJECT_REMOTE_CLIENTS, // PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS
             1,
-            4096,
-            4096,
+            win.PIPE_BUFFER_SIZE,
+            win.PIPE_BUFFER_SIZE,
             5000,
-            null,
+            @ptrCast(&sa),
         );
         if (pipe_handle == win.windows.INVALID_HANDLE_VALUE) return error.BindFailed;
         errdefer _ = win.CloseHandle(pipe_handle);
+
+        // Snapshot main-thread fields before spawning the worker thread.
+        self.syncWindowsState();
+        self.win_polled_once.store(false, .release);
         self.windows_stopping.store(false, .release);
         self.windows_exited.store(false, .release);
+        self.windows_writing_reply.store(false, .release);
         self.control_thread = try std.Thread.spawn(.{}, controlThreadWindows, .{ self, pipe_handle });
         self.server = pipe_handle;
+    }
+
+    fn waitForInitialWindowsPoll(self: *ControlSocket, cmd: []const u8) void {
+        if (self.win_polled_once.load(.acquire)) return;
+        const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
+        const needs_sync = blk: {
+            self.win_state_lock.lockUncancelable(zio());
+            defer self.win_state_lock.unlock(zio());
+            if (std.mem.eql(u8, trimmed, "STATUS")) break :blk !self.win_relay_snapshot.active;
+            if (std.mem.eql(u8, trimmed, "RELOAD")) break :blk self.win_reload_flag == null;
+            break :blk false;
+        };
+        if (!needs_sync) return;
+
+        // `main.zig` wires `relay_core` and `reload_flag` immediately after `listen()`
+        // and enters the event loop where `pollWindows()` publishes them safely.
+        // Wait briefly for that first main-thread sync instead of returning a partial
+        // STATUS/RELOAD response during the startup window.
+        const deadline_ns = nowMonotonicNs() + 750 * std.time.ns_per_ms;
+        while (!self.win_polled_once.load(.acquire) and !self.windows_stopping.load(.acquire)) {
+            if (nowMonotonicNs() >= deadline_ns) break;
+            std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(5 * std.time.ns_per_ms), .awake) catch {};
+        }
     }
 
     fn controlThreadWindows(self: *ControlSocket, pipe_handle: win.HANDLE) void {
         defer self.windows_exited.store(true, .release);
         defer _ = win.DisconnectNamedPipe(pipe_handle);
         while (!self.windows_stopping.load(.acquire)) {
-            if (self.stop_flag) |flag| {
+            const stop_flag = blk: {
+                self.win_state_lock.lockUncancelable(zio());
+                defer self.win_state_lock.unlock(zio());
+                break :blk self.win_stop_flag;
+            };
+            if (stop_flag) |flag| {
                 if (!flag.load(.acquire)) break;
             }
 
             const connected = win.ConnectNamedPipe(pipe_handle, null);
-            if (connected == @as(win.BOOL, @fromBackingInt(@intCast(0)))) {
+            if (connected == win.FALSE) {
                 const err = win.GetLastError();
                 if (err != @as(win.windows.Win32Error, @fromBackingInt(@intCast(535)))) { // ERROR_PIPE_CONNECTED
                     _ = win.DisconnectNamedPipe(pipe_handle);
@@ -854,15 +1326,31 @@ pub const ControlSocket = struct {
                 }
             }
 
+            if (self.windows_stopping.load(.acquire)) {
+                _ = win.DisconnectNamedPipe(pipe_handle);
+                break;
+            }
+
+            // Defense-in-depth (P0-7): verify the connecting client's token SID
+            // instead of blindly trusting every pipe client as daemon owner.
+            const owner = windowsPipeClientAuthorized(pipe_handle);
+
             const buf = self.command_buf.?;
-            if (readWindowsLine(pipe_handle, buf)) |bytes_read| {
+            if (readWindowsLineWithStop(pipe_handle, buf, &self.windows_stopping)) |bytes_read| {
                 const cmd = std.mem.trimEnd(u8, buf[0..bytes_read], "\r\n");
+                self.waitForInitialWindowsPoll(cmd);
                 const resp_buf = self.response_buf.?;
-                const resp_len = self.formatCommandResponse(cmd, resp_buf, true);
+                // Mark reply-in-progress BEFORE executing the command: `STOP` clears
+                // `stop_flag`, which lets the main thread enter `deinit()` immediately;
+                // `deinit()` grants a brief grace window before CancelSynchronousIo so
+                // the client always receives its reply cleanly.
+                self.windows_writing_reply.store(true, .release);
+                defer self.windows_writing_reply.store(false, .release);
+                const resp_len = self.formatCommandResponseInternal(cmd, resp_buf, owner, true);
                 var written: usize = 0;
                 while (written < resp_len) {
                     var bytes_written: win.DWORD = 0;
-                    if (win.WriteFile(pipe_handle, @ptrCast(resp_buf[written..resp_len].ptr), @intCast(resp_len - written), &bytes_written, null) == @as(win.BOOL, @fromBackingInt(@intCast(0))) or bytes_written == 0) break;
+                    if (win.WriteFile(pipe_handle, @ptrCast(resp_buf[written..resp_len].ptr), @intCast(resp_len - written), &bytes_written, null) == win.FALSE or bytes_written == 0) break;
                     written += bytes_written;
                 }
                 if (resp_len > 0) _ = win.FlushFileBuffers(pipe_handle);
@@ -895,8 +1383,9 @@ pub const ControlSocket = struct {
     }
 
     fn pollUnix(self: *ControlSocket) bool {
+        if (comptime is_windows) unreachable;
         const sock = self.server orelse return false;
-        if (self.last_empty_poll_ns != 0) {
+        if (self.unix_active_clients == 0 and self.last_empty_poll_ns != 0) {
             const now = nowMonotonicNs();
             if (now - self.last_empty_poll_ns < EMPTY_POLL_THROTTLE_NS and self.poll_skips < EMPTY_POLL_MAX_SKIPS) {
                 self.poll_skips += 1;
@@ -907,42 +1396,404 @@ pub const ControlSocket = struct {
     }
 
     fn pollUnixNow(self: *ControlSocket, sock: posix.socket_t) bool {
+        if (comptime is_windows) unreachable;
+        const now_ns = nowMonotonicNs();
         var handled = false;
-        while (true) {
-            const client = std.c.accept(sock, null, null);
-            if (client < 0) break;
-            defer closeSocket(client);
-            self.handleClientUnix(client);
-            handled = true;
-            if (comptime !is_linux) break;
+
+        // 1. Advance existing non-blocking clients and reap expired ones first,
+        // freeing capacity for waiting connections on the same tick (P0-8).
+        if (self.unix_active_clients > 0) {
+            if (self.advanceUnixClients(now_ns)) handled = true;
         }
+
+        // 2. Accept a bounded batch of new non-blocking clients per tick.
+        if (self.acceptNewUnixClients(sock, now_ns)) handled = true;
+
+        // 3. Clear level-triggered mux ready list after draining sockets so
+        // `poll(getPollFd())` / `io_uring` will not busy-spin on idle clients.
+        unixMuxDrain(self.unix_mux_fd);
+
         self.poll_skips = 0;
-        self.last_empty_poll_ns = if (handled) 0 else nowMonotonicNs();
+        self.last_empty_poll_ns = if (handled or self.unix_active_clients > 0) 0 else now_ns;
         return handled;
     }
 
     fn pollWindows(self: *ControlSocket) bool {
-        _ = self;
+        self.syncWindowsState();
+        self.win_polled_once.store(true, .release);
         return false;
     }
 
-    fn handleClientUnix(self: *ControlSocket, client: posix.socket_t) void {
-        const buf = self.command_buf.?;
-        const n = readUnixLine(client, buf, 1000) catch return;
+    fn closeUnixClient(self: *ControlSocket, slot: *UnixClient) void {
+        if (comptime is_windows) unreachable;
+        if (slot.state == .empty) return;
+        if (slot.mux_interest != .none) {
+            unixMuxRemove(self.unix_mux_fd, slot.fd, slot.mux_interest);
+            slot.mux_interest = .none;
+        }
+        if (slot.fd >= 0) {
+            closeSocket(slot.fd);
+            slot.fd = -1;
+        }
+        if (slot.read_buf) |b| {
+            self.allocator.free(b);
+            slot.read_buf = null;
+        }
+        if (slot.write_buf) |b| {
+            self.allocator.free(b);
+            slot.write_buf = null;
+        }
+        slot.read_len = 0;
+        slot.write_len = 0;
+        slot.write_pos = 0;
+        slot.state = .empty;
+        if (self.unix_active_clients > 0) self.unix_active_clients -= 1;
+    }
 
-        const cmd = std.mem.trimEnd(u8, buf[0..n], "\r\n");
-        const resp_buf = self.response_buf.?;
-        // The socket itself is world-writable so that any local user can read STATUS
-        // and PEERS. Everything that acts as this node (messaging, transfers, reload,
-        // stop) requires the daemon owner: same uid, or root.
-        const owner = stopAuthorizedUnix(client);
-        const resp_len = self.formatCommandResponse(cmd, resp_buf, owner);
-        if (resp_len > 0) {
-            writeAllSocket(client, resp_buf[0..resp_len]);
+    fn reapExpiredUnixClients(self: *ControlSocket, now_ns: i128) bool {
+        if (comptime is_windows) unreachable;
+        var reaped = false;
+        for (&self.unix_clients) |*slot| {
+            if (slot.state != .empty and now_ns >= slot.deadline_ns) {
+                self.closeUnixClient(slot);
+                reaped = true;
+            }
+        }
+        return reaped;
+    }
+
+    fn selectUnixClientSlot(clients: []const UnixClient, uid: std.c.uid_t, owner_authorized: bool) ?usize {
+        if (comptime is_windows) unreachable;
+        var free_slot: ?usize = null;
+        var non_owner_total: usize = 0;
+        var uid_active: usize = 0;
+        for (clients, 0..) |c, i| {
+            if (c.state == .empty) {
+                if (free_slot == null) free_slot = i;
+                continue;
+            }
+            if (!c.owner_authorized) {
+                non_owner_total += 1;
+                if (c.uid == uid) uid_active += 1;
+            }
+        }
+        if (!owner_authorized) {
+            if (non_owner_total >= MAX_UNIX_NON_OWNER_TOTAL) return null;
+            if (uid_active >= MAX_UNIX_NON_OWNER_PER_UID) return null;
+        }
+        return free_slot;
+    }
+
+    fn unixMaxLineForClient(owner_authorized: bool) usize {
+        return if (owner_authorized) MAX_COMMAND_LINE else NON_OWNER_MAX_LINE;
+    }
+
+    fn acceptNewUnixClients(self: *ControlSocket, sock: posix.socket_t, now_ns: i128) bool {
+        if (comptime is_windows) unreachable;
+        const cmd_scratch = self.command_buf.?;
+        const resp_scratch = self.response_buf.?;
+        var handled = false;
+        var accepted: usize = 0;
+
+        while (accepted < MAX_UNIX_ACCEPTS_PER_TICK) : (accepted += 1) {
+            const client_fd = acceptClientUnix(sock) orelse break;
+            handled = true;
+
+            const peer = peerCredUnix(client_fd) orelse UnixPeerInfo{
+                .uid = std.math.maxInt(std.c.uid_t),
+                .owner_authorized = false,
+            };
+            const slot_idx = selectUnixClientSlot(&self.unix_clients, peer.uid, peer.owner_authorized) orelse {
+                closeSocket(client_fd);
+                continue;
+            };
+
+            const max_line = unixMaxLineForClient(peer.owner_authorized);
+
+            // Fast path: most local CLI requests arrive in one datagram-sized write.
+            // Try non-blocking read -> execute -> non-blocking write without allocating
+            // a slot buffer or touching epoll/kqueue.
+            switch (readSocketNonBlocking(client_fd, cmd_scratch[0..max_line])) {
+                .eof, .failed => {
+                    closeSocket(client_fd);
+                    continue;
+                },
+                .would_block => {
+                    // Client connected but sent 0 bytes yet: park in slot with 0 heap bytes.
+                    const slot = &self.unix_clients[slot_idx];
+                    slot.* = .{
+                        .fd = client_fd,
+                        .state = .reading,
+                        .uid = peer.uid,
+                        .owner_authorized = peer.owner_authorized,
+                        .deadline_ns = now_ns + UNIX_CLIENT_READ_TIMEOUT_NS,
+                        .mux_interest = .none,
+                    };
+                    if (unixMuxAdd(self.unix_mux_fd, client_fd, .read)) {
+                        slot.mux_interest = .read;
+                    }
+                    self.unix_active_clients += 1;
+                },
+                .bytes => |n| {
+                    if (std.mem.indexOfScalar(u8, cmd_scratch[0..n], '\n')) |nl| {
+                        const cmd = std.mem.trimEnd(u8, cmd_scratch[0 .. nl + 1], "\r\n");
+                        const resp_len = self.formatCommandResponseInternal(cmd, resp_scratch, peer.owner_authorized, false);
+                        if (resp_len == 0) {
+                            closeSocket(client_fd);
+                            continue;
+                        }
+                        var sent: usize = 0;
+                        var write_failed = false;
+                        var steps: usize = 0;
+                        while (sent < resp_len and steps < MAX_UNIX_IO_STEPS_PER_CLIENT) : (steps += 1) {
+                            switch (sendSocketNonBlocking(client_fd, resp_scratch[sent..resp_len])) {
+                                .bytes => |wn| sent += wn,
+                                .would_block => break,
+                                .eof, .failed => {
+                                    write_failed = true;
+                                    break;
+                                },
+                            }
+                        }
+                        if (write_failed or sent >= resp_len) {
+                            closeSocket(client_fd);
+                            continue;
+                        }
+                        const rem = resp_len - sent;
+                        const wbuf = self.allocator.alloc(u8, rem) catch {
+                            closeSocket(client_fd);
+                            continue;
+                        };
+                        @memcpy(wbuf, resp_scratch[sent..resp_len]);
+                        const slot = &self.unix_clients[slot_idx];
+                        slot.* = .{
+                            .fd = client_fd,
+                            .state = .writing,
+                            .uid = peer.uid,
+                            .owner_authorized = peer.owner_authorized,
+                            .deadline_ns = now_ns + UNIX_CLIENT_WRITE_TIMEOUT_NS,
+                            .mux_interest = .none,
+                            .write_buf = wbuf,
+                            .write_len = rem,
+                            .write_pos = 0,
+                        };
+                        if (unixMuxAdd(self.unix_mux_fd, client_fd, .write)) {
+                            slot.mux_interest = .write;
+                        }
+                        self.unix_active_clients += 1;
+                    } else {
+                        // Partial command line without '\n'.
+                        if (n >= max_line) {
+                            closeSocket(client_fd);
+                            continue;
+                        }
+                        const init_cap = if (!peer.owner_authorized)
+                            NON_OWNER_MAX_LINE
+                        else
+                            @min(max_line, @max(OWNER_INITIAL_READ_CAP, n * 2));
+                        const rbuf = self.allocator.alloc(u8, init_cap) catch {
+                            closeSocket(client_fd);
+                            continue;
+                        };
+                        @memcpy(rbuf[0..n], cmd_scratch[0..n]);
+                        const slot = &self.unix_clients[slot_idx];
+                        slot.* = .{
+                            .fd = client_fd,
+                            .state = .reading,
+                            .uid = peer.uid,
+                            .owner_authorized = peer.owner_authorized,
+                            .deadline_ns = now_ns + UNIX_CLIENT_READ_TIMEOUT_NS,
+                            .mux_interest = .none,
+                            .read_buf = rbuf,
+                            .read_len = n,
+                        };
+                        if (unixMuxAdd(self.unix_mux_fd, client_fd, .read)) {
+                            slot.mux_interest = .read;
+                        }
+                        self.unix_active_clients += 1;
+                    }
+                },
+            }
+        }
+        return handled;
+    }
+
+    fn appendUnixClientRead(self: *ControlSocket, slot: *UnixClient, chunk: []const u8, max_line: usize) bool {
+        if (comptime is_windows) unreachable;
+        const needed = slot.read_len + chunk.len;
+        if (needed > max_line) return false;
+
+        if (slot.read_buf) |existing| {
+            if (needed <= existing.len) {
+                @memcpy(existing[slot.read_len..needed], chunk);
+                slot.read_len = needed;
+                return true;
+            }
+            const new_cap = @min(max_line, @max(existing.len * 2, needed));
+            const grown = self.allocator.alloc(u8, new_cap) catch return false;
+            @memcpy(grown[0..slot.read_len], existing[0..slot.read_len]);
+            @memcpy(grown[slot.read_len..needed], chunk);
+            self.allocator.free(existing);
+            slot.read_buf = grown;
+            slot.read_len = needed;
+            return true;
+        } else {
+            const init_cap = if (!slot.owner_authorized)
+                NON_OWNER_MAX_LINE
+            else
+                @min(max_line, @max(OWNER_INITIAL_READ_CAP, needed));
+            const buf = self.allocator.alloc(u8, init_cap) catch return false;
+            @memcpy(buf[0..chunk.len], chunk);
+            slot.read_buf = buf;
+            slot.read_len = chunk.len;
+            return true;
         }
     }
 
+    fn executeUnixSlotCommand(self: *ControlSocket, slot: *UnixClient, line_with_nl: []const u8, now_ns: i128) void {
+        if (comptime is_windows) unreachable;
+        const resp_scratch = self.response_buf.?;
+        const cmd = std.mem.trimEnd(u8, line_with_nl, "\r\n");
+        const resp_len = self.formatCommandResponseInternal(cmd, resp_scratch, slot.owner_authorized, false);
+        if (slot.read_buf) |rb| {
+            self.allocator.free(rb);
+            slot.read_buf = null;
+            slot.read_len = 0;
+        }
+        if (resp_len == 0) {
+            self.closeUnixClient(slot);
+            return;
+        }
+
+        var sent: usize = 0;
+        var write_failed = false;
+        var steps: usize = 0;
+        while (sent < resp_len and steps < MAX_UNIX_IO_STEPS_PER_CLIENT) : (steps += 1) {
+            switch (sendSocketNonBlocking(slot.fd, resp_scratch[sent..resp_len])) {
+                .bytes => |wn| sent += wn,
+                .would_block => break,
+                .eof, .failed => {
+                    write_failed = true;
+                    break;
+                },
+            }
+        }
+        if (write_failed or sent >= resp_len) {
+            self.closeUnixClient(slot);
+            return;
+        }
+
+        const rem = resp_len - sent;
+        const wbuf = self.allocator.alloc(u8, rem) catch {
+            self.closeUnixClient(slot);
+            return;
+        };
+        @memcpy(wbuf, resp_scratch[sent..resp_len]);
+        slot.write_buf = wbuf;
+        slot.write_len = rem;
+        slot.write_pos = 0;
+        slot.state = .writing;
+        slot.deadline_ns = now_ns + UNIX_CLIENT_WRITE_TIMEOUT_NS;
+        if (unixMuxUpdate(self.unix_mux_fd, slot.fd, slot.mux_interest, .write)) {
+            slot.mux_interest = .write;
+        }
+    }
+
+    fn advanceUnixClients(self: *ControlSocket, now_ns: i128) bool {
+        if (comptime is_windows) unreachable;
+        const cmd_scratch = self.command_buf.?;
+        var handled = false;
+
+        for (&self.unix_clients) |*slot| {
+            if (slot.state == .empty) continue;
+
+            if (now_ns >= slot.deadline_ns) {
+                self.closeUnixClient(slot);
+                handled = true;
+                continue;
+            }
+
+            switch (slot.state) {
+                .empty => unreachable,
+                .reading => {
+                    const max_line = unixMaxLineForClient(slot.owner_authorized);
+                    var steps: usize = 0;
+                    while (slot.state == .reading and steps < MAX_UNIX_IO_STEPS_PER_CLIENT) : (steps += 1) {
+                        const avail = max_line - slot.read_len;
+                        if (avail == 0) {
+                            self.closeUnixClient(slot);
+                            handled = true;
+                            break;
+                        }
+                        switch (readSocketNonBlocking(slot.fd, cmd_scratch[0..avail])) {
+                            .would_block => break,
+                            .eof, .failed => {
+                                self.closeUnixClient(slot);
+                                handled = true;
+                                break;
+                            },
+                            .bytes => |n| {
+                                handled = true;
+                                if (std.mem.indexOfScalar(u8, cmd_scratch[0..n], '\n')) |nl| {
+                                    if (slot.read_len == 0) {
+                                        self.executeUnixSlotCommand(slot, cmd_scratch[0 .. nl + 1], now_ns);
+                                    } else {
+                                        if (!self.appendUnixClientRead(slot, cmd_scratch[0 .. nl + 1], max_line)) {
+                                            self.closeUnixClient(slot);
+                                        } else {
+                                            const full_line = slot.read_buf.?[0..slot.read_len];
+                                            self.executeUnixSlotCommand(slot, full_line, now_ns);
+                                        }
+                                    }
+                                    break;
+                                }
+                                if (slot.read_len + n >= max_line) {
+                                    self.closeUnixClient(slot);
+                                    break;
+                                }
+                                if (!self.appendUnixClientRead(slot, cmd_scratch[0..n], max_line)) {
+                                    self.closeUnixClient(slot);
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                },
+                .writing => {
+                    const wbuf = slot.write_buf orelse {
+                        self.closeUnixClient(slot);
+                        handled = true;
+                        continue;
+                    };
+                    var steps: usize = 0;
+                    while (slot.write_pos < slot.write_len and steps < MAX_UNIX_IO_STEPS_PER_CLIENT) : (steps += 1) {
+                        switch (sendSocketNonBlocking(slot.fd, wbuf[slot.write_pos..slot.write_len])) {
+                            .bytes => |wn| {
+                                slot.write_pos += wn;
+                                handled = true;
+                            },
+                            .would_block => break,
+                            .eof, .failed => {
+                                self.closeUnixClient(slot);
+                                handled = true;
+                                break;
+                            },
+                        }
+                    }
+                    if (slot.state == .writing and slot.write_pos >= slot.write_len) {
+                        self.closeUnixClient(slot);
+                    }
+                },
+            }
+        }
+        return handled;
+    }
+
     pub fn formatCommandResponse(self: *ControlSocket, cmd_raw: []const u8, buf: []u8, owner_authorized: bool) usize {
+        return self.formatCommandResponseInternal(cmd_raw, buf, owner_authorized, false);
+    }
+
+    fn formatCommandResponseInternal(self: *ControlSocket, cmd_raw: []const u8, buf: []u8, owner_authorized: bool, from_worker: bool) usize {
         const line = std.mem.trimStart(u8, std.mem.trimEnd(u8, cmd_raw, "\r\n"), " \t");
         // Everything after the APPSEND channel separator is application data.
         const cmd = if (std.mem.startsWith(u8, line, "APPSEND ")) line else std.mem.trimEnd(u8, line, " \t");
@@ -950,11 +1801,16 @@ pub const ControlSocket = struct {
         if (std.mem.eql(u8, cmd, "PEERS")) {
             return self.formatPeers(buf);
         } else if (std.mem.eql(u8, cmd, "STATUS")) {
-            return self.formatStatus(buf);
+            return self.formatStatus(buf, from_worker);
         } else if (std.mem.eql(u8, cmd, "RELOAD")) {
             if (!owner_authorized) return formatError(buf, "unauthorized: reload requires the daemon owner");
-            const flag = self.reload_flag orelse return formatError(buf, "reload not supported");
-            flag.store(true, .release);
+            const flag = if (from_worker) blk: {
+                self.win_state_lock.lockUncancelable(zio());
+                defer self.win_state_lock.unlock(zio());
+                break :blk self.win_reload_flag;
+            } else self.reload_flag;
+            const reload_flag = flag orelse return formatError(buf, "reload not supported");
+            reload_flag.store(true, .release);
             const msg = "{\"ok\":true,\"reloading\":true}\n";
             @memcpy(buf[0..msg.len], msg);
             return msg.len;
@@ -964,8 +1820,13 @@ pub const ControlSocket = struct {
                 @memcpy(buf[0..msg.len], msg);
                 return msg.len;
             }
-            if (self.stop_flag) |flag| {
-                flag.store(false, .release);
+            const flag = if (from_worker) blk: {
+                self.win_state_lock.lockUncancelable(zio());
+                defer self.win_state_lock.unlock(zio());
+                break :blk self.win_stop_flag;
+            } else self.stop_flag;
+            if (flag) |stop_flag| {
+                stop_flag.store(false, .release);
                 const msg = "{\"ok\":true,\"stopping\":true}\n";
                 @memcpy(buf[0..msg.len], msg);
                 return msg.len;
@@ -1178,7 +2039,12 @@ pub const ControlSocket = struct {
                 if (meta_len > meta.len) return formatError(buf, "meta exceeds 768 bytes");
                 b64.Decoder.decode(meta[0..meta_len], meta_b64) catch return formatError(buf, "invalid meta base64");
             }
-            if (self.membership.peers.get(peer) == null) return formatError(buf, "peer not found in membership table");
+            const peer_exists = blk: {
+                self.membership.lock.lockSharedUncancelable(zio());
+                defer self.membership.lock.unlockShared(zio());
+                break :blk self.membership.peers.get(peer) != null;
+            };
+            if (!peer_exists) return formatError(buf, "peer not found in membership table");
             const id = self.transfers.offer(peer, channel, size, sha, meta[0..meta_len], nowUnixSecs()) catch |err| return formatError(buf, transferErrorText(err));
             const hex = std.fmt.bytesToHex(id, .lower);
             const w = std.fmt.bufPrint(buf, "{{\"ok\":true,\"id\":\"{s}\"}}\n", .{&hex}) catch return formatError(buf, "response formatting error");
@@ -1339,30 +2205,62 @@ pub const ControlSocket = struct {
     /// Returns null on success, or the reason it could not be sent.
     fn seal(self: *ControlSocket, dest_key: [32]u8, payload: []const u8) ?[]const u8 {
         if (payload.len > MAX_MESSAGE_PAYLOAD) return "payload exceeds maximum length (1024 bytes)";
-        const peer = self.membership.peers.get(dest_key) orelse return "peer not found in membership table";
-        const relay_opt = Relay.selectRelayForPair(&self.membership.peers, self.our_pubkey, dest_key);
-        if (peer.state != .alive and peer.state != .suspected and relay_opt == null) return "peer is not active";
-        const peer_wg = peer.wg_pubkey orelse return "peer wireguard key not known yet";
-        const peer_ep = peer.gossip_endpoint orelse peer.public_endpoint;
-        if (peer_ep == null and relay_opt == null) return "peer endpoint not known";
+
+        // SECURITY (P0-7 / H7): hold membership.lock (shared) only long enough
+        // to copy peer + relay routing fields by value, releasing before AEAD
+        // sealing and datagram I/O.
+        var peer_wg: [32]u8 = undefined;
+        var peer_ep: ?messages.Endpoint = null;
+        var peer_nat_type: messages.NatType = .unknown;
+        var relay_ep: ?messages.Endpoint = null;
+        var relay_pubkey: [32]u8 = undefined;
+        var has_relay = false;
+        {
+            self.membership.lock.lockSharedUncancelable(zio());
+            defer self.membership.lock.unlockShared(zio());
+            const peer = self.membership.peers.get(dest_key) orelse return "peer not found in membership table";
+            const relay_opt = Relay.selectRelayForPair(&self.membership.peers, self.our_pubkey, dest_key);
+            if (peer.state != .alive and peer.state != .suspected and relay_opt == null) return "peer is not active";
+            peer_wg = peer.wg_pubkey orelse return "peer wireguard key not known yet";
+            peer_ep = peer.gossip_endpoint orelse peer.public_endpoint;
+            peer_nat_type = peer.nat_type;
+            if (relay_opt) |relay| {
+                has_relay = true;
+                relay_pubkey = relay.pubkey;
+                relay_ep = relay.gossip_endpoint orelse relay.public_endpoint;
+            }
+        }
+        if (peer_ep == null and !has_relay) return "peer endpoint not known";
 
         var msg_buf: [1 + 32 + 32 + 12 + MAX_MESSAGE_PAYLOAD + 16]u8 = undefined;
         var nonce: [12]u8 = undefined;
-        zio().random(&nonce);
+        // SECURITY (P1-2): use OS CSPRNG for ChaCha20-Poly1305 AEAD nonces.
+        zio().randomSecure(&nonce) catch return "csprng unavailable";
         const total_len = AppPacket.seal(self.our_pubkey, self.our_wg_private, dest_key, peer_wg, nonce, payload, &msg_buf) catch return "key exchange computation failed";
-        const send_fn = self.send_fn orelse return "daemon sender not configured";
+
+        const sender_pair = blk: {
+            if (comptime is_windows) {
+                self.win_state_lock.lockUncancelable(zio());
+                defer self.win_state_lock.unlock(zio());
+                break :blk .{ .f = self.win_send_fn, .ctx = self.win_send_ctx };
+            } else {
+                break :blk .{ .f = self.send_fn, .ctx = self.send_ctx };
+            }
+        };
+        const send_fn = sender_pair.f orelse return "daemon sender not configured";
+        const send_ctx = sender_pair.ctx.?;
 
         var sent_direct = false;
         if (peer_ep) |ep| {
-            sent_direct = send_fn(self.send_ctx.?, msg_buf[0..total_len], ep);
+            sent_direct = send_fn(send_ctx, msg_buf[0..total_len], ep);
         }
         var sent_relay = false;
 
-        if (peer.nat_type != .public or !sent_direct) {
-            if (relay_opt) |relay| {
-                if (relay.gossip_endpoint orelse relay.public_endpoint) |relay_ep| {
-                    if (!std.mem.eql(u8, &relay.pubkey, &dest_key)) {
-                        sent_relay = send_fn(self.send_ctx.?, msg_buf[0..total_len], relay_ep);
+        if (peer_nat_type != .public or !sent_direct) {
+            if (has_relay) {
+                if (relay_ep) |r_ep| {
+                    if (!std.mem.eql(u8, &relay_pubkey, &dest_key)) {
+                        sent_relay = send_fn(send_ctx, msg_buf[0..total_len], r_ep);
                     }
                 }
             }
@@ -1378,30 +2276,35 @@ pub const ControlSocket = struct {
         buf[pos] = '[';
         pos += 1;
 
-        var first = true;
-        var iter = self.membership.peers.iterator();
-        while (iter.next()) |entry| {
-            const peer = entry.value_ptr;
-            if (peer.state != .alive) continue;
+        {
+            self.membership.lock.lockSharedUncancelable(zio());
+            defer self.membership.lock.unlockShared(zio());
 
-            if (!first) {
-                if (pos >= buf.len) break;
-                buf[pos] = ',';
-                pos += 1;
+            var first = true;
+            var iter = self.membership.peers.iterator();
+            while (iter.next()) |entry| {
+                const peer = entry.value_ptr;
+                if (peer.state != .alive) continue;
+
+                if (!first) {
+                    if (pos >= buf.len) break;
+                    buf[pos] = ',';
+                    pos += 1;
+                }
+                first = false;
+
+                const pubkey_hex = std.fmt.bytesToHex(peer.pubkey, .lower);
+                const written = std.fmt.bufPrint(buf[pos..], "{{\"pubkey\":\"{s}\",\"mesh_ip\":\"{d}.{d}.{d}.{d}\",\"state\":\"alive\"}}", .{
+                    &pubkey_hex,
+                    peer.mesh_ip[0],
+                    peer.mesh_ip[1],
+                    peer.mesh_ip[2],
+                    peer.mesh_ip[3],
+                }) catch return 0;
+                pos += written.len;
+
+                if (pos > buf.len - 256) break;
             }
-            first = false;
-
-            const pubkey_hex = std.fmt.bytesToHex(peer.pubkey, .lower);
-            const written = std.fmt.bufPrint(buf[pos..], "{{\"pubkey\":\"{s}\",\"mesh_ip\":\"{d}.{d}.{d}.{d}\",\"state\":\"alive\"}}", .{
-                &pubkey_hex,
-                peer.mesh_ip[0],
-                peer.mesh_ip[1],
-                peer.mesh_ip[2],
-                peer.mesh_ip[3],
-            }) catch return 0;
-            pos += written.len;
-
-            if (pos > buf.len - 256) break;
         }
 
         if (pos + 2 > buf.len) return 0;
@@ -1412,14 +2315,22 @@ pub const ControlSocket = struct {
         return pos;
     }
 
-    fn formatStatus(self: *ControlSocket, buf: []u8) usize {
-        const alive = self.membership.countByState(.alive);
-        const suspected = self.membership.countByState(.suspected);
-        const dead = self.membership.countByState(.dead);
+    fn formatStatus(self: *ControlSocket, buf: []u8, from_worker: bool) usize {
+        var alive: usize = 0;
+        var suspected: usize = 0;
+        var dead: usize = 0;
+        {
+            self.membership.lock.lockSharedUncancelable(zio());
+            defer self.membership.lock.unlockShared(zio());
+            alive = self.membership.countByState(.alive);
+            suspected = self.membership.countByState(.suspected);
+            dead = self.membership.countByState(.dead);
+        }
+        const queued_msgs = self.getMessageCount();
 
         const our_pubkey_hex = std.fmt.bytesToHex(self.our_pubkey, .lower);
         var relay_buf: [512]u8 = undefined;
-        const relay = self.formatRelayStatus(&relay_buf);
+        const relay = self.formatRelayStatus(&relay_buf, from_worker);
         const written = std.fmt.bufPrint(buf, "{{\"running\":true,\"pubkey\":\"{s}\",\"mesh_ip\":\"{d}.{d}.{d}.{d}\",\"peers\":{{\"alive\":{d},\"suspected\":{d},\"dead\":{d}}},\"queued_msgs\":{d}{s}}}\n", .{
             &our_pubkey_hex,
             self.our_mesh_ip[0],
@@ -1429,7 +2340,7 @@ pub const ControlSocket = struct {
             alive,
             suspected,
             dead,
-            self.queue_count,
+            queued_msgs,
             relay,
         }) catch return 0;
 
@@ -1437,34 +2348,32 @@ pub const ControlSocket = struct {
     }
 
     /// `,"relay":{...}` with forwarding counters, or empty without a relay core.
-    fn formatRelayStatus(self: *ControlSocket, buf: []u8) []const u8 {
+    fn formatRelayStatus(self: *ControlSocket, buf: []u8, from_worker: bool) []const u8 {
+        if (from_worker) {
+            const snap = blk: {
+                self.win_state_lock.lockUncancelable(zio());
+                defer self.win_state_lock.unlock(zio());
+                break :blk self.win_relay_snapshot;
+            };
+            return snap.format(buf);
+        }
         const core = self.relay_core orelse return "";
-        const s = core.stats;
-        return std.fmt.bufPrint(buf, ",\"relay\":{{\"forwarding\":\"{s}\",\"clients\":{d},\"proven\":{d},\"claims\":{d},\"forwarded\":{d},\"proofs\":{d},\"handshakes_refused\":{d},\"dropped\":{{\"unproven_sender\":{d},\"spoofed_sender\":{d},\"not_admitted\":{d},\"rate_limited\":{d},\"unknown_destination\":{d},\"overloaded\":{d}}}}}", .{
-            self.relay_forwarding,
-            core.connCount(),
-            core.provenCount(),
-            core.claimCount(),
-            s.forwarded,
-            s.proofs,
-            s.handshakes_refused,
-            s.droppedFor(.unproven_sender),
-            s.droppedFor(.spoofed_sender),
-            s.droppedFor(.not_admitted),
-            s.droppedFor(.rate_limited),
-            s.droppedFor(.unknown_destination),
-            s.droppedFor(.overloaded),
-        }) catch "";
+        const snap = RelayStatusSnapshot.fromCore(core, self.relay_forwarding);
+        return snap.format(buf);
     }
 
     pub fn deinit(self: *ControlSocket, allocator: std.mem.Allocator) void {
         if (comptime is_windows) {
             if (self.control_thread) |thread| {
                 self.windows_stopping.store(true, .release);
-                // Cancel any synchronous connect/read/write, including a call
-                // which begins just after the stop flag was set.
+                // If the worker is mid-reply (e.g. flushing the STOP acknowledgement
+                // that triggered this shutdown), grant a short grace window before
+                // cancelling synchronous I/O so the client reads its reply cleanly.
+                const reply_grace_ns = nowMonotonicNs() + 100 * std.time.ns_per_ms;
                 while (!self.windows_exited.load(.acquire)) {
-                    _ = win.CancelSynchronousIo(thread.getHandle());
+                    if (!self.windows_writing_reply.load(.acquire) or nowMonotonicNs() >= reply_grace_ns) {
+                        _ = win.CancelSynchronousIo(thread.getHandle());
+                    }
                     std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(5 * std.time.ns_per_ms), .awake) catch {};
                 }
                 thread.join();
@@ -1475,10 +2384,23 @@ pub const ControlSocket = struct {
                 self.server = null;
             }
         } else {
+            for (&self.unix_clients) |*slot| {
+                self.closeUnixClient(slot);
+            }
+            self.unix_active_clients = 0;
             if (self.server) |sock| {
+                if (self.unix_mux_fd >= 0) {
+                    unixMuxRemove(self.unix_mux_fd, sock, .read);
+                }
                 closeSocket(sock);
                 self.server = null;
             }
+            if (self.unix_mux_fd >= 0) {
+                closeSocket(self.unix_mux_fd);
+                self.unix_mux_fd = -1;
+            }
+            self.last_empty_poll_ns = 0;
+            self.poll_skips = 0;
             if (self.bound_socket_stat) |stat| {
                 unlinkOwnedUnixSocket(self.socket_path, stat);
                 self.bound_socket_stat = null;
@@ -1486,21 +2408,28 @@ pub const ControlSocket = struct {
         }
         if (self.socket_path_owned) {
             allocator.free(self.socket_path);
+            self.socket_path_owned = false;
         }
         self.transfers.deinit();
         if (self.command_buf) |b| self.allocator.free(b);
         if (self.response_buf) |b| self.allocator.free(b);
         self.command_buf = null;
         self.response_buf = null;
+        std.crypto.secureZero(u8, &self.our_wg_private);
     }
 };
+
+const UnixPeerInfo = if (!is_windows) struct {
+    uid: std.c.uid_t,
+    owner_authorized: bool,
+} else struct {};
 
 fn peerUidCanStop(peer_uid: std.c.uid_t, daemon_uid: std.c.uid_t) bool {
     return peer_uid == 0 or peer_uid == daemon_uid;
 }
 
-fn stopAuthorizedUnix(client: posix.socket_t) bool {
-    if (comptime is_windows) return false;
+fn peerCredUnix(client: posix.socket_t) ?UnixPeerInfo {
+    if (comptime is_windows) return null;
 
     if (comptime is_linux) {
         const LinuxPeerCred = extern struct {
@@ -1512,22 +2441,34 @@ fn stopAuthorizedUnix(client: posix.socket_t) bool {
         var cred: LinuxPeerCred = undefined;
         var len: std.c.socklen_t = @sizeOf(LinuxPeerCred);
         if (std.c.getsockopt(client, std.os.linux.SOL.SOCKET, std.os.linux.SO.PEERCRED, &cred, &len) != 0) {
-            return false;
+            return null;
         }
-        if (len < @sizeOf(LinuxPeerCred)) return false;
-        return peerUidCanStop(cred.uid, std.c.geteuid());
+        if (len < @sizeOf(LinuxPeerCred)) return null;
+        return .{
+            .uid = cred.uid,
+            .owner_authorized = peerUidCanStop(cred.uid, std.c.geteuid()),
+        };
     }
 
     if (comptime has_getpeereid) {
         var uid: std.c.uid_t = undefined;
         var gid: std.c.gid_t = undefined;
         if (unix_peer.getpeereid(@intCast(client), &uid, &gid) != 0) {
-            return false;
+            return null;
         }
-        return peerUidCanStop(uid, std.c.geteuid());
+        return .{
+            .uid = uid,
+            .owner_authorized = peerUidCanStop(uid, std.c.geteuid()),
+        };
     }
 
-    return false;
+    return null;
+}
+
+fn stopAuthorizedUnix(client: posix.socket_t) bool {
+    if (comptime is_windows) return false;
+    const info = peerCredUnix(client) orelse return false;
+    return info.owner_authorized;
 }
 
 pub fn request(allocator: std.mem.Allocator, command_raw: []const u8, out: []u8) !usize {
@@ -1579,6 +2520,7 @@ fn requestUnixPath(path: []const u8, command: []const u8, out: []u8) !usize {
     const addr = initUnixSocketAddress(path) catch return error.ControlSocketUnavailable;
     const sock = try linuxSocket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
     defer closeSocket(sock);
+    setNoSigpipe(sock);
 
     if (std.c.connect(sock, @ptrCast(&addr.addr), addr.len) != 0) {
         return error.ControlSocketUnavailable;
@@ -1649,11 +2591,13 @@ fn requestWindows(path: []const u8, command: []const u8, out: []u8) !usize {
         if (handle != win.windows.INVALID_HANDLE_VALUE) break;
 
         const err = win.GetLastError();
-        if (err == @as(win.windows.Win32Error, @fromBackingInt(@intCast(231)))) { // ERROR_PIPE_BUSY
+        if (err == win.ERROR_ACCESS_DENIED) {
+            return error.AccessDenied;
+        } else if (err == @as(win.windows.Win32Error, @fromBackingInt(@intCast(231)))) { // ERROR_PIPE_BUSY
             _ = win.WaitNamedPipeW(pipe_name, 500);
         } else {
             const waited = win.WaitNamedPipeW(pipe_name, 500);
-            if (waited == @as(win.BOOL, @fromBackingInt(@intCast(0)))) {
+            if (waited == win.FALSE) {
                 std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(50 * std.time.ns_per_ms), .awake) catch {};
             }
         }
@@ -1691,6 +2635,99 @@ fn tokenUserSid(token: win.HANDLE, buf: *align(8) TokenUserBuffer) ?*anyopaque {
     return sid_field.*;
 }
 
+/// Build a protected Windows SECURITY_DESCRIPTOR granting full pipe access ONLY
+/// to LocalSystem, elevated Builtin Administrators, and the daemon's own user SID.
+/// Caller must free the returned pointer with `win.LocalFree`.
+fn windowsPipeCreateSecurityDescriptor() !*anyopaque {
+    if (comptime !is_windows) unreachable;
+
+    var our_token: win.HANDLE = undefined;
+    if (win.OpenProcessToken(win.GetCurrentProcess(), win.TOKEN_QUERY, &our_token) == win.FALSE) {
+        return error.SecuritySetupFailed;
+    }
+    defer _ = win.CloseHandle(our_token);
+
+    var our_user: TokenUserBuffer align(8) = undefined;
+    const our_sid = tokenUserSid(our_token, &our_user) orelse return error.SecuritySetupFailed;
+
+    var sddl_utf8_buf: [512]u8 = undefined;
+    const sddl_utf8 = blk: {
+        if (win.IsWellKnownSid(our_sid, win.WinLocalSystemSid) != win.FALSE) {
+            break :blk "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+        }
+        var sid_wptr: ?[*]u16 = null;
+        if (win.ConvertSidToStringSidW(our_sid, &sid_wptr) == win.FALSE or sid_wptr == null) {
+            return error.SecuritySetupFailed;
+        }
+        defer _ = win.LocalFree(@ptrCast(sid_wptr.?));
+
+        const sid_w = sid_wptr.?;
+        var sid_wlen: usize = 0;
+        while (sid_wlen < 256 and sid_w[sid_wlen] != 0) : (sid_wlen += 1) {}
+        if (sid_wlen == 0 or sid_wlen >= 256) return error.SecuritySetupFailed;
+
+        var sid_ascii: [256]u8 = undefined;
+        for (0..sid_wlen) |i| {
+            const ch = sid_w[i];
+            if (ch > 0x7f) return error.SecuritySetupFailed;
+            sid_ascii[i] = @intCast(ch);
+        }
+        break :blk std.fmt.bufPrint(
+            &sddl_utf8_buf,
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{s})",
+            .{sid_ascii[0..sid_wlen]},
+        ) catch return error.SecuritySetupFailed;
+    };
+
+    var sddl_wbuf: [512]u16 = undefined;
+    const sddl_z = windowsPipeNameZ(sddl_utf8, &sddl_wbuf) catch return error.SecuritySetupFailed;
+
+    var sd: ?*anyopaque = null;
+    if (win.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl_z,
+        win.SDDL_REVISION_1,
+        &sd,
+        null,
+    ) == win.FALSE or sd == null) {
+        return error.SecuritySetupFailed;
+    }
+    return sd.?;
+}
+
+/// True when `token` belongs to the same user account as this process,
+/// LocalSystem, or an elevated member of BUILTIN\Administrators.
+fn windowsTokenIsOwnerOrAdmin(token: win.HANDLE) bool {
+    if (comptime !is_windows) return false;
+
+    var peer_user: TokenUserBuffer align(8) = undefined;
+    const peer_sid = tokenUserSid(token, &peer_user) orelse return false;
+
+    // Same account as this process.
+    var our_token: win.HANDLE = undefined;
+    if (win.OpenProcessToken(win.GetCurrentProcess(), win.TOKEN_QUERY, &our_token) != win.FALSE) {
+        defer _ = win.CloseHandle(our_token);
+        var our_user: TokenUserBuffer align(8) = undefined;
+        if (tokenUserSid(our_token, &our_user)) |our_sid| {
+            if (win.EqualSid(peer_sid, our_sid) != win.FALSE) return true;
+        }
+    }
+
+    // LocalSystem (Windows service).
+    if (win.IsWellKnownSid(peer_sid, win.WinLocalSystemSid) != win.FALSE) return true;
+
+    // Elevated member of BUILTIN\Administrators. CheckTokenMembership needs an
+    // impersonation-level token, so duplicate the token at identification level.
+    var impersonation: win.HANDLE = undefined;
+    if (win.DuplicateToken(token, win.SecurityIdentification, &impersonation) == win.FALSE) return false;
+    defer _ = win.CloseHandle(impersonation);
+    var admins: [win.SECURITY_MAX_SID_SIZE]u8 align(8) = undefined;
+    var admins_len: win.DWORD = @intCast(admins.len);
+    if (win.CreateWellKnownSid(win.WinBuiltinAdministratorsSid, null, @ptrCast(&admins), &admins_len) == win.FALSE) return false;
+    var is_member: win.BOOL = win.FALSE;
+    if (win.CheckTokenMembership(impersonation, @ptrCast(&admins), &is_member) == win.FALSE) return false;
+    return is_member != win.FALSE;
+}
+
 /// True when the process serving `handle` runs as the same user as we do, as
 /// LocalSystem, or as a member of BUILTIN\Administrators.
 fn windowsPipeServerTrusted(handle: win.HANDLE) bool {
@@ -1705,41 +2742,52 @@ fn windowsPipeServerTrusted(handle: win.HANDLE) bool {
     if (win.OpenProcessToken(process, win.TOKEN_QUERY | win.TOKEN_DUPLICATE, &server_token) == win.FALSE) return false;
     defer _ = win.CloseHandle(server_token);
 
-    var server_user: TokenUserBuffer align(8) = undefined;
-    const server_sid = tokenUserSid(server_token, &server_user) orelse return false;
+    return windowsTokenIsOwnerOrAdmin(server_token);
+}
 
-    // Same account as the caller.
-    var our_token: win.HANDLE = undefined;
-    if (win.OpenProcessToken(win.GetCurrentProcess(), win.TOKEN_QUERY, &our_token) != win.FALSE) {
-        defer _ = win.CloseHandle(our_token);
-        var our_user: TokenUserBuffer align(8) = undefined;
-        if (tokenUserSid(our_token, &our_user)) |our_sid| {
-            if (win.EqualSid(server_sid, our_sid) != win.FALSE) return true;
+/// True when the client connected to named pipe `handle` runs as the same user
+/// as the daemon, as LocalSystem, or as an elevated member of BUILTIN\Administrators.
+fn windowsPipeClientAuthorized(handle: win.HANDLE) bool {
+    if (comptime !is_windows) return false;
+
+    var client_pid: win.DWORD = 0;
+    if (win.GetNamedPipeClientProcessId(handle, &client_pid) != win.FALSE) {
+        if (win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION, win.FALSE, client_pid)) |process| {
+            defer _ = win.CloseHandle(process);
+            var client_token: win.HANDLE = undefined;
+            if (win.OpenProcessToken(process, win.TOKEN_QUERY | win.TOKEN_DUPLICATE, &client_token) != win.FALSE) {
+                defer _ = win.CloseHandle(client_token);
+                return windowsTokenIsOwnerOrAdmin(client_token);
+            }
         }
     }
 
-    // The daemon as a service.
-    if (win.IsWellKnownSid(server_sid, win.WinLocalSystemSid) != win.FALSE) return true;
+    // Fallback when OpenProcess is denied (e.g., elevated admin connecting to a
+    // non-elevated daemon): query the pipe client's token briefly and revert.
+    if (win.ImpersonateNamedPipeClient(handle) == win.FALSE) return false;
+    defer _ = win.RevertToSelf();
 
-    // An elevated daemon started by another administrator. CheckTokenMembership
-    // needs an impersonation-level token, so duplicate the server's.
-    var impersonation: win.HANDLE = undefined;
-    if (win.DuplicateToken(server_token, win.SecurityIdentification, &impersonation) == win.FALSE) return false;
-    defer _ = win.CloseHandle(impersonation);
-    var admins: [win.SECURITY_MAX_SID_SIZE]u8 align(8) = undefined;
-    var admins_len: win.DWORD = @intCast(admins.len);
-    if (win.CreateWellKnownSid(win.WinBuiltinAdministratorsSid, null, @ptrCast(&admins), &admins_len) == win.FALSE) return false;
-    var is_member: win.BOOL = win.FALSE;
-    if (win.CheckTokenMembership(impersonation, @ptrCast(&admins), &is_member) == win.FALSE) return false;
-    return is_member != win.FALSE;
+    var thread_token: win.HANDLE = undefined;
+    if (win.OpenThreadToken(win.GetCurrentThread(), win.TOKEN_QUERY | win.TOKEN_DUPLICATE, win.TRUE, &thread_token) == win.FALSE) {
+        return false;
+    }
+    defer _ = win.CloseHandle(thread_token);
+    return windowsTokenIsOwnerOrAdmin(thread_token);
 }
 
 fn readWindowsLine(handle: win.HANDLE, out: []u8) !usize {
+    return readWindowsLineWithStop(handle, out, null);
+}
+
+fn readWindowsLineWithStop(handle: win.HANDLE, out: []u8, stop: ?*const std.atomic.Value(bool)) !usize {
     const deadline = nowMilliSecs() + 1000;
     var used: usize = 0;
     while (used < out.len) {
+        if (stop) |s| {
+            if (s.load(.acquire)) return error.ControlSocketUnavailable;
+        }
         var available: win.DWORD = 0;
-        if (win.PeekNamedPipe(handle, null, 0, null, &available, null) == @as(win.BOOL, @fromBackingInt(@intCast(0)))) return error.ReadFailed;
+        if (win.PeekNamedPipe(handle, null, 0, null, &available, null) == win.FALSE) return error.ReadFailed;
         if (available == 0) {
             if (nowMilliSecs() >= deadline) return error.ControlSocketUnavailable;
             std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(5 * std.time.ns_per_ms), .awake) catch {};
@@ -1747,7 +2795,7 @@ fn readWindowsLine(handle: win.HANDLE, out: []u8) !usize {
         }
         var bytes_read: win.DWORD = 0;
         const capacity: win.DWORD = @intCast(@min(out.len - used, available));
-        if (win.ReadFile(handle, @ptrCast(out[used..].ptr), capacity, &bytes_read, null) == @as(win.BOOL, @fromBackingInt(@intCast(0)))) return error.ReadFailed;
+        if (win.ReadFile(handle, @ptrCast(out[used..].ptr), capacity, &bytes_read, null) == win.FALSE) return error.ReadFailed;
         if (bytes_read == 0) return error.ReadFailed;
         used += bytes_read;
         if (std.mem.indexOfScalar(u8, out[0..used], '\n')) |end| return end + 1;
@@ -2720,4 +3768,375 @@ test "R-2 ControlSocket getPollFd, throttled empty poll, and pollNow work cleanl
     var resp_buf: [512]u8 = undefined;
     const n = try readUnixLine(client, &resp_buf, 1000);
     try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..n], "\"running\":true") != null);
+}
+
+test "P0-8 Unix non-blocking client table resists slowloris idle clients without starving owner" {
+    if (comptime is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const dir_path = try std.fmt.allocPrint(allocator, "/tmp/mg-ctrl-p08-{s}", .{temp.sub_path});
+    defer allocator.free(dir_path);
+    var sock_dir = try std.Io.Dir.cwd().createDirPathOpen(zio(), dir_path, .{});
+    defer {
+        sock_dir.close(zio());
+        std.Io.Dir.cwd().deleteTree(zio(), dir_path) catch {};
+    }
+    const path = try std.fmt.allocPrint(allocator, "{s}/control.sock", .{dir_path});
+    defer allocator.free(path);
+
+    var membership = Membership.MembershipTable.init(allocator, 10);
+    defer membership.deinit();
+    var control = try ControlSocket.init(allocator, &membership, @as([32]u8, @splat(1)), .{ 10, 99, 0, 1 }, @as([32]u8, @splat(2)), path);
+    defer control.deinit(allocator);
+    try control.listen();
+
+    const addr = try initUnixSocketAddress(path);
+
+    // Open 10 idle clients that send 0 bytes (slowloris attack).
+    var idle_fds: [10]posix.socket_t = undefined;
+    for (&idle_fds) |*fd| {
+        fd.* = try linuxSocket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.connect(fd.*, @ptrCast(&addr.addr), addr.len));
+    }
+    defer for (idle_fds) |fd| closeSocket(fd);
+
+    // Open 1 partial-line client sending only the first half of "STATUS\n".
+    const partial_fd = try linuxSocket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    defer closeSocket(partial_fd);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.connect(partial_fd, @ptrCast(&addr.addr), addr.len));
+    writeSocket(partial_fd, "STAT");
+
+    // Repeated pollNow() calls must NEVER block (< 20 ms each).
+    for (0..5) |_| {
+        const t0 = nowMonotonicNs();
+        _ = control.pollNow();
+        const elapsed_ms = @divTrunc(nowMonotonicNs() - t0, std.time.ns_per_ms);
+        try std.testing.expect(elapsed_ms < 20);
+    }
+    try std.testing.expectEqual(@as(usize, 11), control.unix_active_clients);
+
+    // Idle clients must not cause getPollFd() to busy-spin.
+    var pfd = [_]posix.pollfd{.{ .fd = control.getPollFd(), .events = posix.POLL.IN, .revents = 0 }};
+    const idle_ready = try posix.poll(&pfd, 0);
+    try std.testing.expectEqual(@as(usize, 0), idle_ready);
+
+    // Legitimate owner client sending STATUS\n must succeed immediately without starvation.
+    const legit_fd = try linuxSocket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    defer closeSocket(legit_fd);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.connect(legit_fd, @ptrCast(&addr.addr), addr.len));
+    writeSocket(legit_fd, "STATUS\n");
+
+    pfd[0].revents = 0;
+    try std.testing.expect((try posix.poll(&pfd, 50)) >= 1);
+    const t_legit = nowMonotonicNs();
+    try std.testing.expect(control.pollNow());
+    try std.testing.expect(@divTrunc(nowMonotonicNs() - t_legit, std.time.ns_per_ms) < 20);
+
+    var resp_buf: [512]u8 = undefined;
+    const n_legit = try readUnixLine(legit_fd, &resp_buf, 500);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..n_legit], "\"running\":true") != null);
+
+    // Finish the partial-line client; getPollFd() must wake on the client socket too!
+    writeSocket(partial_fd, "US\n");
+    pfd[0].revents = 0;
+    try std.testing.expect((try posix.poll(&pfd, 50)) >= 1);
+    const t_partial = nowMonotonicNs();
+    try std.testing.expect(control.pollNow());
+    try std.testing.expect(@divTrunc(nowMonotonicNs() - t_partial, std.time.ns_per_ms) < 20);
+
+    const n_partial = try readUnixLine(partial_fd, &resp_buf, 500);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..n_partial], "\"running\":true") != null);
+    try std.testing.expectEqual(@as(usize, 10), control.unix_active_clients);
+
+    // Expire the 10 idle clients and verify tickTransfers() reaps every one of them.
+    const past_ns = nowMonotonicNs() - 1;
+    for (&control.unix_clients) |*slot| {
+        if (slot.state != .empty) slot.deadline_ns = past_ns;
+    }
+    control.tickTransfers();
+    try std.testing.expectEqual(@as(usize, 0), control.unix_active_clients);
+
+    // Oversize line without newline for a non-owner must be closed cleanly without crashing.
+    const oversize_fd = try linuxSocket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    defer closeSocket(oversize_fd);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.connect(oversize_fd, @ptrCast(&addr.addr), addr.len));
+    // First park the client with 0 bytes, mark it non-owner, then send > NON_OWNER_MAX_LINE bytes.
+    try std.testing.expect(control.pollNow());
+    try std.testing.expectEqual(@as(usize, 1), control.unix_active_clients);
+    for (&control.unix_clients) |*slot| {
+        if (slot.state != .empty) slot.owner_authorized = false;
+    }
+    const junk = @as([NON_OWNER_MAX_LINE + 32]u8, @splat('A'));
+    writeSocket(oversize_fd, &junk);
+    try std.testing.expect(control.pollNow());
+    try std.testing.expectEqual(@as(usize, 0), control.unix_active_clients);
+}
+
+test "P0-8 Unix per-UID and total non-owner caps protect daemon owner slots" {
+    if (comptime is_windows) return error.SkipZigTest;
+    var slots: [MAX_UNIX_CLIENTS]UnixClient = @splat(.{});
+
+    // Single non-owner UID 1001 can occupy at most MAX_UNIX_NON_OWNER_PER_UID slots.
+    for (0..MAX_UNIX_NON_OWNER_PER_UID) |i| {
+        const idx = ControlSocket.selectUnixClientSlot(&slots, 1001, false) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(i, idx);
+        slots[idx].state = .reading;
+        slots[idx].uid = 1001;
+        slots[idx].owner_authorized = false;
+    }
+    try std.testing.expect(ControlSocket.selectUnixClientSlot(&slots, 1001, false) == null);
+
+    // Fill the remaining non-owner quota across distinct non-owner UIDs up to MAX_UNIX_NON_OWNER_TOTAL.
+    var uid: std.c.uid_t = 1002;
+    var total_non_owner: usize = MAX_UNIX_NON_OWNER_PER_UID;
+    while (total_non_owner < MAX_UNIX_NON_OWNER_TOTAL) : (uid += 1) {
+        var k: usize = 0;
+        while (k < MAX_UNIX_NON_OWNER_PER_UID and total_non_owner < MAX_UNIX_NON_OWNER_TOTAL) : ({
+            k += 1;
+            total_non_owner += 1;
+        }) {
+            const idx = ControlSocket.selectUnixClientSlot(&slots, uid, false) orelse return error.TestUnexpectedResult;
+            slots[idx].state = .reading;
+            slots[idx].uid = uid;
+            slots[idx].owner_authorized = false;
+        }
+    }
+    // A brand-new non-owner UID must be refused once MAX_UNIX_NON_OWNER_TOTAL is reached.
+    try std.testing.expect(ControlSocket.selectUnixClientSlot(&slots, 9999, false) == null);
+
+    // Daemon owner / root must STILL get reserved slots without starvation.
+    const owner_idx = ControlSocket.selectUnixClientSlot(&slots, 0, true);
+    try std.testing.expect(owner_idx != null);
+    try std.testing.expectEqual(MAX_UNIX_NON_OWNER_TOTAL, owner_idx.?);
+}
+
+test "P0-7 Windows named pipe enforces explicit protected DACL and concurrent multi-client safety" {
+    if (comptime !is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = try std.fmt.allocPrint(allocator, "\\\\.\\pipe\\meshguard-p07-{s}", .{temp.sub_path});
+    defer allocator.free(path);
+
+    var membership = Membership.MembershipTable.init(allocator, 5000);
+    defer membership.deinit();
+
+    const Admit = struct {
+        fn all(_: *anyopaque, _: [32]u8) bool {
+            return true;
+        }
+    };
+    var dummy_admit: u8 = 0;
+    var core = try RelayCore.RelayCore.init(
+        allocator,
+        .{ .max_clients = 16, .max_unproven = 4, .max_claims = 16, .max_handshake_sources = 16 },
+        @as([32]u8, @splat(0x40)),
+        @as([32]u8, @splat(0x41)),
+        .{ .ctx = &dummy_admit, .admits = Admit.all },
+        0,
+    );
+    defer core.deinit();
+
+    var control = try ControlSocket.init(
+        allocator,
+        &membership,
+        @as([32]u8, @splat(0x11)),
+        .{ 10, 99, 0, 1 },
+        @as([32]u8, @splat(0x22)),
+        path,
+    );
+    defer control.deinit(allocator);
+
+    var running = std.atomic.Value(bool).init(true);
+    var reload = std.atomic.Value(bool).init(false);
+    control.setStopFlag(&running);
+    control.reload_flag = &reload;
+    control.relay_core = &core;
+    control.relay_forwarding = "authenticated";
+
+    const CountingSender = struct {
+        count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        fn send(ctx_ptr: *anyopaque, data: []const u8, ep: messages.Endpoint) bool {
+            _ = data;
+            _ = ep;
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            _ = self.count.fetchAdd(1, .monotonic);
+            return true;
+        }
+    };
+    var sender = CountingSender{};
+    control.setSendHandler(&sender, CountingSender.send);
+
+    try control.listen();
+    _ = control.poll();
+
+    // 1. Inspect the live kernel DACL on the created named pipe handle.
+    const pipe_handle = control.server.?;
+    var needed: win.DWORD = 0;
+    _ = win.GetKernelObjectSecurity(pipe_handle, win.DACL_SECURITY_INFORMATION, null, 0, &needed);
+    try std.testing.expect(needed > 0 and needed <= 4096);
+    var sd_buf: [4096]u8 align(8) = undefined;
+    try std.testing.expect(win.GetKernelObjectSecurity(
+        pipe_handle,
+        win.DACL_SECURITY_INFORMATION,
+        @ptrCast(&sd_buf),
+        needed,
+        &needed,
+    ) != win.FALSE);
+
+    var sddl_wptr: ?[*]u16 = null;
+    try std.testing.expect(win.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        @ptrCast(&sd_buf),
+        win.SDDL_REVISION_1,
+        win.DACL_SECURITY_INFORMATION,
+        &sddl_wptr,
+        null,
+    ) != win.FALSE);
+    try std.testing.expect(sddl_wptr != null);
+    defer _ = win.LocalFree(@ptrCast(sddl_wptr.?));
+
+    const sddl_w = sddl_wptr.?;
+    var sddl_wlen: usize = 0;
+    while (sddl_wlen < 1024 and sddl_w[sddl_wlen] != 0) : (sddl_wlen += 1) {}
+    var sddl_utf8: [1024]u8 = undefined;
+    const sddl_n = try std.unicode.utf16LeToUtf8(&sddl_utf8, sddl_w[0..sddl_wlen]);
+    const sddl = sddl_utf8[0..sddl_n];
+
+    // Must be a protected DACL allowing SYSTEM and Builtin Administrators, and
+    // NEVER Everyone (WD), Authenticated Users (AU), Builtin Users (BU), or Anonymous (AN).
+    try std.testing.expect(std.mem.startsWith(u8, sddl, "D:P"));
+    try std.testing.expect(std.mem.indexOf(u8, sddl, ";;;SY)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sddl, ";;;BA)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sddl, ";;;WD)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sddl, ";;;AU)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sddl, ";;;BU)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sddl, ";;;AN)") == null);
+
+    // 2. Concurrent multi-client named-pipe stress while mutating membership (rehashes) & relay_core.
+    const static_peer_pk = @as([32]u8, @splat(0x7a));
+    const static_peer_wg = X25519.recoverPublicKey(@as([32]u8, @splat(0x55)));
+    try membership.upsert(.{
+        .pubkey = static_peer_pk,
+        .name = "",
+        .state = .alive,
+        .gossip_endpoint = messages.Endpoint.initV4(.{ 127, 0, 0, 1 }, 51821),
+        .public_endpoint = null,
+        .wg_pubkey = static_peer_wg,
+        .mesh_ip = .{ 10, 99, 0, 9 },
+        .mesh_ip6 = @splat(0),
+        .wg_port = 51830,
+        .lamport = 1,
+        .last_seen_ns = 1,
+        .suspected_at_ns = null,
+        .last_rtt_ns = null,
+        .handshake_complete = false,
+    });
+
+    const WorkerCtx = struct {
+        pipe_path: []const u8,
+        send_cmd: []const u8,
+        failures: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        completed: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+        fn run(ctx: *@This()) void {
+            var resp: [16384]u8 = undefined;
+            const cmds = [_][]const u8{ "STATUS", "PEERS", "APPINFO", "MSGS", ctx.send_cmd };
+            for (0..15) |i| {
+                const cmd = cmds[i % cmds.len];
+                const n = requestWindows(ctx.pipe_path, cmd, &resp) catch {
+                    _ = ctx.failures.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                const slice = resp[0..n];
+                const ok = switch (i % cmds.len) {
+                    0 => std.mem.indexOf(u8, slice, "\"running\":true") != null and
+                        std.mem.indexOf(u8, slice, "\"forwarding\":\"authenticated\"") != null,
+                    1 => slice.len >= 3 and slice[0] == '[',
+                    2 => std.mem.indexOf(u8, slice, "\"protocol\":1") != null,
+                    3 => std.mem.indexOf(u8, slice, "\"count\":") != null,
+                    4 => std.mem.indexOf(u8, slice, "\"ok\":true") != null,
+                    else => false,
+                };
+                if (!ok) {
+                    _ = ctx.failures.fetchAdd(1, .monotonic);
+                } else {
+                    _ = ctx.completed.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+    };
+
+    const peer_hex = std.fmt.bytesToHex(static_peer_pk, .lower);
+    var send_cmd_buf: [128]u8 = undefined;
+    const send_cmd = try std.fmt.bufPrint(&send_cmd_buf, "SEND {s} concurrent-msg", .{&peer_hex});
+    var worker_ctx = WorkerCtx{ .pipe_path = path, .send_cmd = send_cmd };
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, WorkerCtx.run, .{&worker_ctx});
+    }
+
+    // Concurrently hammer membership (upsert/remove forcing HashMap rehashes),
+    // queue, and relay_core + control.poll() on the main thread.
+    for (0..120) |i| {
+        var pk: [32]u8 = @splat(0);
+        std.mem.writeInt(u64, pk[0..8], @intCast(i + 100), .little);
+        try membership.upsert(.{
+            .pubkey = pk,
+            .name = "",
+            .state = .alive,
+            .gossip_endpoint = messages.Endpoint.initV4(.{ 127, 0, 0, 1 }, @intCast(20000 + i)),
+            .public_endpoint = null,
+            .wg_pubkey = static_peer_wg,
+            .mesh_ip = .{ 10, 99, 1, @intCast(i % 250 + 1) },
+            .mesh_ip6 = @splat(0),
+            .wg_port = 51830,
+            .lamport = @intCast(i + 1),
+            .last_seen_ns = 1,
+            .suspected_at_ns = null,
+            .last_rtt_ns = null,
+            .handshake_complete = false,
+        });
+        core.stats.forwarded += 1;
+        _ = control.poll();
+        if (i >= 40) {
+            var old_pk: [32]u8 = @splat(0);
+            std.mem.writeInt(u64, old_pk[0..8], @intCast(i - 40 + 100), .little);
+            membership.remove(old_pk);
+        }
+    }
+
+    for (&threads) |t| t.join();
+    try std.testing.expectEqual(@as(usize, 0), worker_ctx.failures.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 60), worker_ctx.completed.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 12), sender.count.load(.acquire));
+
+    // Verify owner-authorized RELOAD works over the live named pipe via synchronized win_reload_flag.
+    var reload_resp: [256]u8 = undefined;
+    const reload_n = try requestWindows(path, "RELOAD", &reload_resp);
+    try std.testing.expect(std.mem.indexOf(u8, reload_resp[0..reload_n], "\"reloading\":true") != null);
+    try std.testing.expect(reload.load(.acquire));
+
+    // 3. Verify shutdown (deinit) completes promptly even if an idle client is connected.
+    var name_buf: [512]u16 = undefined;
+    const pipe_name = try windowsPipeNameZ(path, &name_buf);
+    const idle_client = win.CreateFileW(
+        pipe_name,
+        0x80000000 | 0x40000000,
+        0,
+        null,
+        3,
+        0x00000080 | win.SECURITY_SQOS_PRESENT | win.SECURITY_IDENTIFICATION,
+        null,
+    );
+    try std.testing.expect(idle_client != win.windows.INVALID_HANDLE_VALUE);
+    defer _ = win.CloseHandle(idle_client);
+
+    // Give the worker a moment to enter readWindowsLineWithStop on the idle client.
+    std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(20 * std.time.ns_per_ms), .awake) catch {};
+    const t_stop = nowMonotonicNs();
+    control.deinit(allocator);
+    const stop_ms = @divTrunc(nowMonotonicNs() - t_stop, std.time.ns_per_ms);
+    try std.testing.expect(stop_ms < 250);
 }
