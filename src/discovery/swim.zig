@@ -234,6 +234,11 @@ pub const SwimProtocol = struct {
     last_timer_sweep_ns: i128 = 0,
     /// Active Linux recvmmsg/sendmmsg batch context during `drainSocketBatch`.
     active_batch_io: if (is_linux) ?*BatchUdp.RelayBatchIo else void = if (is_linux) null else {},
+    /// True once an event loop (`tickWithTimeout` / `tickTimersOnly`) is driving
+    /// this instance; direct synchronous unit tests keep `false`.
+    event_loop_active: bool = false,
+    /// True once `relay_core.setWakeupTarget` has been configured from `self.socket`.
+    relay_wake_configured: bool = false,
 
     // Handshake-retransmit rate limiting (re-initiate stalled/rejoining peers)
     last_handshake_retransmit_ns: i128 = 0,
@@ -657,14 +662,131 @@ pub const SwimProtocol = struct {
         return true;
     }
 
+    fn resolveSelfWakeEndpoint(socket: Udp.UdpSocket) ?messages.Endpoint {
+        const socket_valid = if (comptime is_windows)
+            @intFromPtr(socket.fd) != Udp.win.INVALID_SOCKET
+        else
+            socket.fd >= 0;
+        if (!socket_valid or socket.port == 0) return null;
+
+        if (socket.ipv6) {
+            var bound = std.mem.zeroes(Udp.SockAddrIn6);
+            if (comptime is_linux) {
+                var len: u32 = @sizeOf(Udp.SockAddrIn6);
+                const rc = std.os.linux.getsockname(socket.fd, @ptrCast(&bound), &len);
+                if (@as(isize, @bitCast(rc)) < 0) return null;
+            } else if (comptime is_windows) {
+                var len: c_int = @sizeOf(Udp.SockAddrIn6);
+                if (Udp.win.getsockname(socket.fd, @ptrCast(&bound), &len) != 0) return null;
+            } else {
+                var len: std.posix.socklen_t = @sizeOf(Udp.SockAddrIn6);
+                if (std.c.getsockname(socket.fd, @ptrCast(&bound), &len) != 0) return null;
+            }
+            const port = std.mem.bigToNative(u16, bound.port);
+            if (port == 0) return null;
+            var addr6 = bound.addr;
+            if (std.mem.eql(u8, &addr6, &std.mem.zeroes([16]u8))) {
+                addr6[15] = 1; // :: -> ::1
+            }
+            return messages.Endpoint.initV6(addr6, port);
+        } else {
+            var bound = std.mem.zeroes(Udp.SockAddrIn);
+            if (comptime is_linux) {
+                var len: u32 = @sizeOf(Udp.SockAddrIn);
+                const rc = std.os.linux.getsockname(socket.fd, @ptrCast(&bound), &len);
+                if (@as(isize, @bitCast(rc)) < 0) return null;
+            } else if (comptime is_windows) {
+                var len: c_int = @sizeOf(Udp.SockAddrIn);
+                if (Udp.win.getsockname(socket.fd, @ptrCast(&bound), &len) != 0) return null;
+            } else {
+                var len: std.posix.socklen_t = @sizeOf(Udp.SockAddrIn);
+                if (std.c.getsockname(socket.fd, @ptrCast(&bound), &len) != 0) return null;
+            }
+            const port = std.mem.bigToNative(u16, bound.port);
+            if (port == 0) return null;
+            var ip: [4]u8 = @bitCast(bound.addr);
+            if (std.mem.eql(u8, &ip, &[_]u8{ 0, 0, 0, 0 })) {
+                ip = .{ 127, 0, 0, 1 };
+            }
+            return messages.Endpoint.initV4(ip, port);
+        }
+    }
+
+    /// Drains completed off-thread Noise initiations from `relay_core`, commits
+    /// their endpoint proofs on the main thread, and sends their 92-byte replies.
+    pub fn drainCompletedInitiations(self: *SwimProtocol, now_ns: i128) usize {
+        const core = self.relay_core orelse return 0;
+        if (!core.hasCompletedInitiations()) return 0;
+        var total: usize = 0;
+        var responses: [64]RelayCore.CompletedResponse = undefined;
+        while (true) {
+            const n = core.drainInitiationResults(now_ns, &responses);
+            if (n == 0) break;
+            for (responses[0..n]) |*item| {
+                _ = self.sendPacketCopy(std.mem.asBytes(&item.response), item.src);
+            }
+            total += n;
+            if (n < responses.len) break;
+        }
+        return total;
+    }
+
+    fn flushCompletedInitiations(self: *SwimProtocol, now_ns: i128) void {
+        const core = self.relay_core orelse return;
+        if (!core.hasCompletedInitiations()) return;
+        if (comptime is_linux) {
+            if (self.active_batch_io == null) {
+                if (core.getBatchIo()) |batch| {
+                    self.active_batch_io = batch;
+                    defer {
+                        batch.flush(self.socket.fd);
+                        self.active_batch_io = null;
+                    }
+                    _ = self.drainCompletedInitiations(now_ns);
+                    return;
+                }
+            }
+        }
+        _ = self.drainCompletedInitiations(now_ns);
+    }
+
+    fn beginActiveProcessing(self: *SwimProtocol) void {
+        const core = self.relay_core orelse return;
+        if (!core.hasHandshakePool()) return;
+        core.markMainActive();
+    }
+
+    fn finishActiveProcessing(self: *SwimProtocol) void {
+        const core = self.relay_core orelse return;
+        if (!core.hasHandshakePool()) return;
+        while (true) {
+            core.disarmAndMarkIdle();
+            if (!core.hasCompletedInitiations()) break;
+            core.markMainActive();
+            self.flushCompletedInitiations(nowNs());
+        }
+    }
+
     /// Answers a Noise initiation for a relay client the WireGuard device does
-    /// not know. Returns true when it was answered.
+    /// not know. Returns true when it was answered or accepted by the async
+    /// relay handshake worker pool.
     pub fn answerRelayInitiation(self: *SwimProtocol, packet: []const u8, src: messages.Endpoint) bool {
         return self.answerRelayInitiationAt(packet, src, nowNs());
     }
 
     fn answerRelayInitiationAt(self: *SwimProtocol, packet: []const u8, src: messages.Endpoint, now_ns: i128) bool {
         const core = self.relay_core orelse return false;
+        if (self.forwarding == .authenticated and self.event_loop_active) {
+            if (!self.relay_wake_configured) {
+                self.relay_wake_configured = true;
+                core.setWakeupTarget(resolveSelfWakeEndpoint(self.socket));
+            }
+            switch (core.submitInitiation(packet, src, now_ns)) {
+                .queued => return true,
+                .rejected => return false,
+                .immediate => |response| return self.sendPacketCopy(std.mem.asBytes(&response), src),
+            }
+        }
         if (comptime is_linux) {
             if (self.active_batch_io) |batch| {
                 // Flush queued forwards/replies before spending ~150 us on X25519
@@ -853,21 +975,34 @@ pub const SwimProtocol = struct {
     /// already waited on several descriptors pass 0.
     pub fn tickWithTimeout(self: *SwimProtocol, poll_ms: i32) !void {
         self.tick_count += 1;
+        self.event_loop_active = true;
         const socket_valid = if (comptime is_windows)
             @intFromPtr(self.socket.fd) != Udp.win.INVALID_SOCKET
         else
             self.socket.fd >= 0;
 
         if (socket_valid) {
-            // When poll_ms == 0 the caller already polled (or wants a direct
-            // non-blocking drain); skip redundant pollRead(0) and go straight
-            // to non-blocking recvmmsg / recvFrom.
-            const should_drain = if (poll_ms > 0) try self.socket.pollRead(poll_ms) else true;
-            if (should_drain) {
+            if (poll_ms > 0) {
+                // Drain any completed async handshakes and arm worker self-wakeups
+                // before blocking inside pollRead so replies never wait out poll_ms.
+                self.finishActiveProcessing();
+                const should_drain = try self.socket.pollRead(poll_ms);
+                self.beginActiveProcessing();
+                if (should_drain) {
+                    try self.drainSocket();
+                }
+            } else {
+                // When poll_ms == 0 the caller already polled (or wants a direct
+                // non-blocking drain); skip redundant pollRead(0) and go straight
+                // to non-blocking recvmmsg / recvFrom.
+                self.beginActiveProcessing();
                 try self.drainSocket();
             }
+        } else {
+            self.beginActiveProcessing();
         }
 
+        self.finishActiveProcessing();
         self.runPeriodicTimers(nowNs());
     }
 
@@ -886,6 +1021,8 @@ pub const SwimProtocol = struct {
             const result = try self.socket.recvFrom(&recv_buf);
             if (result == null) break;
             const recv = result.?;
+            // Ignore 1-byte zero sentinel used by R-5 worker self-wakeup.
+            if (recv.data.len == 1 and recv.data[0] == 0) continue;
             self.raw_recv += 1;
             self.handleMessageAt(recv.data, recv.endpoint(), nowNs());
         }
@@ -904,9 +1041,13 @@ pub const SwimProtocol = struct {
                 self.active_batch_io = null;
             }
             for (0..n) |i| {
+                const pkt = batch.rx.getPacket(i);
+                // Ignore 1-byte zero sentinel used by R-5 worker self-wakeup.
+                if (pkt.len == 1 and pkt[0] == 0) continue;
                 self.raw_recv += 1;
-                self.handleMessageAt(batch.rx.getPacket(i), batch.rx.getEndpoint(i), batch_now);
+                self.handleMessageAt(pkt, batch.rx.getEndpoint(i), batch_now);
             }
+            _ = self.drainCompletedInitiations(batch_now);
             drained += n;
             if (n < BatchUdp.BATCH_SIZE) break;
         }
@@ -1020,7 +1161,13 @@ pub const SwimProtocol = struct {
 
     /// Process timers and gossip without polling the socket.
     /// Use this when an external event loop handles socket I/O.
+    /// Note: external userspace TUN loops throttle `tickTimersOnly` to 50 ms,
+    /// so we intentionally do NOT set `event_loop_active` here (only
+    /// `tickWithTimeout`, driven on every UDP wakeup by dedicated relay and
+    /// kernel event loops, enables async self-wakeup offload).
     pub fn tickTimersOnly(self: *SwimProtocol) void {
+        self.beginActiveProcessing();
+        self.finishActiveProcessing();
         self.runPeriodicTimers(nowNs());
     }
 
@@ -5181,6 +5328,82 @@ test "P0-10: dynamic trusted_orgs (25) and revocations (80) are never silently d
     for (revokes) |rev| {
         try std.testing.expect(swim.orgRevokesNode(rev.org_pubkey, rev.node_pubkey));
     }
+}
+
+test "R-5: async relay handshake pool answers UDP initiations promptly via self-wakeup and forwards frames" {
+    var f = ForwardFixture.init() catch return;
+    defer f.deinit();
+    const relay = try TestRelay.init();
+    var swim = SwimProtocol.init(&f.membership, f.relay_socket, .{}, @as([32]u8, @splat(1)), relay.public, .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
+    var core = try RelayCore.RelayCore.init(std.testing.allocator, .{
+        .max_clients = 64,
+        .max_unproven = 16,
+        .max_claims = 64,
+        .max_handshake_sources = 64,
+        .handshake_workers = 2,
+    }, relay.private, relay.public, swim.relayAdmission(), nowNs());
+    defer core.deinit();
+    swim.relay_core = &core;
+    swim.forwarding = .authenticated;
+    swim.opaque_relay = true;
+
+    const alice = try TestRelayClient.init(0x31);
+    const bob = try TestRelayClient.init(0x32);
+    const relay_ep = loopback(f.relay_socket);
+
+    // Send pings and Noise initiations over real loopback UDP sockets.
+    var ping_buf: [512]u8 = undefined;
+    const alice_ping = try codec.encodePing(&ping_buf, .{ .sender_pubkey = alice.identity, .seq = 1, .gossip = &.{}, .wg_binding = alice.binding });
+    _ = try f.alice_socket.sendToEndpoint(ping_buf[0..alice_ping], relay_ep);
+    const bob_ping = try codec.encodePing(&ping_buf, .{ .sender_pubkey = bob.identity, .seq = 1, .gossip = &.{}, .wg_binding = bob.binding });
+    _ = try f.bob_socket.sendToEndpoint(ping_buf[0..bob_ping], relay_ep);
+
+    var hs_a = try WgNoise.Handshake.init(alice.wg_private, alice.wg_public, relay.public);
+    defer hs_a.deinit();
+    var hs_b = try WgNoise.Handshake.init(bob.wg_private, bob.wg_public, relay.public);
+    defer hs_b.deinit();
+    const init_a = try hs_a.createInitiation(101);
+    const init_b = try hs_b.createInitiation(102);
+    _ = try f.alice_socket.sendToEndpoint(std.mem.asBytes(&init_a), relay_ep);
+    _ = try f.bob_socket.sendToEndpoint(std.mem.asBytes(&init_b), relay_ep);
+
+    // Drive the relay event loop via tickWithTimeout(200): the self-UDP wakeup
+    // sentinel must unblock pollRead well before 200ms once workers finish.
+    const start_ns = nowNs();
+    var ticks: usize = 0;
+    while (core.provenCount() < 2 and ticks < 40) : (ticks += 1) {
+        try swim.tickWithTimeout(200);
+    }
+    const elapsed_ms = @divTrunc(nowNs() - start_ns, std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u32, 2), core.provenCount());
+    try std.testing.expectEqual(@as(usize, 2), core.handshakeWorkerCount());
+    try std.testing.expect(core.async_enqueued >= 2);
+    // Sanity bound: must not sit through multiple 200ms poll timeouts.
+    try std.testing.expect(elapsed_ms < 2000);
+
+    var recv_buf: [1500]u8 = undefined;
+    const resp_a_bytes = testReceive(f.alice_socket, &recv_buf, 2) orelse return error.NoHandshakeResponse;
+    var resp_a: WgNoise.HandshakeResponse = undefined;
+    @memcpy(std.mem.asBytes(&resp_a), resp_a_bytes);
+    try hs_a.consumeResponse(&resp_a);
+
+    const resp_b_bytes = testReceive(f.bob_socket, &recv_buf, 2) orelse return error.NoHandshakeResponse;
+    var resp_b: WgNoise.HandshakeResponse = undefined;
+    @memcpy(std.mem.asBytes(&resp_b), resp_b_bytes);
+    try hs_b.consumeResponse(&resp_b);
+
+    // Proven clients immediately forward 0x50 frames.
+    var frame_buf: [256]u8 = undefined;
+    const frame = testAppFrame(&frame_buf, bob.identity, alice.identity);
+    _ = try f.alice_socket.sendToEndpoint(frame, relay_ep);
+    var fwd_ticks: usize = 0;
+    while (core.stats.forwarded < 1 and fwd_ticks < 20) : (fwd_ticks += 1) {
+        try swim.tickWithTimeout(20);
+    }
+    try std.testing.expectEqual(@as(u64, 1), core.stats.forwarded);
+    const got = testReceive(f.bob_socket, &recv_buf, 0x50) orelse return error.NotForwarded;
+    try std.testing.expectEqualSlices(u8, frame, got);
 }
 
 test {

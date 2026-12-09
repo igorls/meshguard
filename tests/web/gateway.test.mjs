@@ -4,7 +4,7 @@ import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { loadGateway, loadWeb, wasmBytes } from '../runtime.mjs';
 
 const { startGateway, validateOutbound, clientAddress, verifyPass } = await loadGateway();
-const { MeshguardWasm, authPayload, bindingPayload, b64, fromB64, selfAdvertisement, gossipKeys, parseStatus, MeshguardRelayClient, SWIM_PING, SWIM_ACK } = await loadWeb();
+const { MeshguardWasm, authPayload, bindingPayload, b64, fromB64, selfAdvertisement, gossipKeys, parseStatus, MeshguardRelayClient, SWIM_PING, SWIM_ACK, DEFAULT_RELAY_PROOF_MS, HANDSHAKE_AGAIN_COOLDOWN_MS } = await loadWeb();
 const core = new MeshguardWasm((await WebAssembly.instantiate(wasmBytes(), {})).instance);
 const a = core.createIdentity(new Uint8Array(32).fill(1));
 const b = core.createIdentity(new Uint8Array(32).fill(2));
@@ -502,4 +502,44 @@ test('the relay client matches delivery statuses to frames it sent and re-handsh
   expect(parseStatus(frame(6)).reason).toBe('overloaded');
   expect(client.removeContact(bPeer.publicKey)).toBe(true);
   expect(client.send(contact, 'gone')).toBe(false);
+});
+
+test('W4-R2: relay client uses relaxed safety re-proof interval and enforces 0x51 handshake-again cooldown', () => {
+  expect(DEFAULT_RELAY_PROOF_MS).toBeGreaterThanOrEqual(30000);
+  expect(DEFAULT_RELAY_PROOF_MS).toBeLessThan(60000); // strictly < RelayCore 120s idle TTL / 2
+  expect(HANDSHAKE_AGAIN_COOLDOWN_MS).toBeGreaterThanOrEqual(1000);
+  expect(HANDSHAKE_AGAIN_COOLDOWN_MS).toBeLessThanOrEqual(2000);
+
+  const client = new MeshguardRelayClient({ identity: a, url: 'ws://fixture.invalid', relay: bPeer, handshakeAgainCooldownMs: 1500 });
+  const handshakes = [];
+  client.sendRaw = frame => { if (frame.length === 148) handshakes.push(frame); return true; };
+  client.ready = true;
+  const contact = client.addContact(bPeer.publicKey, bPeer.wgPublicKey);
+  const statusFor = (nonce, code) => { const f = new Uint8Array(47); f[0] = 0x51; f.set(bPeer.publicKey, 1); f.set(nonce, 33); f[45] = code; return f; };
+
+  const origNow = Date.now;
+  let now = 100000;
+  Date.now = () => now;
+  try {
+    const n1 = client.send(contact, 'msg-1');
+    const n2 = client.send(contact, 'msg-2');
+    const n3 = client.send(contact, 'msg-3');
+
+    // First 0x51 handshake-again triggers immediate re-proof.
+    client.packet(statusFor(n1, 4));
+    expect(handshakes).toHaveLength(1);
+    expect(client.reproofPending).toBe(true);
+
+    // Second 0x51 within 1500 ms cooldown must NOT trigger a handshake storm.
+    now += 1499;
+    client.packet(statusFor(n2, 4));
+    expect(handshakes).toHaveLength(1);
+
+    // Once cooldown elapses, a new 0x51 triggers re-proof immediately.
+    now += 1;
+    client.packet(statusFor(n3, 4));
+    expect(handshakes).toHaveLength(2);
+  } finally {
+    Date.now = origNow;
+  }
 });

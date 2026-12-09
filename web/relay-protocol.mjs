@@ -63,6 +63,11 @@ export function selfAdvertisement(identity, endpoint, type, sequence, incarnatio
 // Relay delivery status (0x51): [0x51][32B destination][12B nonce][1B code][1B reserved].
 export const STATUS_CODES = { 1: 'offline', 2: 'destination-not-admitted', 3: 'rate-limited',
   4: 'handshake-again', 5: 'not-admitted', 6: 'overloaded' };
+// Background safety re-proof interval once proven (< RelayCore client_idle_timeout_ns / 2 = 60s).
+// Event-driven 0x51 handshake-again triggers immediate re-proof with a per-relay cooldown.
+export const DEFAULT_RELAY_PROOF_MS = 55000;
+export const UNPROVEN_RELAY_PROOF_MS = 4000;
+export const HANDSHAKE_AGAIN_COOLDOWN_MS = 1500;
 export function parseStatus(frame) {
   if (frame.length !== 47 || frame[0] !== 0x51) return null;
   return { destination: frame.slice(1, 33), nonce: frame.slice(33, 45), code: frame[45],
@@ -83,19 +88,23 @@ export function gossipKeys(frame) {
 }
 
 export class MeshguardRelayClient extends EventTarget {
-  constructor({ identity, url, relay, trustedPeers = [], pass = null }) {
+  constructor({ identity, url, relay, trustedPeers = [], pass = null,
+    proofIntervalMs = DEFAULT_RELAY_PROOF_MS, handshakeAgainCooldownMs = HANDSHAKE_AGAIN_COOLDOWN_MS }) {
     super(); this.identity = identity; this.url = url; this.relay = relay;
     this.pass = pass ? padPass(pass) : null; this.pendingPass = null;
+    this.proofIntervalMs = proofIntervalMs; this.handshakeAgainCooldownMs = handshakeAgainCooldownMs;
     this.binding = identity.sign(bindingPayload(identity.publicKey(), identity.wgPublicKey()));
     this.peers = new Map(trustedPeers.map(peer => [b64(peer.publicKey), peer]));
     this.stats = { sent: 0, received: 0, duplicates: 0, rejected: 0, handshakes: 0, connections: 0 };
     this.seen = new Map(); this.sequence = 1n; this.incarnation = BigInt(Date.now()) * 1000000n;
     this.sent = new Map(); // destination|nonce of recent frames, to match delivery statuses
     this.ready = false; this.closed = true; this.retry = 0;
+    this.lastHandshake = 0; this.lastStatusReproof = 0; this.reproofPending = false;
   }
   emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
   connect() {
     this.closed = false; this.ready = false; this.endpoint = null;
+    this.lastHandshake = 0; this.lastStatusReproof = 0; this.reproofPending = false;
     // A renewal still in flight when the last session ended applies to this one.
     if (this.pendingPass) { this.pass = this.pendingPass; this.pendingPass = null; }
     const socket = new WebSocket(this.url); this.socket = socket; socket.binaryType = 'arraybuffer';
@@ -133,7 +142,8 @@ export class MeshguardRelayClient extends EventTarget {
       clearInterval(this.timer);
       this.timer = setInterval(() => {
         this.advertise();
-        if (Date.now() - this.lastHandshake > (this.ready ? 15000 : 4000)) this.handshake();
+        const interval = (this.ready && !this.reproofPending) ? this.proofIntervalMs : UNPROVEN_RELAY_PROOF_MS;
+        if (Date.now() - this.lastHandshake > interval) this.handshake();
       }, 2000);
       this.emit('state', { state: 'authenticating-relay', endpoint: this.endpoint });
     } else if (message.type === 'renewed') {
@@ -168,7 +178,7 @@ export class MeshguardRelayClient extends EventTarget {
   }
   packet(frame) {
     if (frame.length === 92 && new DataView(frame.buffer, frame.byteOffset).getUint32(0, true) === 2) {
-      this.identity.completeHandshake(frame); this.ready = true; this.stats.handshakes++;
+      this.identity.completeHandshake(frame); this.ready = true; this.reproofPending = false; this.stats.handshakes++;
       this.emit('state', { state: 'connected', endpoint: this.endpoint }); return;
     }
     if ([SWIM_PING, SWIM_ACK].includes(frame[0]) && frame.length >= 51
@@ -186,7 +196,14 @@ export class MeshguardRelayClient extends EventTarget {
       // Only statuses for frames this client sent count; the relay is the only other end.
       const key = b64(status.destination) + b64(status.nonce);
       if (!this.sent.delete(key)) return;
-      if (status.code === 4) this.handshake(); // prove the endpoint again now
+      if (status.code === 4) {
+        const now = Date.now();
+        if (this.lastStatusReproof === 0 || now - this.lastStatusReproof >= this.handshakeAgainCooldownMs) {
+          this.lastStatusReproof = now;
+          this.reproofPending = true;
+          this.handshake(); // prove the endpoint again now (bounded by per-relay cooldown)
+        }
+      }
       this.emit('status', { ...status, peer: this.peers.get(b64(status.destination)) ?? null });
       return;
     }

@@ -22,6 +22,7 @@ const mg = @import("meshguard");
 const linux = std.os.linux;
 const Codec = mg.protocol.Codec;
 const Messages = mg.protocol.Messages;
+const AppStatus = mg.protocol.AppStatus;
 const Noise = mg.wireguard.Noise;
 const Binding = mg.identity.Binding;
 const Udp = mg.net.Udp;
@@ -33,6 +34,19 @@ const ns_per_ms: i128 = std.time.ns_per_ms;
 const MAGIC = "MGLD";
 const HEADER = 1 + 32 + 32 + 12; // 0x50, dest, sender, nonce
 const TAG = 16;
+
+/// Client endpoint re-proof strategy:
+///   - `periodic`: unconditional timer re-proofs every `--reproof` seconds (default 15s, apples-to-apples baseline).
+///   - `event`: immediate re-proof on `0x51 handshake_again` (with 1.5s cooldown) + relaxed safety refresh (< PROOF_TTL / 2 = 60s).
+const ReproveMode = enum { periodic, event };
+const DEFAULT_EVENT_REPROOF_S: f64 = 55;
+const EVENT_REPROOF_COOLDOWN_NS: i128 = 1_500 * ns_per_ms;
+
+fn shouldReproofOnStatus(mode: ReproveMode, role: Role, status_code: u8, last_status_reproof_ns: i128, now_ns: i128) bool {
+    if (mode != .event or role == .spoofer) return false;
+    if (status_code != @backingInt(AppStatus.Code.handshake_again)) return false;
+    return last_status_reproof_ns == 0 or now_ns - last_status_reproof_ns >= EVENT_REPROOF_COOLDOWN_NS;
+}
 
 const Options = struct {
     relay_addr: [4]u8 = .{ 127, 0, 0, 1 },
@@ -47,8 +61,10 @@ const Options = struct {
     warmup_s: u32 = 60,
     duration_s: u32 = 30,
     keepalive_s: f64 = 25,
-    /// Seconds between endpoint re-proofs (mobile contexts use 15).
+    /// Seconds between endpoint re-proofs (`periodic` defaults to 15; `event` defaults to 55).
     reproof_s: f64 = 15,
+    reproof_set: bool = false,
+    reprove_mode: ReproveMode = .periodic,
     flooders: u32 = 0,
     flood_pps: f64 = 2000,
     spoofers: u32 = 0,
@@ -72,6 +88,8 @@ const Client = struct {
     first_proof_ns: i128 = 0,
     /// When the current proof attempt started (0 = none outstanding).
     attempt_ns: i128 = 0,
+    /// Last `0x51 handshake_again`-triggered re-proof timestamp (for cooldown).
+    last_status_reproof_ns: i128 = 0,
     hs: ?Noise.Handshake = null,
     ts: u64 = 1,
     seq: u64 = 0,
@@ -103,6 +121,7 @@ const Metrics = struct {
     spoof_delivered: u64 = 0,
     handshakes_sent: u64 = 0,
     proofs: u64 = 0,
+    event_reproofs: u64 = 0,
     send_errors: u64 = 0,
     pings_sent: u64 = 0,
     acks_received: u64 = 0,
@@ -159,8 +178,15 @@ fn parseOptions(args: []const []const u8) !Options {
             o.duration_s = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, name, "--keepalive")) {
             o.keepalive_s = try std.fmt.parseFloat(f64, value);
-        } else if (std.mem.eql(u8, name, "--reproof")) {
+        } else if (std.mem.eql(u8, name, "--reproof") or std.mem.eql(u8, name, "--reprove-interval")) {
             o.reproof_s = try std.fmt.parseFloat(f64, value);
+            o.reproof_set = true;
+        } else if (std.mem.eql(u8, name, "--reprove-mode")) {
+            if (std.mem.eql(u8, value, "periodic")) {
+                o.reprove_mode = .periodic;
+            } else if (std.mem.eql(u8, value, "event")) {
+                o.reprove_mode = .event;
+            } else return error.InvalidOption;
         } else if (std.mem.eql(u8, name, "--flooders")) {
             o.flooders = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, name, "--flood-pps")) {
@@ -176,6 +202,9 @@ fn parseOptions(args: []const []const u8) !Options {
         } else return error.UnknownOption;
     }
     if (!have_key) return error.MissingRelayKey;
+    if (o.reprove_mode == .event and !o.reproof_set) {
+        o.reproof_s = DEFAULT_EVENT_REPROOF_S;
+    }
     if (o.clients < 2 or o.contacts == 0 or o.payload < 32 or o.payload > 1024) return error.InvalidOption;
     return o;
 }
@@ -409,6 +438,13 @@ const Generator = struct {
             }
             if (d.len == 47 and d[0] == 0x51) {
                 if (self.measuring) self.m.statuses_received += 1;
+                const now = nowNs();
+                if (shouldReproofOnStatus(self.o.reprove_mode, c.role, d[45], c.last_status_reproof_ns, now)) {
+                    c.last_status_reproof_ns = now;
+                    self.m.event_reproofs += 1;
+                    self.sendPing(c);
+                    self.startProof(c);
+                }
                 continue;
             }
             if (d.len >= 51 and d[0] == @backingInt(Messages.MessageType.ping) and d[1] == Messages.WIRE_PROTOCOL_VERSION) {
@@ -538,6 +574,7 @@ const Generator = struct {
             const index: u32 = @intCast(n);
             _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, @intCast(c.socket.fd), null);
             c.socket.close();
+            c.last_status_reproof_ns = 0;
             try self.openSocket(c, index);
             self.sendPing(c);
             self.startProof(c);
@@ -570,17 +607,17 @@ const Generator = struct {
         const seconds = @as(f64, @floatFromInt(self.measured_ms)) / 1000.0;
         var text: [2048]u8 = undefined;
         const json = try std.fmt.bufPrint(&text,
-            \\{{"clients":{d},"flooders":{d},"spoofers":{d},"proven":{d},"proof_ms":{{"p50":{d},"p99":{d},"max":{d}}},"warmup_ms":{d},"measured_ms":{d},"sent":{d},"sent_to_unproven":{d},"received":{d},"duplicates":{d},"loss":{d:.6},"throughput_per_s":{d:.1},"latency_us":{{"p50":{d},"p95":{d},"p99":{d},"max":{d}}},"handshakes_sent":{d},"proofs":{d},"flood_sent":{d},"flood_received":{d},"spoof_sent":{d},"spoof_delivered":{d},"storm_reproven_ms":{?d},"pings_sent":{d},"acks_received":{d},"statuses_received":{d},"send_errors":{d}}}
+            \\{{"clients":{d},"flooders":{d},"spoofers":{d},"proven":{d},"proof_ms":{{"p50":{d},"p99":{d},"max":{d}}},"warmup_ms":{d},"measured_ms":{d},"sent":{d},"sent_to_unproven":{d},"received":{d},"duplicates":{d},"loss":{d:.6},"throughput_per_s":{d:.1},"latency_us":{{"p50":{d},"p95":{d},"p99":{d},"max":{d}}},"handshakes_sent":{d},"proofs":{d},"event_reproofs":{d},"reprove_mode":"{s}","flood_sent":{d},"flood_received":{d},"spoof_sent":{d},"spoof_delivered":{d},"storm_reproven_ms":{?d},"pings_sent":{d},"acks_received":{d},"statuses_received":{d},"send_errors":{d}}}
             \\
         , .{
-            self.honest,              self.o.flooders,          self.o.spoofers,                                    proven,
-            pct(proofs, 0.50),        pct(proofs, 0.99),        if (proofs.len > 0) proofs[proofs.len - 1] else 0,  self.warmup_ms,
-            self.measured_ms,         self.m.sent,              self.m.sent_to_unproven,                            self.m.received,
-            self.m.duplicates,        loss,                     @as(f64, @floatFromInt(self.m.received)) / seconds, pct(lat, 0.50),
-            pct(lat, 0.95),           pct(lat, 0.99),           if (lat.len > 0) lat[lat.len - 1] else 0,           self.m.handshakes_sent,
-            self.m.proofs,            self.m.flood_sent,        self.m.flood_received,                              self.m.spoof_sent,
-            self.m.spoof_delivered,   self.m.storm_reproven_ms, self.m.pings_sent,                                  self.m.acks_received,
-            self.m.statuses_received, self.m.send_errors,
+            self.honest,           self.o.flooders,       self.o.spoofers,                                    proven,
+            pct(proofs, 0.50),     pct(proofs, 0.99),     if (proofs.len > 0) proofs[proofs.len - 1] else 0,  self.warmup_ms,
+            self.measured_ms,      self.m.sent,           self.m.sent_to_unproven,                            self.m.received,
+            self.m.duplicates,     loss,                  @as(f64, @floatFromInt(self.m.received)) / seconds, pct(lat, 0.50),
+            pct(lat, 0.95),        pct(lat, 0.99),        if (lat.len > 0) lat[lat.len - 1] else 0,           self.m.handshakes_sent,
+            self.m.proofs,         self.m.event_reproofs, @tagName(self.o.reprove_mode),                      self.m.flood_sent,
+            self.m.flood_received, self.m.spoof_sent,     self.m.spoof_delivered,                             self.m.storm_reproven_ms,
+            self.m.pings_sent,     self.m.acks_received,  self.m.statuses_received,                           self.m.send_errors,
         });
         try out.writeStreamingAll(std.Io.Threaded.global_single_threaded.io(), json);
     }
@@ -602,8 +639,8 @@ pub fn main(init: std.process.Init) !void {
         const usage =
             \\usage: relay-loadgen --relay <ip:port> --relay-key <base64 ed25519> [--clients N]
             \\       [--contacts K] [--rate per-client/s] [--payload bytes] [--warmup s] [--duration s]
-            \\       [--keepalive s] [--reproof s] [--flooders N] [--flood-pps n] [--spoofers N]
-            \\       [--spoof-pps n] [--storm-at s] [--seed n]
+            \\       [--keepalive s] [--reproof s] [--reprove-mode periodic|event] [--flooders N]
+            \\       [--flood-pps n] [--spoofers N] [--spoof-pps n] [--storm-at s] [--seed n]
             \\
         ;
         try std.Io.File.stderr().writeStreamingAll(init.io, usage);
@@ -613,4 +650,45 @@ pub fn main(init: std.process.Init) !void {
     var gen = try Generator.init(init.gpa, options);
     try gen.run();
     try gen.report(std.Io.File.stdout());
+}
+
+test "W4-R2: parseOptions supports --reprove-mode periodic|event and safe default interval" {
+    var key_b64: [44]u8 = undefined;
+    const raw_key = @as([32]u8, @splat(0x42));
+    _ = std.base64.standard.Encoder.encode(&key_b64, &raw_key);
+
+    const periodic = try parseOptions(&.{ "loadgen", "--relay-key", &key_b64 });
+    try std.testing.expectEqual(ReproveMode.periodic, periodic.reprove_mode);
+    try std.testing.expectEqual(@as(f64, 15), periodic.reproof_s);
+
+    const event_default = try parseOptions(&.{ "loadgen", "--relay-key", &key_b64, "--reprove-mode", "event" });
+    try std.testing.expectEqual(ReproveMode.event, event_default.reprove_mode);
+    try std.testing.expectEqual(DEFAULT_EVENT_REPROOF_S, event_default.reproof_s);
+    const proof_ttl_s: f64 = @as(f64, @floatFromInt((mg.relay.Core.Config{}).client_idle_timeout_ns)) / @as(f64, @floatFromInt(ns_per_s));
+    try std.testing.expect(event_default.reproof_s < proof_ttl_s / 2.0);
+
+    const event_override = try parseOptions(&.{ "loadgen", "--relay-key", &key_b64, "--reprove-mode", "event", "--reprove-interval", "40" });
+    try std.testing.expectEqual(ReproveMode.event, event_override.reprove_mode);
+    try std.testing.expectEqual(@as(f64, 40), event_override.reproof_s);
+
+    try std.testing.expectError(error.InvalidOption, parseOptions(&.{ "loadgen", "--relay-key", &key_b64, "--reprove-mode", "bogus" }));
+}
+
+test "W4-R2: event mode re-proves immediately on 0x51 handshake_again and enforces cooldown" {
+    const t0: i128 = 10 * ns_per_s;
+    const handshake_again = @backingInt(AppStatus.Code.handshake_again);
+    const offline = @backingInt(AppStatus.Code.offline);
+
+    // Periodic mode does not trigger event-driven re-proofs.
+    try std.testing.expect(!shouldReproofOnStatus(.periodic, .honest, handshake_again, 0, t0));
+    // Spoofers stay unproven sockets even when receiving 0x51 handshake_again.
+    try std.testing.expect(!shouldReproofOnStatus(.event, .spoofer, handshake_again, 0, t0));
+    // Non-handshake_again statuses never trigger re-proof.
+    try std.testing.expect(!shouldReproofOnStatus(.event, .honest, offline, 0, t0));
+    // First 0x51 handshake_again triggers immediately.
+    try std.testing.expect(shouldReproofOnStatus(.event, .honest, handshake_again, 0, t0));
+    // Repeat within cooldown (1.5s) is suppressed.
+    try std.testing.expect(!shouldReproofOnStatus(.event, .honest, handshake_again, t0, t0 + EVENT_REPROOF_COOLDOWN_NS - 1));
+    // Once cooldown elapses, re-proof triggers again immediately.
+    try std.testing.expect(shouldReproofOnStatus(.event, .honest, handshake_again, t0, t0 + EVENT_REPROOF_COOLDOWN_NS));
 }
