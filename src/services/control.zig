@@ -313,7 +313,8 @@ fn unixMuxUpdate(mux_fd: posix.fd_t, fd: posix.socket_t, old_interest: UnixMuxIn
             .events = io_ev | std.os.linux.EPOLL.ERR | std.os.linux.EPOLL.HUP,
             .data = .{ .fd = fd },
         };
-        const rc = std.os.linux.epoll_ctl(mux_fd, std.os.linux.EPOLL.CTL_MOD, fd, &ev);
+        const op: u32 = if (old_interest == .none) std.os.linux.EPOLL.CTL_ADD else std.os.linux.EPOLL.CTL_MOD;
+        const rc = std.os.linux.epoll_ctl(mux_fd, op, fd, &ev);
         return @as(isize, @bitCast(rc)) == 0;
     }
     if (comptime has_getpeereid) {
@@ -1331,12 +1332,13 @@ pub const ControlSocket = struct {
                 break;
             }
 
-            // Defense-in-depth (P0-7): verify the connecting client's token SID
-            // instead of blindly trusting every pipe client as daemon owner.
-            const owner = windowsPipeClientAuthorized(pipe_handle);
-
             const buf = self.command_buf.?;
             if (readWindowsLineWithStop(pipe_handle, buf, &self.windows_stopping)) |bytes_read| {
+                // Defense-in-depth (P0-7): verify the connecting client's token SID
+                // AFTER ReadFile succeeds so the ImpersonateNamedPipeClient fallback
+                // (required when an elevated admin/SYSTEM client connects to a
+                // non-elevated daemon) has a received message context to bind to.
+                const owner = windowsPipeClientAuthorized(pipe_handle);
                 const cmd = std.mem.trimEnd(u8, buf[0..bytes_read], "\r\n");
                 self.waitForInitialWindowsPoll(cmd);
                 const resp_buf = self.response_buf.?;
@@ -2696,7 +2698,9 @@ fn windowsPipeCreateSecurityDescriptor() !*anyopaque {
 
 /// True when `token` belongs to the same user account as this process,
 /// LocalSystem, or an elevated member of BUILTIN\Administrators.
-fn windowsTokenIsOwnerOrAdmin(token: win.HANDLE) bool {
+/// Pass `is_impersonation_token = true` for tokens obtained from `OpenThreadToken`
+/// so `CheckTokenMembership` queries them directly with `TOKEN_QUERY` only.
+fn windowsTokenIsOwnerOrAdmin(token: win.HANDLE, is_impersonation_token: bool) bool {
     if (comptime !is_windows) return false;
 
     var peer_user: TokenUserBuffer align(8) = undefined;
@@ -2715,16 +2719,24 @@ fn windowsTokenIsOwnerOrAdmin(token: win.HANDLE) bool {
     // LocalSystem (Windows service).
     if (win.IsWellKnownSid(peer_sid, win.WinLocalSystemSid) != win.FALSE) return true;
 
-    // Elevated member of BUILTIN\Administrators. CheckTokenMembership needs an
-    // impersonation-level token, so duplicate the token at identification level.
-    var impersonation: win.HANDLE = undefined;
-    if (win.DuplicateToken(token, win.SecurityIdentification, &impersonation) == win.FALSE) return false;
-    defer _ = win.CloseHandle(impersonation);
+    // Elevated member of BUILTIN\Administrators. CheckTokenMembership requires
+    // an impersonation-level token: use `token` directly when it already is one,
+    // or duplicate primary process tokens at SecurityIdentification level.
+    var duplicated: ?win.HANDLE = null;
+    defer if (duplicated) |dup| {
+        _ = win.CloseHandle(dup);
+    };
+    const check_token = if (is_impersonation_token) token else blk: {
+        var impersonation: win.HANDLE = undefined;
+        if (win.DuplicateToken(token, win.SecurityIdentification, &impersonation) == win.FALSE) return false;
+        duplicated = impersonation;
+        break :blk impersonation;
+    };
     var admins: [win.SECURITY_MAX_SID_SIZE]u8 align(8) = undefined;
     var admins_len: win.DWORD = @intCast(admins.len);
     if (win.CreateWellKnownSid(win.WinBuiltinAdministratorsSid, null, @ptrCast(&admins), &admins_len) == win.FALSE) return false;
     var is_member: win.BOOL = win.FALSE;
-    if (win.CheckTokenMembership(impersonation, @ptrCast(&admins), &is_member) == win.FALSE) return false;
+    if (win.CheckTokenMembership(check_token, @ptrCast(&admins), &is_member) == win.FALSE) return false;
     return is_member != win.FALSE;
 }
 
@@ -2742,11 +2754,32 @@ fn windowsPipeServerTrusted(handle: win.HANDLE) bool {
     if (win.OpenProcessToken(process, win.TOKEN_QUERY | win.TOKEN_DUPLICATE, &server_token) == win.FALSE) return false;
     defer _ = win.CloseHandle(server_token);
 
-    return windowsTokenIsOwnerOrAdmin(server_token);
+    return windowsTokenIsOwnerOrAdmin(server_token, false);
+}
+
+/// Fallback client-authorization check via `ImpersonateNamedPipeClient` +
+/// `OpenThreadToken(..., TOKEN_QUERY)` + `RevertToSelf`. Must be called AFTER
+/// at least one `ReadFile` on `handle` (Win32 binds impersonation to the last
+/// read message and fails with `ERROR_CANNOT_IMPERSONATE` beforehand).
+fn windowsPipeClientAuthorizedViaImpersonation(handle: win.HANDLE) bool {
+    if (comptime !is_windows) return false;
+
+    if (win.ImpersonateNamedPipeClient(handle) == win.FALSE) return false;
+    var thread_token: win.HANDLE = undefined;
+    const opened = win.OpenThreadToken(win.GetCurrentThread(), win.TOKEN_QUERY, win.TRUE, &thread_token);
+    // Revert immediately before querying our own process token or checking group
+    // membership: a SecurityIdentification thread token cannot open securable
+    // objects (OpenProcessToken fails with ERROR_BAD_IMPERSONATION_LEVEL).
+    _ = win.RevertToSelf();
+    if (opened == win.FALSE) return false;
+    defer _ = win.CloseHandle(thread_token);
+    return windowsTokenIsOwnerOrAdmin(thread_token, true);
 }
 
 /// True when the client connected to named pipe `handle` runs as the same user
 /// as the daemon, as LocalSystem, or as an elevated member of BUILTIN\Administrators.
+/// Must be called AFTER `ReadFile` so the impersonation fallback is valid when
+/// `OpenProcess` returns `ERROR_ACCESS_DENIED` (elevated client -> non-elevated daemon).
 fn windowsPipeClientAuthorized(handle: win.HANDLE) bool {
     if (comptime !is_windows) return false;
 
@@ -2757,22 +2790,12 @@ fn windowsPipeClientAuthorized(handle: win.HANDLE) bool {
             var client_token: win.HANDLE = undefined;
             if (win.OpenProcessToken(process, win.TOKEN_QUERY | win.TOKEN_DUPLICATE, &client_token) != win.FALSE) {
                 defer _ = win.CloseHandle(client_token);
-                return windowsTokenIsOwnerOrAdmin(client_token);
+                return windowsTokenIsOwnerOrAdmin(client_token, false);
             }
         }
     }
 
-    // Fallback when OpenProcess is denied (e.g., elevated admin connecting to a
-    // non-elevated daemon): query the pipe client's token briefly and revert.
-    if (win.ImpersonateNamedPipeClient(handle) == win.FALSE) return false;
-    defer _ = win.RevertToSelf();
-
-    var thread_token: win.HANDLE = undefined;
-    if (win.OpenThreadToken(win.GetCurrentThread(), win.TOKEN_QUERY | win.TOKEN_DUPLICATE, win.TRUE, &thread_token) == win.FALSE) {
-        return false;
-    }
-    defer _ = win.CloseHandle(thread_token);
-    return windowsTokenIsOwnerOrAdmin(thread_token);
+    return windowsPipeClientAuthorizedViaImpersonation(handle);
 }
 
 fn readWindowsLine(handle: win.HANDLE, out: []u8) !usize {
@@ -4121,15 +4144,21 @@ test "P0-7 Windows named pipe enforces explicit protected DACL and concurrent mu
     // 3. Verify shutdown (deinit) completes promptly even if an idle client is connected.
     var name_buf: [512]u16 = undefined;
     const pipe_name = try windowsPipeNameZ(path, &name_buf);
-    const idle_client = win.CreateFileW(
-        pipe_name,
-        0x80000000 | 0x40000000,
-        0,
-        null,
-        3,
-        0x00000080 | win.SECURITY_SQOS_PRESENT | win.SECURITY_IDENTIFICATION,
-        null,
-    );
+    var idle_client: win.HANDLE = win.windows.INVALID_HANDLE_VALUE;
+    var idle_attempts: usize = 0;
+    while (idle_attempts < 20) : (idle_attempts += 1) {
+        idle_client = win.CreateFileW(
+            pipe_name,
+            0x80000000 | 0x40000000,
+            0,
+            null,
+            3,
+            0x00000080 | win.SECURITY_SQOS_PRESENT | win.SECURITY_IDENTIFICATION,
+            null,
+        );
+        if (idle_client != win.windows.INVALID_HANDLE_VALUE) break;
+        _ = win.WaitNamedPipeW(pipe_name, 200);
+    }
     try std.testing.expect(idle_client != win.windows.INVALID_HANDLE_VALUE);
     defer _ = win.CloseHandle(idle_client);
 
@@ -4139,4 +4168,98 @@ test "P0-7 Windows named pipe enforces explicit protected DACL and concurrent mu
     control.deinit(allocator);
     const stop_ms = @divTrunc(nowMonotonicNs() - t_stop, std.time.ns_per_ms);
     try std.testing.expect(stop_ms < 250);
+}
+
+test "P0-7 Windows ImpersonateNamedPipeClient fallback succeeds after ReadFile with SecurityIdentification client" {
+    if (comptime !is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = try std.fmt.allocPrint(allocator, "\\\\.\\pipe\\meshguard-p07-imp-{s}", .{temp.sub_path});
+    defer allocator.free(path);
+
+    var name_buf: [512]u16 = undefined;
+    const pipe_name = try windowsPipeNameZ(path, &name_buf);
+
+    const sd = try windowsPipeCreateSecurityDescriptor();
+    defer _ = win.LocalFree(sd);
+    var sa = win.SECURITY_ATTRIBUTES{
+        .nLength = @sizeOf(win.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = sd,
+        .bInheritHandle = win.FALSE,
+    };
+    const server_pipe = win.CreateNamedPipeW(
+        pipe_name,
+        0x00000003 | 0x00080000,
+        win.PIPE_REJECT_REMOTE_CLIENTS,
+        1,
+        4096,
+        4096,
+        5000,
+        @ptrCast(&sa),
+    );
+    try std.testing.expect(server_pipe != win.windows.INVALID_HANDLE_VALUE);
+    defer _ = win.CloseHandle(server_pipe);
+
+    const ClientTask = struct {
+        pipe_path: []const u8,
+        failed: bool = false,
+        fn run(ctx: *@This()) void {
+            var wbuf: [512]u16 = undefined;
+            const pname = windowsPipeNameZ(ctx.pipe_path, &wbuf) catch {
+                ctx.failed = true;
+                return;
+            };
+            const h = win.CreateFileW(
+                pname,
+                0x80000000 | 0x40000000,
+                0,
+                null,
+                3,
+                0x00000080 | win.SECURITY_SQOS_PRESENT | win.SECURITY_IDENTIFICATION,
+                null,
+            );
+            if (h == win.windows.INVALID_HANDLE_VALUE) {
+                ctx.failed = true;
+                return;
+            }
+            defer _ = win.CloseHandle(h);
+            var written: win.DWORD = 0;
+            const msg = "STATUS\n";
+            if (win.WriteFile(h, @ptrCast(msg.ptr), @intCast(msg.len), &written, null) == win.FALSE or written != msg.len) {
+                ctx.failed = true;
+                return;
+            }
+            // Wait briefly for server to finish reading + impersonating before closing.
+            var dummy: [16]u8 = undefined;
+            var got: win.DWORD = 0;
+            _ = win.ReadFile(h, @ptrCast(&dummy), @intCast(dummy.len), &got, null);
+        }
+    };
+
+    var client_task = ClientTask{ .pipe_path = path };
+    const client_thread = try std.Thread.spawn(.{}, ClientTask.run, .{&client_task});
+    defer client_thread.join();
+
+    const connected = win.ConnectNamedPipe(server_pipe, null);
+    if (connected == win.FALSE) {
+        try std.testing.expectEqual(@as(win.windows.Win32Error, @fromBackingInt(@intCast(535))), win.GetLastError());
+    }
+    defer _ = win.DisconnectNamedPipe(server_pipe);
+
+    // After ReadFile receives the client's line, ImpersonateNamedPipeClient +
+    // OpenThreadToken(TOKEN_QUERY) + immediate RevertToSelf() succeeds with a
+    // SecurityIdentification SQOS client (matching requestWindows).
+    var line_buf: [64]u8 = undefined;
+    const n = try readWindowsLine(server_pipe, &line_buf);
+    try std.testing.expectEqualStrings("STATUS\n", line_buf[0..n]);
+    try std.testing.expect(windowsPipeClientAuthorizedViaImpersonation(server_pipe));
+    try std.testing.expect(windowsPipeClientAuthorized(server_pipe));
+
+    // Unblock client's ReadFile cleanly.
+    var wrote: win.DWORD = 0;
+    const ack = "OK\n";
+    _ = win.WriteFile(server_pipe, @ptrCast(ack.ptr), @intCast(ack.len), &wrote, null);
+    _ = win.FlushFileBuffers(server_pipe);
+    try std.testing.expect(!client_task.failed);
 }
