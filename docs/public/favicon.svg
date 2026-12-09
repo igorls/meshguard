@@ -1,20 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-  <defs>
-    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#00ff88" />
-      <stop offset="100%" stop-color="#00ccff" />
-    </linearGradient>
-  </defs>
-  <rect width="100" height="100" rx="20" fill="#0a0e14" />
-  
-  <!-- Mesh lines -->
-  <path d="M50 50 L25 30 M50 50 L75 35 M50 50 L65 75 M50 50 L30 70 M25 30 L75 35 L65 75 L30 70 Z" stroke="url(#g)" stroke-width="4" fill="none" opacity="0.5" />
-  <path d="M25 30 L30 70 M75 35 L65 75" stroke="url(#g)" stroke-width="2" opacity="0.2" fill="none" />
-  
-  <!-- Nodes -->
-  <circle cx="50" cy="50" r="12" fill="url(#g)" />
-  <circle cx="25" cy="30" r="7" fill="#00ff88" opacity="0.9" />
-  <circle cx="75" cy="35" r="8" fill="#00ccff" opacity="0.8" />
-  <circle cx="65" cy="75" r="7" fill="#00ff88" opacity="0.9" />
-  <circle cx="30" cy="70" r="6" fill="#00ccff" opacity="0.7" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#0B0F14" />
+  <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" stroke="#222D3A" stroke-width="1.5" />
+  <!-- Peer-to-peer mesh edges -->
+  <path
+    d="M32 14L48 23.5V40.5L32 50L16 40.5V23.5L32 14Z"
+    stroke="#2DD4BF"
+    stroke-width="2.2"
+    stroke-opacity="0.7"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M32 14V32M48 23.5L32 32M48 40.5L32 32M16 40.5L32 32M16 23.5L32 32"
+    stroke="#FF7A3D"
+    stroke-width="2"
+    stroke-opacity="0.85"
+    stroke-linecap="round"
+  />
+  <!-- Outer mesh nodes -->
+  <circle cx="32" cy="14" r="3.6" fill="#EDF2F7" />
+  <circle cx="48" cy="23.5" r="3.2" fill="#2DD4BF" />
+  <circle cx="48" cy="40.5" r="3.2" fill="#EDF2F7" />
+  <circle cx="32" cy="50" r="3.2" fill="#2DD4BF" />
+  <circle cx="16" cy="40.5" r="3.2" fill="#EDF2F7" />
+  <circle cx="16" cy="23.5" r="3.2" fill="#2DD4BF" />
+  <!-- Core identity hub -->
+  <circle cx="32" cy="32" r="5.5" fill="#FF7A3D" />
+  <circle cx="32" cy="32" r="2.1" fill="#0B0F14" />
 </svg>
