@@ -115,10 +115,10 @@ lxc exec $CT_A -- meshguard service list 2>&1
 IP_A=$(lxc exec $CT_A -- sh -c "ip -4 addr show eth0 | grep inet | awk '{print \$2}' | cut -d/ -f1")
 info "Starting meshguard daemons ($CT_A: $IP_A)..."
 
-# Start daemons
-lxc exec $CT_A -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard meshguard up </dev/null >/var/log/meshguard.log 2>&1 &"
+# Start daemons (open mode for isolated LXC service-filter test)
+lxc exec $CT_A -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard meshguard up --open </dev/null >/var/log/meshguard.log 2>&1 &"
 sleep 3
-lxc exec $CT_B -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard meshguard up --seed $IP_A:51821 </dev/null >/var/log/meshguard.log 2>&1 &"
+lxc exec $CT_B -T -- sh -c "MESHGUARD_CONFIG_DIR=/etc/meshguard meshguard up --seed $IP_A:51821 --open </dev/null >/var/log/meshguard.log 2>&1 &"
 
 info "Waiting for mesh to establish (12s)..."
 sleep 12

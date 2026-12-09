@@ -9,7 +9,10 @@
 import { createPublicKey, verify, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
-import { authPayload, bindingPayload, fromB64, b64, same } from '../web/relay-protocol.mjs';
+import {
+  authPayload, bindingPayload, fromB64, b64, same,
+  WIRE_PROTOCOL_VERSION, SWIM_PING, SWIM_ACK, EXT_ORG_CERT, EXT_WG_BINDING,
+} from '../web/relay-protocol.mjs';
 import { verifyPass, CERT_SIZE } from './pass.mjs';
 
 const keyBytes = value => {
@@ -28,27 +31,35 @@ export function validateOutbound(frame, session, destinations) {
     return frame.length >= 93 && frame.length <= 1117 && same(frame.slice(33, 65), session.publicKey)
       && (destinations === null || destinations.has(b64(frame.slice(1, 33))));
   }
-  if (![1, 3].includes(frame[0]) || frame.length < 165 || frame[49] !== 1) return false;
-  // Optional extensions after the self entry, in wire order: the session's own pass, then its
-  // own binding, each exactly as verified at authentication.
-  let at = 165;
-  if (at < frame.length && frame[at] === 1) {
-    if (!session.pass || frame.length < at + 1 + CERT_SIZE || !same(frame.slice(at + 1, at + 1 + CERT_SIZE), session.pass)) return false;
-    at += 1 + CERT_SIZE;
-  }
-  if (at < frame.length && frame[at] === 2) {
-    if (!session.binding || frame.length < at + 97 || !same(frame.slice(at + 1, at + 33), session.wgPublicKey)
-      || !same(frame.slice(at + 33, at + 97), session.binding)) return false;
-    at += 97;
-  }
-  if (at !== frame.length) return false;
+  if (![SWIM_PING, SWIM_ACK].includes(frame[0]) || frame.length < 166
+    || frame[1] !== WIRE_PROTOCOL_VERSION || frame[50] !== 1) return false;
   const view = new DataView(frame.buffer, frame.byteOffset);
-  return same(frame.slice(1, 33), session.publicKey) && same(frame.slice(50, 82), session.publicKey)
-    && frame[82] === 1 && frame[91] === 1 && frame[92] === 4
-    && same(frame.slice(93, 97), Uint8Array.from(session.endpoint.address.split('.').map(Number)))
-    && frame.slice(97, 109).every(byte => byte === 0) && view.getUint16(109, true) === session.endpoint.port
-    && frame[111] === 1 && same(frame.slice(112, 144), session.wgPublicKey)
-    && frame.slice(144, 164).every(byte => byte === 0) && frame[164] === 3;
+  // Optional length-prefixed TLV extensions after the self entry: the session's own pass
+  // and/or binding, each exactly as verified at authentication.
+  let at = 166, sawPass = false, sawBinding = false;
+  while (at < frame.length) {
+    if (frame.length - at < 3) return false;
+    const tlvType = frame[at], tlvLen = view.getUint16(at + 1, true);
+    at += 3;
+    if (frame.length - at < tlvLen) return false;
+    if (tlvType === EXT_ORG_CERT) {
+      if (sawPass || !session.pass || tlvLen !== CERT_SIZE || !same(frame.slice(at, at + CERT_SIZE), session.pass)) return false;
+      sawPass = true;
+    } else if (tlvType === EXT_WG_BINDING) {
+      if (sawBinding || !session.binding || tlvLen !== 96 || !same(frame.slice(at, at + 32), session.wgPublicKey)
+        || !same(frame.slice(at + 32, at + 96), session.binding)) return false;
+      sawBinding = true;
+    } else {
+      return false;
+    }
+    at += tlvLen;
+  }
+  return same(frame.slice(2, 34), session.publicKey) && same(frame.slice(51, 83), session.publicKey)
+    && frame[83] === 1 && frame[92] === 1 && frame[93] === 4
+    && same(frame.slice(94, 98), Uint8Array.from(session.endpoint.address.split('.').map(Number)))
+    && frame.slice(98, 110).every(byte => byte === 0) && view.getUint16(110, true) === session.endpoint.port
+    && frame[112] === 1 && same(frame.slice(113, 145), session.wgPublicKey)
+    && frame.slice(145, 165).every(byte => byte === 0) && frame[165] === 3;
 }
 
 const LOOPBACK = ['127.0.0.1', '::1', '::ffff:127.0.0.1'];

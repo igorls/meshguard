@@ -63,18 +63,28 @@ cat > "$scratch/host.c" <<'C'
 #include <assert.h>
 #include <stdio.h>
 int main(void) {
+    assert(meshguard_abi_version() == MESHGUARD_ABI_VERSION);
     meshguard_context *ctx = meshguard_init(NULL, 0);
     assert(ctx != NULL);
     assert(meshguard_get_bound_port(ctx) != 0);
     assert(!meshguard_is_running(ctx));
     uint8_t pubkey[32], wg[32], sender[32], data[1024], nonce[12], code;
+    uint8_t dbg[32], stats[32];
     uint32_t len;
-    meshguard_get_pubkey(ctx, pubkey);
-    meshguard_get_wg_pubkey(ctx, wg);
+    assert(meshguard_get_pubkey(ctx, pubkey, sizeof(pubkey)) == 0);
+    assert(meshguard_get_wg_pubkey(ctx, wg, sizeof(wg)) == 0);
+    assert(meshguard_debug_info(ctx, dbg, sizeof(dbg)) == 0);
+    assert(meshguard_app_route_stats(ctx, stats, sizeof(stats)) == 0);
+    assert(meshguard_debug_info(ctx, dbg, 16) == MESHGUARD_ERR_BUFFER_TOO_SMALL);
+    assert(meshguard_set_enforce_trust(ctx, true) == 0);
+    assert(meshguard_is_trust_enforced(ctx));
+    assert(meshguard_add_authorized_key(ctx, pubkey) == 0);
+    assert(meshguard_clear_trust(ctx) == 0);
+    assert(meshguard_is_trust_enforced(ctx));
     assert(meshguard_add_contact(ctx, pubkey, wg) == 0);
     assert(meshguard_contact_count(ctx) == 1);
     meshguard_set_contacts_only(ctx, true);
-    assert(meshguard_recv(ctx, data, &len, sender) == 1);
+    assert(meshguard_recv(ctx, data, sizeof(data), &len, sender) == 1);
     assert(meshguard_recv_delivery_status(ctx, sender, nonce, &code) == 1);
     meshguard_clear_contacts(ctx);
     assert(meshguard_contact_count(ctx) == 0);
@@ -148,9 +158,9 @@ fi
 
 if [[ -d "$output/android" ]]; then
   bionic='libc\.so'
-  # <ABI>:<minimum LOAD alignment>:<readelf machine>. 64-bit ABIs must suit
-  # 16 KB page devices; 32-bit devices use 4 KB pages.
-  for abi in arm64-v8a:16384:AArch64 armeabi-v7a:4096:ARM 'x86_64:16384:Advanced Micro Devices X86-64'; do
+  # <ABI>:<minimum LOAD alignment>:<readelf machine>. 64-bit Android ABIs must
+  # suit 16 KB page devices (Zig 0.18 dropped 32-bit Android time32 targets).
+  for abi in arm64-v8a:16384:AArch64 'x86_64:16384:Advanced Micro Devices X86-64'; do
     file="$output/android/jniLibs/${abi%%:*}/libmeshguard-ffi.so"
     align="${abi#*:}"
     check_shared "$file" "${align#*:}" "$bionic" "${align%%:*}"

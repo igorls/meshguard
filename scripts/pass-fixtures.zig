@@ -83,7 +83,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "delegation grant from another org", .cert = bad_grant, .node = node, .wg = wg, .now = now, .expect = "bad-signature" },
     };
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     const a = init.gpa;
     defer out.deinit(a);
     var b64: [44]u8 = undefined;

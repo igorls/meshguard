@@ -159,36 +159,43 @@ ship x86_64 (amd64) only.
 
 ### The C ABI
 
-There is no public header yet, so declare the functions you use. The
-signatures are the same on every platform:
+The public header is `include/meshguard.h` (v1.0 frozen C-ABI, `MESHGUARD_ABI_VERSION 2`).
+Verify compatibility after loading the DLL (`meshguard_abi_version() == MESHGUARD_ABI_VERSION`).
+The signatures are the same on every platform:
 
 ```c
-#include <stdbool.h>
-#include <stdint.h>
+#include <meshguard.h> /* or declare the v2 C-ABI exports below */
 
-typedef struct MeshguardContext MeshguardContext; /* opaque */
+#define MESHGUARD_ABI_VERSION 2u
+#define MESHGUARD_ERR_BUFFER_TOO_SMALL (-12)
+
+typedef struct MeshguardContext meshguard_context; /* opaque */
+
+uint32_t meshguard_abi_version(void);
 
 /* seed: 32 bytes, or NULL to generate an identity. port: 0 for an ephemeral port. */
-MeshguardContext *meshguard_init(const uint8_t *seed, uint16_t listen_port);
-void meshguard_destroy(MeshguardContext *ctx);
-void meshguard_get_pubkey(MeshguardContext *ctx, uint8_t out[32]);
-void meshguard_get_wg_pubkey(MeshguardContext *ctx, uint8_t out[32]);
-void meshguard_get_seed(MeshguardContext *ctx, uint8_t out[32]);
+meshguard_context *meshguard_init(const uint8_t *seed, uint16_t listen_port);
+void meshguard_destroy(meshguard_context *ctx);
+/* Identity outputs: out_cap >= 32 (45 for pubkey_b64). Returns 0, -1 (NULL), or -12 (out_cap too small). */
+int32_t meshguard_get_pubkey(meshguard_context *ctx, uint8_t *out, uint32_t out_cap);
+int32_t meshguard_get_wg_pubkey(meshguard_context *ctx, uint8_t *out, uint32_t out_cap);
+int32_t meshguard_get_seed(meshguard_context *ctx, uint8_t *out, uint32_t out_cap);
 
 /* Before joining: pin a relay identity (32 bytes) and optionally force app messages through it. */
-int32_t meshguard_set_app_relay(MeshguardContext *ctx, const uint8_t *relay_pubkey, bool force);
-int32_t meshguard_join(MeshguardContext *ctx, const uint8_t seed_ip[4], uint16_t seed_port);
-int32_t meshguard_join_host(MeshguardContext *ctx, const char *host_and_port); /* "relay.example:51821" */
-void meshguard_leave(MeshguardContext *ctx);
+int32_t meshguard_set_app_relay(meshguard_context *ctx, const uint8_t *relay_pubkey, bool force);
+int32_t meshguard_join(meshguard_context *ctx, const uint8_t *seed_ip, uint16_t seed_port);
+int32_t meshguard_join_host(meshguard_context *ctx, const uint8_t *host_str); /* "relay.example:51821" */
+void meshguard_leave(meshguard_context *ctx);
 
-int32_t meshguard_add_contact(MeshguardContext *ctx, const uint8_t ed25519[32], const uint8_t wg[32]);
+int32_t meshguard_add_contact(meshguard_context *ctx, const uint8_t *ed25519, const uint8_t *wg);
 /* len <= 1024. Writes the frame's 12-byte nonce, which delivery statuses echo. */
-int32_t meshguard_send_ex(MeshguardContext *ctx, const uint8_t peer[32], const uint8_t *data,
-                          uint32_t len, uint8_t out_nonce[12]);
-/* 0 = got one, 1 = queue empty, -1 = no context. out_data must hold 1024 bytes. */
-int32_t meshguard_recv(MeshguardContext *ctx, uint8_t *out_data, uint32_t *out_len, uint8_t out_sender[32]);
-int32_t meshguard_recv_delivery_status(MeshguardContext *ctx, uint8_t out_destination[32],
-                                       uint8_t out_nonce[12], uint8_t *out_code);
+int32_t meshguard_send_ex(meshguard_context *ctx, const uint8_t *peer, const uint8_t *data,
+                          uint32_t len, uint8_t *out_nonce);
+/* 0 = got one, 1 = queue empty, -1 = NULL arg, -12 = out_cap too small (*out_len = required size; message stays queued). */
+int32_t meshguard_recv(meshguard_context *ctx, uint8_t *out_data, uint32_t out_cap,
+                       uint32_t *out_len, uint8_t *out_sender);
+int32_t meshguard_recv_delivery_status(meshguard_context *ctx, uint8_t *out_destination,
+                                       uint8_t *out_nonce, uint8_t *out_code);
 ```
 
 The [FFI API reference](/guide/android-embedding#ffi-api-reference) and
@@ -232,10 +239,12 @@ The model is the same as on Android, iOS and Linux:
 - Callbacks (`meshguard_set_on_message`, `meshguard_set_on_peer_event`,
   `meshguard_set_on_delivery_status`) run on the event-loop thread. Their
   pointers are valid only during the call. Return quickly, and never call
-  `meshguard_leave` or `meshguard_destroy` for the same context from a callback.
-  Managed runtimes must keep the callback delegate alive while it is
-  registered. Runtimes that cannot run code synchronously on a foreign thread,
-  such as Dart isolates, should poll instead.
+  `meshguard_leave`, `meshguard_destroy` or `meshguard_switch_relay` for the
+  same context from a callback. Message callbacks fire independently of
+  `meshguard_recv` inbox fullness, so callback-only hosts do not need to drain
+  the poll queue. Managed runtimes must keep the callback delegate alive while
+  it is registered. Runtimes that cannot run code synchronously on a foreign
+  thread, such as Dart isolates, should poll instead.
 
 ### Windows specifics
 

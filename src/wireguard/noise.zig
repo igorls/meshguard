@@ -34,6 +34,85 @@ const CONSTRUCTION: []const u8 = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
 /// WireGuard protocol identifier
 const IDENTIFIER: []const u8 = "WireGuard v1 zx2c4 Jason@zx2c4.com";
 
+/// Precomputed Noise IK initial chaining key: Blake2s-256(CONSTRUCTION).
+pub const INITIAL_CHAIN_KEY: [32]u8 = init: {
+    @setEvalBranchQuota(20_000);
+    var ck: [32]u8 = undefined;
+    Blake2s256.hash(CONSTRUCTION, &ck, .{});
+    break :init ck;
+};
+
+/// Precomputed Noise IK initial hash: Blake2s-256(INITIAL_CHAIN_KEY || IDENTIFIER).
+pub const INITIAL_HASH: [32]u8 = init: {
+    @setEvalBranchQuota(20_000);
+    var h = Blake2s256.init(.{});
+    h.update(&INITIAL_CHAIN_KEY);
+    h.update(IDENTIFIER);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    break :init out;
+};
+
+/// Precomputed static Noise responder prefix for a fixed local static public key.
+/// Avoids recomputing `Blake2s("mac1----" || pubkey)` and `Blake2s(INITIAL_HASH || pubkey)`
+/// on every inbound handshake initiation/response (e.g. RelayCore 15s re-proofs).
+pub const StaticPrefix = struct {
+    initial_chaining_key: [32]u8,
+    responder_hash: [32]u8,
+    mac1_key: [32]u8,
+
+    pub fn init(our_static_public: [32]u8) StaticPrefix {
+        var responder_hash = INITIAL_HASH;
+        crypto.mixHash(&responder_hash, &our_static_public);
+        return .{
+            .initial_chaining_key = INITIAL_CHAIN_KEY,
+            .responder_hash = responder_hash,
+            .mac1_key = computeMac1Key(our_static_public),
+        };
+    }
+
+    pub fn verifyMac1(self: *const StaticPrefix, msg: *const HandshakeInitiation) bool {
+        return verifyMac1WithKey(&self.mac1_key, msg);
+    }
+
+    pub fn verifyMac1Response(self: *const StaticPrefix, msg: *const HandshakeResponse) bool {
+        return verifyMac1ResponseWithKey(&self.mac1_key, msg);
+    }
+
+    pub fn decryptInitiatorStatic(
+        self: *const StaticPrefix,
+        our_static_private: [32]u8,
+        msg: *const HandshakeInitiation,
+    ) !NoisePreamble {
+        return decryptInitiatorStaticWithPrefix(our_static_private, self, msg);
+    }
+};
+
+fn isAllZero32(buf: [32]u8) bool {
+    var acc: u8 = 0;
+    for (buf) |byte| acc |= byte;
+    return acc == 0;
+}
+
+/// Precompute static-static DH(static_private, remote_static) once per peer/client.
+/// Rejects weak/low-order public keys whose shared secret is all zeros.
+pub fn precomputeStaticStatic(static_private: [32]u8, remote_static: [32]u8) ![32]u8 {
+    const precomputed = X25519.scalarmult(static_private, remote_static) catch
+        return error.WeakPublicKey;
+    if (isAllZero32(precomputed)) return error.WeakPublicKey;
+    return precomputed;
+}
+
+/// Derive the WireGuard MAC1 key: Blake2s-256("mac1----" || static_public).
+pub fn computeMac1Key(static_public: [32]u8) [32]u8 {
+    var mac1_key: [32]u8 = undefined;
+    var h = Blake2s256.init(.{});
+    h.update("mac1----");
+    h.update(&static_public);
+    h.final(&mac1_key);
+    return mac1_key;
+}
+
 // ─── Wire format (matching kernel messages.h exactly) ───
 
 pub const MessageType = enum(u8) {
@@ -132,25 +211,38 @@ pub const Handshake = struct {
     ) !Handshake {
         // Precompute DH(our_static, their_static)
         // Abort if the remote public key is a weak/low-order point (subgroup confinement)
-        const precomputed = X25519.scalarmult(static_private, remote_static) catch
-            return error.WeakPublicKey;
+        const precomputed = try precomputeStaticStatic(static_private, remote_static);
+        return initWithPrecomputedSS(static_private, static_public, remote_static, precomputed);
+    }
 
-        // Check for all-zero result (indicates weak key)
-        var all_zero = true;
-        for (precomputed) |byte| {
-            if (byte != 0) {
-                all_zero = false;
-                break;
-            }
-        }
-        if (all_zero) return error.WeakPublicKey;
-
+    /// Initialize a handshake reusing a cached DH(static_private, remote_static).
+    /// Lets callers like RelayCore skip the redundant X25519 scalarmult on
+    /// repeated endpoint re-proofs while still rejecting an all-zero secret.
+    pub fn initWithPrecomputedSS(
+        static_private: [32]u8,
+        static_public: [32]u8,
+        remote_static: [32]u8,
+        precomputed_ss: [32]u8,
+    ) !Handshake {
+        if (isAllZero32(precomputed_ss)) return error.WeakPublicKey;
         return .{
             .static_private = static_private,
             .static_public = static_public,
             .remote_static = remote_static,
-            .precomputed_ss = precomputed,
+            .precomputed_ss = precomputed_ss,
         };
+    }
+
+    /// Clear in-flight handshake ephemeral state while preserving identity keys,
+    /// precomputed DH(s, rs), preshared key, and anti-replay timestamp.
+    pub fn clearPending(self: *Handshake) void {
+        std.crypto.secureZero(u8, &self.ephemeral_private);
+        std.crypto.secureZero(u8, &self.remote_ephemeral);
+        std.crypto.secureZero(u8, &self.chaining_key);
+        std.crypto.secureZero(u8, &self.hash);
+        self.sender_index = 0;
+        self.remote_index = 0;
+        self.state = .zeroed;
     }
 
     /// Securely zero out all sensitive key material.
@@ -179,14 +271,9 @@ pub const Handshake = struct {
         msg.sender_index = std.mem.nativeToLittle(u32, sender_index);
         self.sender_index = sender_index;
 
-        // Initialize chaining_key and hash from construction
-        // ck = Blake2s(CONSTRUCTION)
-        Blake2s256.hash(CONSTRUCTION, &self.chaining_key, .{});
-        // hash = Blake2s(ck || IDENTIFIER)
-        var h = Blake2s256.init(.{});
-        h.update(&self.chaining_key);
-        h.update(IDENTIFIER);
-        h.final(&self.hash);
+        // Initialize chaining_key and hash from precomputed protocol constants
+        self.chaining_key = INITIAL_CHAIN_KEY;
+        self.hash = INITIAL_HASH;
         // hash = Blake2s(hash || remote_static)
         crypto.mixHash(&self.hash, &self.remote_static);
 
@@ -204,17 +291,21 @@ pub const Handshake = struct {
         self.chaining_key = ck_e.ck;
 
         // es: DH(ephemeral, remote_static) -> mix into CK, derive key
-        const dh_es = try X25519.scalarmult(self.ephemeral_private, self.remote_static);
-        const ck_es = crypto.kdf2(self.chaining_key, &dh_es);
+        var dh_es = try X25519.scalarmult(self.ephemeral_private, self.remote_static);
+        defer std.crypto.secureZero(u8, &dh_es);
+        var ck_es = crypto.kdf2(self.chaining_key, &dh_es);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&ck_es));
         self.chaining_key = ck_es.ck;
         var key = ck_es.key;
+        defer std.crypto.secureZero(u8, &key);
 
         // s: Encrypt our static public key with key, AD=hash
         msg.encrypted_static = aead_encrypt_key(&key, &self.hash, &self.static_public);
         crypto.mixHash(&self.hash, &msg.encrypted_static);
 
         // ss: Mix precomputed DH(static, remote_static)
-        const ck_ss = crypto.kdf2(self.chaining_key, &self.precomputed_ss);
+        var ck_ss = crypto.kdf2(self.chaining_key, &self.precomputed_ss);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&ck_ss));
         self.chaining_key = ck_ss.ck;
         key = ck_ss.key;
 
@@ -233,68 +324,30 @@ pub const Handshake = struct {
     /// Consume a received Handshake Initiation (Type 1) as responder.
     /// Returns the decrypted initiator's public key if valid.
     pub fn consumeInitiation(self: *Handshake, msg: *const HandshakeInitiation) !void {
-        // Initialize from our perspective (responder)
-        // ck = Blake2s(CONSTRUCTION)
-        var chaining_key: [32]u8 = undefined;
-        Blake2s256.hash(CONSTRUCTION, &chaining_key, .{});
-        // hash = Blake2s(ck || IDENTIFIER)
-        var h = Blake2s256.init(.{});
-        h.update(&chaining_key);
-        h.update(IDENTIFIER);
-        var hash: [32]u8 = undefined;
-        h.final(&hash);
-        // hash = Blake2s(hash || our_static_public)
-        crypto.mixHash(&hash, &self.static_public);
-
-        // e: Extract initiator's ephemeral
-        const e = msg.ephemeral;
-        crypto.mixHash(&hash, &e);
-        const ck_e = crypto.kdf1(chaining_key, &e);
-        chaining_key = ck_e.ck;
-
-        // es: DH(our_static_private, initiator_ephemeral)
-        const dh_es = try X25519.scalarmult(self.static_private, e);
-        const ck_es = crypto.kdf2(chaining_key, &dh_es);
-        chaining_key = ck_es.ck;
-        var key = ck_es.key;
-
-        // s: Decrypt initiator's static public key
-        const initiator_static = try aead_decrypt(&key, &hash, &msg.encrypted_static);
-        crypto.mixHash(&hash, &msg.encrypted_static);
-
-        // Verify the decrypted static matches what we expect
-        if (!std.crypto.timing_safe.eql([32]u8, initiator_static, self.remote_static)) {
-            return error.UnknownPeer;
-        }
-
-        // ss: Mix precomputed DH(static, remote_static)
-        const ck_ss = crypto.kdf2(chaining_key, &self.precomputed_ss);
-        chaining_key = ck_ss.ck;
-        key = ck_ss.key;
-
-        // {t}: Decrypt timestamp
-        const timestamp = try aead_decrypt_ts(&key, &hash, &msg.encrypted_timestamp);
-        crypto.mixHash(&hash, &msg.encrypted_timestamp);
-
-        // Anti-replay: ensure timestamp is strictly newer
-        if (std.mem.order(u8, &timestamp, &self.latest_timestamp) != .gt) {
-            return error.ReplayAttack;
-        }
-
-        // Success — store state
-        self.remote_ephemeral = e;
-        self.latest_timestamp = timestamp;
-        self.hash = hash;
-        self.chaining_key = chaining_key;
-        self.remote_index = std.mem.littleToNative(u32, msg.sender_index);
-        self.state = .consumed_initiation;
+        const preamble = try decryptInitiatorStatic(self.static_private, self.static_public, msg);
+        return self.consumeInitiationWithPrecomputedSS(msg, preamble, self.precomputed_ss);
     }
 
     /// Consume a Handshake Initiation using pre-computed NoisePreamble state.
     /// This avoids re-doing the expensive X25519 scalarmult that was already
     /// performed in decryptInitiatorStatic. Picks up from step 4 (ss, timestamp).
     pub fn consumeInitiationFast(self: *Handshake, msg: *const HandshakeInitiation, preamble: NoisePreamble) !void {
+        return self.consumeInitiationWithPrecomputedSS(msg, preamble, self.precomputed_ss);
+    }
+
+    /// Consume a Handshake Initiation using a pre-computed NoisePreamble and a
+    /// caller-cached DH(our_static, initiator_static) shared secret.
+    /// Leaves `self` untouched if verification or replay check fails.
+    pub fn consumeInitiationWithPrecomputedSS(
+        self: *Handshake,
+        msg: *const HandshakeInitiation,
+        preamble: NoisePreamble,
+        precomputed_ss: [32]u8,
+    ) !void {
+        if (isAllZero32(precomputed_ss)) return error.WeakPublicKey;
+
         var chaining_key = preamble.chaining_key;
+        defer std.crypto.secureZero(u8, &chaining_key);
         var hash = preamble.hash;
 
         // Verify the decrypted static matches what we expect
@@ -303,9 +356,11 @@ pub const Handshake = struct {
         }
 
         // ss: Mix precomputed DH(static, remote_static)
-        const ck_ss = crypto.kdf2(chaining_key, &self.precomputed_ss);
+        var ck_ss = crypto.kdf2(chaining_key, &precomputed_ss);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&ck_ss));
         chaining_key = ck_ss.ck;
-        const key = ck_ss.key;
+        var key = ck_ss.key;
+        defer std.crypto.secureZero(u8, &key);
 
         // {t}: Decrypt timestamp
         const timestamp = try aead_decrypt_ts(&key, &hash, &msg.encrypted_timestamp);
@@ -317,6 +372,7 @@ pub const Handshake = struct {
         }
 
         // Success — store state
+        self.precomputed_ss = precomputed_ss;
         self.remote_ephemeral = preamble.ephemeral;
         self.latest_timestamp = timestamp;
         self.hash = hash;
@@ -328,6 +384,13 @@ pub const Handshake = struct {
     /// Create a Handshake Response (Type 2) after consuming an initiation.
     /// We are the responder: <- e, ee, se, psk, {}
     pub fn createResponse(self: *Handshake, sender_index: u32) !HandshakeResponse {
+        var ephemeral = generateSecret();
+        defer std.crypto.secureZero(u8, &ephemeral);
+        return self.createResponseWithEntropy(sender_index, ephemeral);
+    }
+
+    /// Deterministic responder path: caller supplies the 32-byte ephemeral secret.
+    pub fn createResponseWithEntropy(self: *Handshake, sender_index: u32, ephemeral_secret: [32]u8) !HandshakeResponse {
         if (self.state != .consumed_initiation) return error.InvalidState;
 
         var msg: HandshakeResponse = undefined;
@@ -336,8 +399,11 @@ pub const Handshake = struct {
         msg.receiver_index = std.mem.nativeToLittle(u32, self.remote_index);
         self.sender_index = sender_index;
 
-        // e: Generate responder ephemeral
-        self.ephemeral_private = generateSecret();
+        // e: Clamp and derive responder ephemeral
+        self.ephemeral_private = ephemeral_secret;
+        self.ephemeral_private[0] &= 248;
+        self.ephemeral_private[31] &= 127;
+        self.ephemeral_private[31] |= 64;
         const ephemeral_public = X25519.recoverPublicKey(self.ephemeral_private);
         msg.ephemeral = ephemeral_public;
         crypto.mixHash(&self.hash, &ephemeral_public);
@@ -345,20 +411,24 @@ pub const Handshake = struct {
         self.chaining_key = ck_e.ck;
 
         // ee: DH(responder_ephemeral, initiator_ephemeral)
-        const dh_ee = try X25519.scalarmult(self.ephemeral_private, self.remote_ephemeral);
+        var dh_ee = try X25519.scalarmult(self.ephemeral_private, self.remote_ephemeral);
+        defer std.crypto.secureZero(u8, &dh_ee);
         const ck_ee = crypto.kdf1(self.chaining_key, &dh_ee);
         self.chaining_key = ck_ee.ck;
 
         // se: DH(responder_ephemeral, initiator_static)
-        const dh_se = try X25519.scalarmult(self.ephemeral_private, self.remote_static);
+        var dh_se = try X25519.scalarmult(self.ephemeral_private, self.remote_static);
+        defer std.crypto.secureZero(u8, &dh_se);
         const ck_se = crypto.kdf1(self.chaining_key, &dh_se);
         self.chaining_key = ck_se.ck;
 
         // psk: Mix pre-shared key
-        const psk_result = crypto.kdf3(self.chaining_key, &self.preshared_key);
+        var psk_result = crypto.kdf3(self.chaining_key, &self.preshared_key);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&psk_result));
         self.chaining_key = psk_result.ck;
         crypto.mixHash(&self.hash, &psk_result.key1);
-        const key = psk_result.key2;
+        var key = psk_result.key2;
+        defer std.crypto.secureZero(u8, &key);
 
         // {}: Encrypt empty payload
         msg.encrypted_nothing = aead_encrypt_empty(&key, &self.hash);
@@ -385,6 +455,7 @@ pub const Handshake = struct {
         // reply could never complete this handshake.
         var hash = self.hash;
         var chaining_key = self.chaining_key;
+        defer std.crypto.secureZero(u8, &chaining_key);
 
         // e: Extract responder ephemeral
         const e = msg.ephemeral;
@@ -393,20 +464,24 @@ pub const Handshake = struct {
         chaining_key = ck_e.ck;
 
         // ee: DH(our_ephemeral, responder_ephemeral)
-        const dh_ee = try X25519.scalarmult(self.ephemeral_private, e);
+        var dh_ee = try X25519.scalarmult(self.ephemeral_private, e);
+        defer std.crypto.secureZero(u8, &dh_ee);
         const ck_ee = crypto.kdf1(chaining_key, &dh_ee);
         chaining_key = ck_ee.ck;
 
         // se: DH(our_static, responder_ephemeral)
-        const dh_se = try X25519.scalarmult(self.static_private, e);
+        var dh_se = try X25519.scalarmult(self.static_private, e);
+        defer std.crypto.secureZero(u8, &dh_se);
         const ck_se = crypto.kdf1(chaining_key, &dh_se);
         chaining_key = ck_se.ck;
 
         // psk: Mix pre-shared key
-        const psk_result = crypto.kdf3(chaining_key, &self.preshared_key);
+        var psk_result = crypto.kdf3(chaining_key, &self.preshared_key);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&psk_result));
         chaining_key = psk_result.ck;
         crypto.mixHash(&hash, &psk_result.key1);
-        const key = psk_result.key2;
+        var key = psk_result.key2;
+        defer std.crypto.secureZero(u8, &key);
 
         // {}: Decrypt empty payload (verification)
         _ = try aead_decrypt_empty(&key, &hash, &msg.encrypted_nothing);
@@ -422,11 +497,17 @@ pub const Handshake = struct {
     /// Derive transport keys after a complete handshake.
     /// Call after consumeResponse (initiator) or createResponse (responder).
     pub fn deriveTransportKeys(self: *Handshake) !TransportKeys {
+        return self.deriveTransportKeysAt(nowNs());
+    }
+
+    /// Derive transport keys with an explicit monotonic birthdate timestamp.
+    pub fn deriveTransportKeysAt(self: *Handshake, now_ns: i128) !TransportKeys {
         if (self.state != .consumed_response and self.state != .created_response)
             return error.InvalidState;
 
         // Final KDF to derive sending and receiving keys
-        const keys = crypto.kdf2(self.chaining_key, &.{});
+        var keys = crypto.kdf2(self.chaining_key, &.{});
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
         const is_initiator = (self.state == .consumed_response);
 
         // PFS: Destroy ephemeral secrets immediately after use
@@ -443,7 +524,7 @@ pub const Handshake = struct {
             .sending_index = self.sender_index,
             .receiving_index = self.remote_index,
             .is_initiator = is_initiator,
-            .birthdate_ns = nowNs(),
+            .birthdate_ns = now_ns,
         };
     }
 };
@@ -580,15 +661,28 @@ pub fn decryptInitiatorStatic(
     our_static_public: [32]u8,
     msg: *const HandshakeInitiation,
 ) !NoisePreamble {
-    // Replicate initial Noise IK state
-    var chaining_key: [32]u8 = undefined;
-    Blake2s256.hash(CONSTRUCTION, &chaining_key, .{});
-    var h = Blake2s256.init(.{});
-    h.update(&chaining_key);
-    h.update(IDENTIFIER);
-    var hash: [32]u8 = undefined;
-    h.final(&hash);
-    crypto.mixHash(&hash, &our_static_public);
+    var responder_hash = INITIAL_HASH;
+    crypto.mixHash(&responder_hash, &our_static_public);
+    return decryptInitiatorStaticFromState(our_static_private, INITIAL_CHAIN_KEY, responder_hash, msg);
+}
+
+/// Fast path for decryptInitiatorStatic using a precomputed StaticPrefix.
+pub fn decryptInitiatorStaticWithPrefix(
+    our_static_private: [32]u8,
+    prefix: *const StaticPrefix,
+    msg: *const HandshakeInitiation,
+) !NoisePreamble {
+    return decryptInitiatorStaticFromState(our_static_private, prefix.initial_chaining_key, prefix.responder_hash, msg);
+}
+
+fn decryptInitiatorStaticFromState(
+    our_static_private: [32]u8,
+    initial_chaining_key: [32]u8,
+    responder_hash: [32]u8,
+    msg: *const HandshakeInitiation,
+) !NoisePreamble {
+    var chaining_key = initial_chaining_key;
+    var hash = responder_hash;
 
     // e: Extract ephemeral
     const e = msg.ephemeral;
@@ -597,10 +691,13 @@ pub fn decryptInitiatorStatic(
     chaining_key = ck_e.ck;
 
     // es: DH(our_static_private, initiator_ephemeral)
-    const dh_es = try X25519.scalarmult(our_static_private, e);
-    const ck_es = crypto.kdf2(chaining_key, &dh_es);
+    var dh_es = try X25519.scalarmult(our_static_private, e);
+    defer std.crypto.secureZero(u8, &dh_es);
+    var ck_es = crypto.kdf2(chaining_key, &dh_es);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ck_es));
     chaining_key = ck_es.ck; // MUST update CK before returning in NoisePreamble
-    const key = ck_es.key;
+    var key = ck_es.key;
+    defer std.crypto.secureZero(u8, &key);
 
     // s: Decrypt initiator's static public key
     const initiator_static = try aead_decrypt(&key, &hash, &msg.encrypted_static);
@@ -618,16 +715,15 @@ pub fn decryptInitiatorStatic(
 /// Must be called BEFORE the expensive X25519 decryptInitiatorStatic.
 /// MAC1 is keyed with our own public key so we can verify without knowing the sender.
 pub fn verifyMac1(our_static_public: [32]u8, msg: *const HandshakeInitiation) bool {
-    var mac1_key: [32]u8 = undefined;
-    var h = Blake2s256.init(.{});
-    h.update("mac1----");
-    h.update(&our_static_public);
-    h.final(&mac1_key);
+    const mac1_key = computeMac1Key(our_static_public);
+    return verifyMac1WithKey(&mac1_key, msg);
+}
 
+/// Fast path for verifyMac1 using a precomputed mac1_key.
+pub fn verifyMac1WithKey(mac1_key: *const [32]u8, msg: *const HandshakeInitiation) bool {
     const msg_bytes = std.mem.asBytes(msg);
     var expected: [16]u8 = undefined;
-    Blake2s128.hash(msg_bytes[0..116], &expected, .{ .key = &mac1_key });
-
+    Blake2s128.hash(msg_bytes[0..116], &expected, .{ .key = mac1_key });
     return std.crypto.timing_safe.eql([16]u8, expected, msg.mac1);
 }
 
@@ -635,16 +731,15 @@ pub fn verifyMac1(our_static_public: [32]u8, msg: *const HandshakeInitiation) bo
 /// initiator's (our) static public key, so a forged response is rejected before
 /// the two X25519 operations in consumeResponse.
 pub fn verifyMac1Response(our_static_public: [32]u8, msg: *const HandshakeResponse) bool {
-    var mac1_key: [32]u8 = undefined;
-    var h = Blake2s256.init(.{});
-    h.update("mac1----");
-    h.update(&our_static_public);
-    h.final(&mac1_key);
+    const mac1_key = computeMac1Key(our_static_public);
+    return verifyMac1ResponseWithKey(&mac1_key, msg);
+}
 
+/// Fast path for verifyMac1Response using a precomputed mac1_key.
+pub fn verifyMac1ResponseWithKey(mac1_key: *const [32]u8, msg: *const HandshakeResponse) bool {
     const msg_bytes = std.mem.asBytes(msg);
     var expected: [16]u8 = undefined;
-    Blake2s128.hash(msg_bytes[0..60], &expected, .{ .key = &mac1_key });
-
+    Blake2s128.hash(msg_bytes[0..60], &expected, .{ .key = mac1_key });
     return std.crypto.timing_safe.eql([16]u8, expected, msg.mac1);
 }
 
@@ -660,12 +755,7 @@ fn computeMacs(msg: *HandshakeInitiation, remote_static: [32]u8) void {
     // where key = Blake2s-256("mac1----" || remote_static)
     // CRITICAL: Must use native Blake2s128 (16-byte output), NOT truncated Blake2s256.
     // Blake2 XORs outlen into the parameter block, so truncation produces wrong bits.
-    var mac1_key: [32]u8 = undefined;
-    var h = Blake2s256.init(.{});
-    h.update("mac1----");
-    h.update(&remote_static);
-    h.final(&mac1_key);
-
+    const mac1_key = computeMac1Key(remote_static);
     const msg_bytes = std.mem.asBytes(msg);
     // MAC1 covers bytes 0..116 (everything before mac1 field)
     Blake2s128.hash(msg_bytes[0..116], &msg.mac1, .{ .key = &mac1_key });
@@ -673,12 +763,7 @@ fn computeMacs(msg: *HandshakeInitiation, remote_static: [32]u8) void {
 }
 
 fn computeMacsResponse(msg: *HandshakeResponse, remote_static: [32]u8) void {
-    var mac1_key: [32]u8 = undefined;
-    var h = Blake2s256.init(.{});
-    h.update("mac1----");
-    h.update(&remote_static);
-    h.final(&mac1_key);
-
+    const mac1_key = computeMac1Key(remote_static);
     const msg_bytes = std.mem.asBytes(msg);
     // MAC1 covers bytes 0..60 (everything before mac1 field in response)
     Blake2s128.hash(msg_bytes[0..60], &msg.mac1, .{ .key = &mac1_key });
@@ -812,4 +897,82 @@ test "handshake deinit zeros state" {
         if (b != 0) all_zeros = false;
     }
     try std.testing.expect(all_zeros);
+}
+
+test "R-3 precomputed StaticPrefix and precomputed_ss produce byte-for-byte identical responses" {
+    const alice_private = generateSecret();
+    const alice_public = X25519.recoverPublicKey(alice_private);
+    const bob_private = generateSecret();
+    const bob_public = X25519.recoverPublicKey(bob_private);
+
+    // Verify comptime INITIAL_CHAIN_KEY and INITIAL_HASH match runtime Blake2s.
+    var expected_ck: [32]u8 = undefined;
+    Blake2s256.hash(CONSTRUCTION, &expected_ck, .{});
+    try std.testing.expectEqualSlices(u8, &expected_ck, &INITIAL_CHAIN_KEY);
+
+    var expected_hash: [32]u8 = undefined;
+    var h = Blake2s256.init(.{});
+    h.update(&expected_ck);
+    h.update(IDENTIFIER);
+    h.final(&expected_hash);
+    try std.testing.expectEqualSlices(u8, &expected_hash, &INITIAL_HASH);
+
+    // Build deterministic initiation from Alice.
+    var alice_std = try Handshake.init(alice_private, alice_public, bob_public);
+    var alice_fast = try Handshake.init(alice_private, alice_public, bob_public);
+    const init_ephemeral = generateSecret();
+    const init_ts = tai64nNow();
+    const initiation = try alice_std.createInitiationWithEntropy(101, init_ephemeral, init_ts);
+    const initiation_dup = try alice_fast.createInitiationWithEntropy(101, init_ephemeral, init_ts);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&initiation), std.mem.asBytes(&initiation_dup));
+
+    // Responder deterministic ephemeral for byte-for-byte comparison.
+    const resp_ephemeral = generateSecret();
+
+    // Path 1: Standard full Handshake.init + verifyMac1 + decryptInitiatorStatic + consumeInitiationFast.
+    try std.testing.expect(verifyMac1(bob_public, &initiation));
+    const preamble_std = try decryptInitiatorStatic(bob_private, bob_public, &initiation);
+    var bob_std = try Handshake.init(bob_private, bob_public, alice_public);
+    try bob_std.consumeInitiationFast(&initiation, preamble_std);
+    const resp_std = try bob_std.createResponseWithEntropy(202, resp_ephemeral);
+
+    // Path 2: Direct consumeInitiation.
+    var bob_direct = try Handshake.init(bob_private, bob_public, alice_public);
+    try bob_direct.consumeInitiation(&initiation);
+    const resp_direct = try bob_direct.createResponseWithEntropy(202, resp_ephemeral);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&resp_std), std.mem.asBytes(&resp_direct));
+
+    // Path 3: R-3 StaticPrefix + precomputeStaticStatic + initWithPrecomputedSS + consumeInitiationWithPrecomputedSS.
+    const bob_prefix = StaticPrefix.init(bob_public);
+    const alice_prefix = StaticPrefix.init(alice_public);
+    try std.testing.expect(bob_prefix.verifyMac1(&initiation));
+    const preamble_fast = try bob_prefix.decryptInitiatorStatic(bob_private, &initiation);
+    try std.testing.expectEqualSlices(u8, &preamble_std.initiator_static, &preamble_fast.initiator_static);
+    try std.testing.expectEqualSlices(u8, &preamble_std.chaining_key, &preamble_fast.chaining_key);
+    try std.testing.expectEqualSlices(u8, &preamble_std.hash, &preamble_fast.hash);
+
+    const cached_ss = try precomputeStaticStatic(bob_private, alice_public);
+    var bob_fast = try Handshake.initWithPrecomputedSS(bob_private, bob_public, alice_public, cached_ss);
+    try bob_fast.consumeInitiationWithPrecomputedSS(&initiation, preamble_fast, cached_ss);
+    const resp_fast = try bob_fast.createResponseWithEntropy(202, resp_ephemeral);
+
+    // Byte-for-byte identical 92-byte response on the wire!
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&resp_std), std.mem.asBytes(&resp_fast));
+    try std.testing.expect(alice_prefix.verifyMac1Response(&resp_fast));
+
+    // Identical transport keys derived on both paths.
+    try alice_std.consumeResponse(&resp_std);
+    try alice_fast.consumeResponse(&resp_fast);
+    const k_alice_std = try alice_std.deriveTransportKeysAt(12345);
+    const k_alice_fast = try alice_fast.deriveTransportKeysAt(12345);
+    const k_bob_std = try bob_std.deriveTransportKeysAt(12345);
+    const k_bob_fast = try bob_fast.deriveTransportKeysAt(12345);
+    try std.testing.expectEqualSlices(u8, &k_alice_std.sending_key, &k_alice_fast.sending_key);
+    try std.testing.expectEqualSlices(u8, &k_alice_std.receiving_key, &k_alice_fast.receiving_key);
+    try std.testing.expectEqualSlices(u8, &k_bob_std.sending_key, &k_bob_fast.sending_key);
+    try std.testing.expectEqualSlices(u8, &k_bob_std.receiving_key, &k_bob_fast.receiving_key);
+    try std.testing.expectEqualSlices(u8, &k_alice_fast.sending_key, &k_bob_fast.receiving_key);
+
+    // Reject all-zero precomputed_ss (defense-in-depth).
+    try std.testing.expectError(error.WeakPublicKey, Handshake.initWithPrecomputedSS(bob_private, bob_public, alice_public, @splat(0)));
 }

@@ -22,11 +22,43 @@ pub const PeerConfig = struct {
     persistent_keepalive: u16 = 0,
 };
 
-/// An allowed IP entry.
-pub const AllowedIp = struct {
-    addr: [4]u8,
-    cidr: u8,
+/// An allowed IP entry (IPv4 or IPv6).
+pub const AllowedIp = union(enum) {
+    v4: struct {
+        addr: [4]u8,
+        cidr: u8,
+    },
+    v6: struct {
+        addr: [16]u8,
+        cidr: u8,
+    },
+
+    pub fn ipv4(addr: [4]u8, cidr: u8) AllowedIp {
+        return .{ .v4 = .{ .addr = addr, .cidr = cidr } };
+    }
+
+    pub fn ipv6(addr: [16]u8, cidr: u8) AllowedIp {
+        return .{ .v6 = .{ .addr = addr, .cidr = cidr } };
+    }
 };
+
+/// Serialize a single `WGPEER_A_ALLOWEDIPS` nested entry at NLA index `idx`.
+pub fn putAllowedIp(b: *nl.MessageBuilder, idx: u16, aip: AllowedIp) void {
+    const aip_off = b.beginNested(idx);
+    switch (aip) {
+        .v4 => |v4| {
+            b.addAttrU16(@backingInt(nl.WGALLOWEDIP_A.FAMILY), @intCast(linux.AF.INET));
+            b.addAttr(@backingInt(nl.WGALLOWEDIP_A.IPADDR), &v4.addr);
+            b.addAttr(@backingInt(nl.WGALLOWEDIP_A.CIDR_MASK), &[_]u8{v4.cidr});
+        },
+        .v6 => |v6| {
+            b.addAttrU16(@backingInt(nl.WGALLOWEDIP_A.FAMILY), @intCast(linux.AF.INET6));
+            b.addAttr(@backingInt(nl.WGALLOWEDIP_A.IPADDR), &v6.addr);
+            b.addAttr(@backingInt(nl.WGALLOWEDIP_A.CIDR_MASK), &[_]u8{v6.cidr});
+        },
+    }
+    b.endNested(aip_off);
+}
 
 /// Resolve the WireGuard generic netlink family ID.
 /// Returns the family_id needed for subsequent WG commands.
@@ -88,15 +120,12 @@ pub fn setDevice(family_id: u16, config: DeviceConfig) !void {
     try sock.sendAndAck(msg);
 }
 
-/// Add a peer to a WireGuard device.
-pub fn addPeer(family_id: u16, ifname: []const u8, peer: PeerConfig) !void {
-    var sock = try nl.NetlinkSocket.open(linux.NETLINK.GENERIC);
-    defer sock.close();
-
+/// Build a `WG_CMD_SET_DEVICE` netlink message adding or updating a single peer.
+pub fn buildAddPeerMessage(family_id: u16, ifname: []const u8, peer: PeerConfig, seq: u32) nl.MessageBuilder {
     var b = nl.MessageBuilder.init(
         family_id,
         linux.NLM_F_REQUEST | linux.NLM_F_ACK,
-        sock.nextSeq(),
+        seq,
     );
 
     b.appendStruct(nl.genlmsghdr, .{
@@ -146,13 +175,7 @@ pub fn addPeer(family_id: u16, ifname: []const u8, peer: PeerConfig) !void {
             if (peer.allowed_ips.len > 0) {
                 const aips_off = b.beginNested(@backingInt(nl.WGPEER_A.ALLOWEDIPS));
                 for (peer.allowed_ips, 0..) |aip, idx| {
-                    const aip_off = b.beginNested(@intCast(idx));
-                    {
-                        b.addAttrU16(@backingInt(nl.WGALLOWEDIP_A.FAMILY), @intCast(linux.AF.INET));
-                        b.addAttr(@backingInt(nl.WGALLOWEDIP_A.IPADDR), &aip.addr);
-                        b.addAttr(@backingInt(nl.WGALLOWEDIP_A.CIDR_MASK), &[_]u8{aip.cidr});
-                    }
-                    b.endNested(aip_off);
+                    putAllowedIp(&b, @intCast(idx), aip);
                 }
                 b.endNested(aips_off);
             }
@@ -161,6 +184,15 @@ pub fn addPeer(family_id: u16, ifname: []const u8, peer: PeerConfig) !void {
     }
     b.endNested(peers_off);
 
+    return b;
+}
+
+/// Add a peer to a WireGuard device.
+pub fn addPeer(family_id: u16, ifname: []const u8, peer: PeerConfig) !void {
+    var sock = try nl.NetlinkSocket.open(linux.NETLINK.GENERIC);
+    defer sock.close();
+
+    var b = buildAddPeerMessage(family_id, ifname, peer, sock.nextSeq());
     const msg = b.finish();
     try sock.sendAndAck(msg);
 }
@@ -210,6 +242,8 @@ pub const PeerInfo = struct {
     tx_bytes: u64 = 0,
     allowed_ip: [4]u8 = .{ 0, 0, 0, 0 },
     allowed_cidr: u8 = 0,
+    allowed_ip6: [16]u8 = @splat(0),
+    allowed_cidr6: u8 = 0,
     keepalive: u16 = 0,
 };
 
@@ -346,7 +380,7 @@ fn parseSinglePeer(data: []const u8, start: usize, end: usize) PeerInfo {
                 peer.keepalive = std.mem.readInt(u16, data[payload_off..][0..2], .little);
             }
         } else if (attr_type == @backingInt(nl.WGPEER_A.ALLOWEDIPS)) {
-            parseFirstAllowedIp(data, payload_off, offset + nla.len, &peer);
+            parseAllowedIps(data, payload_off, offset + nla.len, &peer);
         }
 
         const aligned_len = (nla.len + 3) & ~@as(u16, 3);
@@ -356,36 +390,67 @@ fn parseSinglePeer(data: []const u8, start: usize, end: usize) PeerInfo {
     return peer;
 }
 
-fn parseFirstAllowedIp(data: []const u8, start: usize, end: usize, peer: *PeerInfo) void {
-    const offset = start;
-    if (offset + @sizeOf(nl.nlattr) > end or offset + @sizeOf(nl.nlattr) > data.len) return;
+fn parseAllowedIps(data: []const u8, start: usize, end: usize, peer: *PeerInfo) void {
+    var offset = start;
+    while (offset + @sizeOf(nl.nlattr) <= end and offset + @sizeOf(nl.nlattr) <= data.len) {
+        const nla: *const nl.nlattr = @ptrCast(@alignCast(data[offset..][0..@sizeOf(nl.nlattr)]));
+        if (nla.len < @sizeOf(nl.nlattr)) break;
 
-    const nla: *const nl.nlattr = @ptrCast(@alignCast(data[offset..][0..@sizeOf(nl.nlattr)]));
-    if (nla.len < @sizeOf(nl.nlattr)) return;
+        const aip_start = offset + @sizeOf(nl.nlattr);
+        const aip_end = @min(offset + nla.len, end);
+        var aip_off = aip_start;
 
-    const aip_start = offset + @sizeOf(nl.nlattr);
-    const aip_end = offset + nla.len;
-    var aip_off = aip_start;
+        var family: u16 = 0;
+        var ip4: ?[4]u8 = null;
+        var ip6: ?[16]u8 = null;
+        var cidr: u8 = 0;
 
-    while (aip_off + @sizeOf(nl.nlattr) <= aip_end and aip_off + @sizeOf(nl.nlattr) <= data.len) {
-        const a: *const nl.nlattr = @ptrCast(@alignCast(data[aip_off..][0..@sizeOf(nl.nlattr)]));
-        if (a.len < @sizeOf(nl.nlattr)) break;
+        while (aip_off + @sizeOf(nl.nlattr) <= aip_end and aip_off + @sizeOf(nl.nlattr) <= data.len) {
+            const a: *const nl.nlattr = @ptrCast(@alignCast(data[aip_off..][0..@sizeOf(nl.nlattr)]));
+            if (a.len < @sizeOf(nl.nlattr)) break;
 
-        const a_type = a.type & 0x3FFF;
-        const a_payload = aip_off + @sizeOf(nl.nlattr);
+            const a_type = a.type & 0x3FFF;
+            const a_payload = aip_off + @sizeOf(nl.nlattr);
+            const a_payload_len = a.len - @sizeOf(nl.nlattr);
 
-        if (a_type == @backingInt(nl.WGALLOWEDIP_A.IPADDR)) {
-            if (a.len >= @sizeOf(nl.nlattr) + 4 and a_payload + 4 <= data.len) {
-                @memcpy(&peer.allowed_ip, data[a_payload..][0..4]);
+            if (a_type == @backingInt(nl.WGALLOWEDIP_A.FAMILY)) {
+                if (a_payload_len >= 2 and a_payload + 2 <= data.len) {
+                    family = std.mem.readInt(u16, data[a_payload..][0..2], .little);
+                }
+            } else if (a_type == @backingInt(nl.WGALLOWEDIP_A.IPADDR)) {
+                if (a_payload_len == 4 and a_payload + 4 <= data.len) {
+                    ip4 = data[a_payload..][0..4].*;
+                } else if (a_payload_len == 16 and a_payload + 16 <= data.len) {
+                    ip6 = data[a_payload..][0..16].*;
+                }
+            } else if (a_type == @backingInt(nl.WGALLOWEDIP_A.CIDR_MASK)) {
+                if (a_payload_len >= 1 and a_payload < data.len) {
+                    cidr = data[a_payload];
+                }
             }
-        } else if (a_type == @backingInt(nl.WGALLOWEDIP_A.CIDR_MASK)) {
-            if (a_payload < data.len) {
-                peer.allowed_cidr = data[a_payload];
+
+            const aligned_len = (a.len + 3) & ~@as(u16, 3);
+            aip_off += aligned_len;
+        }
+
+        if (family == linux.AF.INET or (family == 0 and ip4 != null)) {
+            if (ip4) |v4| {
+                if (peer.allowed_cidr == 0 and std.mem.allEqual(u8, &peer.allowed_ip, 0)) {
+                    peer.allowed_ip = v4;
+                    peer.allowed_cidr = cidr;
+                }
+            }
+        } else if (family == linux.AF.INET6 or (family == 0 and ip6 != null)) {
+            if (ip6) |v6| {
+                if (peer.allowed_cidr6 == 0 and std.mem.allEqual(u8, &peer.allowed_ip6, 0)) {
+                    peer.allowed_ip6 = v6;
+                    peer.allowed_cidr6 = cidr;
+                }
             }
         }
 
-        const aligned_len = (a.len + 3) & ~@as(u16, 3);
-        aip_off += aligned_len;
+        const aligned_len = (nla.len + 3) & ~@as(u16, 3);
+        offset += aligned_len;
     }
 }
 
@@ -424,4 +489,118 @@ fn parseFamilyId(data: []const u8) !u16 {
     }
 
     return error.FamilyNotFound;
+}
+
+// ─── Tests ───
+
+test "P0-3 putAllowedIp serializes IPv4 /32 and IPv6 /128 netlink attributes accurately" {
+    const NLA_F_NESTED: u16 = 1 << 15;
+    const ip4 = [4]u8{ 10, 99, 12, 34 };
+    const ip6 = [16]u8{ 0xfd, 0x99, 0x6d, 0x67, 0x00, 0x00, 0x00, 0x00, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89 };
+
+    var b = nl.MessageBuilder.init(0x20, linux.NLM_F_REQUEST, 7);
+    const aips_off = b.beginNested(@backingInt(nl.WGPEER_A.ALLOWEDIPS));
+    putAllowedIp(&b, 0, AllowedIp.ipv4(ip4, 32));
+    putAllowedIp(&b, 1, AllowedIp.ipv6(ip6, 128));
+    b.endNested(aips_off);
+
+    const msg = b.finish();
+    var off: usize = @sizeOf(linux.nlmsghdr);
+
+    // Outer WGPEER_A_ALLOWEDIPS container
+    const outer: *const nl.nlattr = @ptrCast(@alignCast(msg[off..][0..@sizeOf(nl.nlattr)]));
+    try std.testing.expectEqual(@backingInt(nl.WGPEER_A.ALLOWEDIPS) | NLA_F_NESTED, outer.type);
+    // 4B outer header + 28B IPv4 entry + 40B IPv6 entry = 72B
+    try std.testing.expectEqual(@as(u16, 4 + 28 + 40), outer.len);
+    off += @sizeOf(nl.nlattr);
+
+    // Entry 0: IPv4 /32 (4B hdr + 8B FAMILY + 8B IPADDR + 8B CIDR_MASK = 28B)
+    const e0: *const nl.nlattr = @ptrCast(@alignCast(msg[off..][0..@sizeOf(nl.nlattr)]));
+    try std.testing.expectEqual(@as(u16, 0) | NLA_F_NESTED, e0.type);
+    try std.testing.expectEqual(@as(u16, 28), e0.len);
+    off += @sizeOf(nl.nlattr);
+
+    // FAMILY = AF_INET (2)
+    const f4: *const nl.nlattr = @ptrCast(@alignCast(msg[off..][0..@sizeOf(nl.nlattr)]));
+    try std.testing.expectEqual(@backingInt(nl.WGALLOWEDIP_A.FAMILY), f4.type);
+    try std.testing.expectEqual(@as(u16, 6), f4.len);
+    try std.testing.expectEqual(@as(u16, linux.AF.INET), std.mem.readInt(u16, msg[off + 4 ..][0..2], .little));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0 }, msg[off + 6 ..][0..2]); // alignment padding zeroed
+    off += 8;
+
+    // IPADDR = 4 bytes
+    const a4: *const nl.nlattr = @ptrCast(@alignCast(msg[off..][0..@sizeOf(nl.nlattr)]));
+    try std.testing.expectEqual(@backingInt(nl.WGALLOWEDIP_A.IPADDR), a4.type);
+    try std.testing.expectEqual(@as(u16, 8), a4.len);
+    try std.testing.expectEqualSlices(u8, &ip4, msg[off + 4 ..][0..4]);
+    off += 8;
+
+    // CIDR_MASK = 32 (1 byte + 3 bytes padding)
+    const c4: *const nl.nlattr = @ptrCast(@alignCast(msg[off..][0..@sizeOf(nl.nlattr)]));
+    try std.testing.expectEqual(@backingInt(nl.WGALLOWEDIP_A.CIDR_MASK), c4.type);
+    try std.testing.expectEqual(@as(u16, 5), c4.len);
+    try std.testing.expectEqual(@as(u8, 32), msg[off + 4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, msg[off + 5 ..][0..3]);
+    off += 8;
+
+    // Entry 1: IPv6 /128 (4B hdr + 8B FAMILY + 20B IPADDR + 8B CIDR_MASK = 40B)
+    const e1: *const nl.nlattr = @ptrCast(@alignCast(msg[off..][0..@sizeOf(nl.nlattr)]));
+    try std.testing.expectEqual(@as(u16, 1) | NLA_F_NESTED, e1.type);
+    try std.testing.expectEqual(@as(u16, 40), e1.len);
+    off += @sizeOf(nl.nlattr);
+
+    // FAMILY = AF_INET6 (10)
+    const f6: *const nl.nlattr = @ptrCast(@alignCast(msg[off..][0..@sizeOf(nl.nlattr)]));
+    try std.testing.expectEqual(@backingInt(nl.WGALLOWEDIP_A.FAMILY), f6.type);
+    try std.testing.expectEqual(@as(u16, 6), f6.len);
+    try std.testing.expectEqual(@as(u16, linux.AF.INET6), std.mem.readInt(u16, msg[off + 4 ..][0..2], .little));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0 }, msg[off + 6 ..][0..2]);
+    off += 8;
+
+    // IPADDR = 16 bytes
+    const a6: *const nl.nlattr = @ptrCast(@alignCast(msg[off..][0..@sizeOf(nl.nlattr)]));
+    try std.testing.expectEqual(@backingInt(nl.WGALLOWEDIP_A.IPADDR), a6.type);
+    try std.testing.expectEqual(@as(u16, 20), a6.len);
+    try std.testing.expectEqualSlices(u8, &ip6, msg[off + 4 ..][0..16]);
+    off += 20;
+
+    // CIDR_MASK = 128 (1 byte + 3 bytes padding)
+    const c6: *const nl.nlattr = @ptrCast(@alignCast(msg[off..][0..@sizeOf(nl.nlattr)]));
+    try std.testing.expectEqual(@backingInt(nl.WGALLOWEDIP_A.CIDR_MASK), c6.type);
+    try std.testing.expectEqual(@as(u16, 5), c6.len);
+    try std.testing.expectEqual(@as(u8, 128), msg[off + 4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, msg[off + 5 ..][0..3]);
+    off += 8;
+
+    try std.testing.expectEqual(msg.len, off);
+}
+
+test "P0-3 buildAddPeerMessage encodes IPv4 and IPv6 AllowedIps and round-trips through parseDeviceResponse" {
+    const pubkey: [32]u8 = @splat(0x5A);
+    const ip4 = [4]u8{ 10, 99, 42, 7 };
+    const ip6 = [16]u8{ 0xfd, 0x99, 0x6d, 0x67, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+
+    var b = buildAddPeerMessage(0x20, "mg0", .{
+        .public_key = pubkey,
+        .endpoint_addr = .{ 203, 0, 113, 9 },
+        .endpoint_port = 51830,
+        .allowed_ips = &.{
+            AllowedIp.ipv4(ip4, 32),
+            AllowedIp.ipv6(ip6, 128),
+        },
+        .persistent_keepalive = 25,
+    }, 1);
+    const msg = b.finish();
+
+    const parsed = try parseDeviceResponse(msg);
+    try std.testing.expectEqual(@as(usize, 1), parsed.peer_count);
+    const peer = parsed.peers[0];
+    try std.testing.expectEqualSlices(u8, &pubkey, &peer.public_key);
+    try std.testing.expectEqualSlices(u8, &.{ 203, 0, 113, 9 }, &peer.endpoint_addr);
+    try std.testing.expectEqual(@as(u16, 51830), peer.endpoint_port);
+    try std.testing.expectEqual(@as(u16, 25), peer.keepalive);
+    try std.testing.expectEqualSlices(u8, &ip4, &peer.allowed_ip);
+    try std.testing.expectEqual(@as(u8, 32), peer.allowed_cidr);
+    try std.testing.expectEqualSlices(u8, &ip6, &peer.allowed_ip6);
+    try std.testing.expectEqual(@as(u8, 128), peer.allowed_cidr6);
 }

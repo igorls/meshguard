@@ -18,10 +18,20 @@ const Binding = @import("../identity/binding.zig");
 const RelayCore = @import("../relay/core.zig");
 const AppStatus = @import("../protocol/app_status.zig");
 const Udp = @import("../net/udp.zig");
+const is_linux = builtin.target.os.tag == .linux;
+const is_windows = builtin.target.os.tag == .windows;
+const BatchUdp = if (is_linux) @import("../net/batch_udp.zig") else struct {};
 const Holepuncher = @import("../nat/holepunch.zig").Holepuncher;
 const Relay = @import("../nat/relay.zig");
 const atomic64 = @import("../atomic64.zig");
 const log = std.log.scoped(.swim);
+
+/// Periodic SWIM timer/expiry sweeps run at most once per 50 ms so high-rate
+/// relay wakeups do not re-run timeouts/expiry/seed scans on every packet.
+const TIMER_SWEEP_INTERVAL_NS: i128 = 50 * std.time.ns_per_ms;
+/// Upper bound on datagrams drained in a single tickWithTimeout call so floods
+/// cannot starve control commands or periodic expiry/reloads.
+const MAX_DRAIN_PER_TICK: usize = 512;
 
 // Max amount a single (possibly forged, unauthenticated) gossip entry may advance
 // our Lamport clock. Prevents a maxInt(u64) entry from rocketing the clock to the
@@ -66,9 +76,7 @@ const INCARNATION_SKEW_NS: u64 = 300 * std.time.ns_per_s; // 5 minutes
 // the first ping after it.
 const INCARNATION_BUMP_COOLDOWN_NS: i128 = 60 * std.time.ns_per_s;
 
-// Org-scoped revocations and vouches kept in memory. The tables used to hold
-// 64 entries and silently skipped the 65th valid revocation.
-const MAX_REVOCATIONS: usize = 1024;
+// Org-scoped vouches kept in memory. Revocations and trust lists grow dynamically.
 const MAX_VOUCHES: usize = 1024;
 // A full table is an operator-visible error. The test runner fails any test
 // that logs an error, so tests exercising the full-table paths log a warning.
@@ -222,6 +230,10 @@ pub const SwimProtocol = struct {
 
     // Ping rate limiting
     last_ping_sent_ns: i128 = 0,
+    /// Last periodic SWIM timer sweep timestamp (throttled to TIMER_SWEEP_INTERVAL_NS).
+    last_timer_sweep_ns: i128 = 0,
+    /// Active Linux recvmmsg/sendmmsg batch context during `drainSocketBatch`.
+    active_batch_io: if (is_linux) ?*BatchUdp.RelayBatchIo else void = if (is_linux) null else {},
 
     // Handshake-retransmit rate limiting (re-initiate stalled/rejoining peers)
     last_handshake_retransmit_ns: i128 = 0,
@@ -253,9 +265,8 @@ pub const SwimProtocol = struct {
     org_control_queue: [MAX_ORG_CONTROL_QUEUE]OrgControlSlot = std.mem.zeroes([MAX_ORG_CONTROL_QUEUE]OrgControlSlot),
     org_control_count: usize = 0,
 
-    // Verified/signed revocations retained for periodic re-broadcast.
-    org_revokes: [MAX_REVOCATIONS]messages.OrgCertRevoke = std.mem.zeroes([MAX_REVOCATIONS]messages.OrgCertRevoke),
-    org_revoke_count: usize = 0,
+    // Verified/signed revocations retained dynamically for periodic re-broadcast.
+    org_revokes: std.ArrayList(messages.OrgCertRevoke) = .empty,
     last_org_revoke_readvertise_ns: i128 = 0,
     // Where the next re-advertisement round starts in `org_revokes`.
     org_revoke_readvertise_cursor: usize = 0,
@@ -274,14 +285,12 @@ pub const SwimProtocol = struct {
     last_punch_check_ns: i128 = 0,
     last_gossip_ns: i128 = 0,
 
-    // Trust: authorized peer pubkeys (Ed25519)
-    authorized_keys: [64][32]u8 = std.mem.zeroes([64][32]u8),
-    authorized_count: usize = 0,
+    // Trust: authorized peer pubkeys (Ed25519), dynamically sized (no 64-key cap)
+    authorized_keys: std.ArrayList([32]u8) = .empty,
     enforce_trust: bool = false,
 
-    // Org trust: trusted org pubkeys
-    trusted_orgs: [16][32]u8 = std.mem.zeroes([16][32]u8),
-    trusted_org_count: usize = 0,
+    // Org trust: trusted org pubkeys, dynamically sized (no 16-org cap)
+    trusted_orgs: std.ArrayList([32]u8) = .empty,
 
     // Org alias registry: org_pubkey → alias (in-memory, populated via gossip)
     alias_org_pubkeys: [16][32]u8 = std.mem.zeroes([16][32]u8),
@@ -289,11 +298,11 @@ pub const SwimProtocol = struct {
     alias_lamports: [16]u64 = std.mem.zeroes([16]u64),
     alias_count: usize = 0,
 
-    // Org-scoped revoked node pubkeys (propagated via gossip)
-    revoked_nodes: [MAX_REVOCATIONS]OrgRevokedNode = std.mem.zeroes([MAX_REVOCATIONS]OrgRevokedNode),
-    revoked_count: usize = 0,
-    // A revocation the table could not take, while it is applied to current
-    // members (see applyOrgRevoke); consulted by orgRevokesNode.
+    // Org-scoped revoked node pubkeys (propagated via gossip or loaded from disk),
+    // dynamically sized so revocations are never silently dropped.
+    revoked_nodes: std.ArrayList(OrgRevokedNode) = .empty,
+    // A revocation that could not be stored on allocation failure while it is
+    // applied to current members (see applyOrgRevoke); consulted by orgRevokesNode.
     applying_revoke: ?OrgRevokedNode = null,
 
     // Vouched external nodes: org admin vouches for standalone nodes (propagated via gossip)
@@ -375,6 +384,15 @@ pub const SwimProtocol = struct {
         };
     }
 
+    /// Release dynamically allocated trust and revocation lists.
+    pub fn deinit(self: *SwimProtocol) void {
+        const allocator = self.membership.allocator;
+        self.authorized_keys.deinit(allocator);
+        self.trusted_orgs.deinit(allocator);
+        self.org_revokes.deinit(allocator);
+        self.revoked_nodes.deinit(allocator);
+    }
+
     /// Set the STUN-discovered public endpoint and NAT type.
     pub fn setPublicEndpoint(self: *SwimProtocol, endpoint: ?messages.Endpoint, nat_type: messages.NatType) void {
         self.our_public_endpoint = endpoint;
@@ -384,10 +402,12 @@ pub const SwimProtocol = struct {
 
     /// Add an authorized peer pubkey. Call before run().
     pub fn addAuthorizedKey(self: *SwimProtocol, pubkey: [32]u8) void {
-        if (self.authorized_count < self.authorized_keys.len) {
-            self.authorized_keys[self.authorized_count] = pubkey;
-            self.authorized_count += 1;
+        for (self.authorized_keys.items) |existing| {
+            if (std.mem.eql(u8, &existing, &pubkey)) return;
         }
+        self.authorized_keys.append(self.membership.allocator, pubkey) catch |err| {
+            tableFullLog("failed to store authorized key: {s}", .{@errorName(err)});
+        };
     }
 
     /// Enable trust enforcement (only authorized peers can join).
@@ -396,7 +416,7 @@ pub const SwimProtocol = struct {
     }
 
     fn orgRevokesNode(self: *const SwimProtocol, org_pubkey: [32]u8, node_pubkey: [32]u8) bool {
-        for (self.revoked_nodes[0..self.revoked_count]) |revoked| {
+        for (self.revoked_nodes.items) |revoked| {
             if (std.mem.eql(u8, &revoked.org_pubkey, &org_pubkey) and
                 std.mem.eql(u8, &revoked.node_pubkey, &node_pubkey))
             {
@@ -430,8 +450,7 @@ pub const SwimProtocol = struct {
         return true;
     }
 
-    fn recordedCertAuthorizesPeer(self: *const SwimProtocol, pubkey: [32]u8) bool {
-        const peer = self.membership.peers.get(pubkey) orelse return false;
+    fn peerCertAuthorizesLocked(self: *const SwimProtocol, pubkey: [32]u8, peer: Membership.Peer) bool {
         const org_pubkey = peer.org_pubkey orelse return false;
         const expires_at = peer.cert_expires_at orelse return false;
         if (!self.isOrgAuthorizedPeer(org_pubkey)) return false;
@@ -441,6 +460,62 @@ pub const SwimProtocol = struct {
             if (self.orgRevokesNode(org_pubkey, issuer)) return false;
         }
         return true;
+    }
+
+    fn recordedCertAuthorizesPeer(self: *const SwimProtocol, pubkey: [32]u8) bool {
+        const peer = self.membership.peers.get(pubkey) orelse return false;
+        return self.peerCertAuthorizesLocked(pubkey, peer);
+    }
+
+    fn isAuthorizedMemberLocked(self: *const SwimProtocol, pubkey: [32]u8, peer: Membership.Peer) bool {
+        if (!self.enforce_trust) return true;
+        if (std.mem.eql(u8, &pubkey, &self.our_pubkey)) return true;
+        for (self.authorized_keys.items) |key| {
+            if (std.mem.eql(u8, &key, &pubkey)) return true;
+        }
+        if (self.peerCertAuthorizesLocked(pubkey, peer)) return true;
+        for (0..self.vouched_count) |i| {
+            if (std.mem.eql(u8, &self.vouched_node_keys[i], &pubkey)) {
+                if (self.isOrgAuthorizedPeer(self.vouched_org_keys[i]) and
+                    !self.orgRevokesNode(self.vouched_org_keys[i], pubkey))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Evicts every currently alive or suspected peer that is no longer
+    /// authorized under the current trust lists and revocations, marking it
+    /// dead and firing `onPeerDead` outside `membership.lock` so tunnel
+    /// callbacks cannot deadlock.
+    fn evictUnauthorizedPeers(self: *SwimProtocol) void {
+        if (!self.enforce_trust) return;
+        var batch: [256][32]u8 = undefined;
+        while (true) {
+            var n: usize = 0;
+            {
+                self.membership.lock.lockSharedUncancelable(zio());
+                defer self.membership.lock.unlockShared(zio());
+                var iter = self.membership.peers.iterator();
+                while (iter.next()) |member| {
+                    const peer = member.value_ptr.*;
+                    if (peer.state != .alive and peer.state != .suspected) continue;
+                    if (self.isAuthorizedMemberLocked(member.key_ptr.*, peer)) continue;
+                    batch[n] = member.key_ptr.*;
+                    n += 1;
+                    if (n == batch.len) break;
+                }
+            }
+            for (batch[0..n]) |key| {
+                self.membership.markDead(key);
+                if (self.handler) |h| {
+                    h.onPeerDead(h.ctx, key);
+                }
+            }
+            if (n < batch.len) break;
+        }
     }
 
     fn revokedOrgGrantAffectsPeer(rev: messages.OrgCertRevoke, pubkey: [32]u8, peer: Membership.Peer) bool {
@@ -512,7 +587,7 @@ pub const SwimProtocol = struct {
         // The all-zero "hello" sender is answered minimally by handleMessage
         // before any trust check and is authorized for nothing else.
         // Check authorized set (individual keys)
-        for (self.authorized_keys[0..self.authorized_count]) |key| {
+        for (self.authorized_keys.items) |key| {
             if (std.mem.eql(u8, &key, &pubkey)) return true;
         }
         // Check previously admitted org certificate
@@ -537,7 +612,12 @@ pub const SwimProtocol = struct {
 
     /// Admission callback for the relay core.
     pub fn relayAdmission(self: *SwimProtocol) RelayCore.Admission {
-        return .{ .ctx = self, .admits = admitsForRelay, .trustsOrg = trustsOrgForRelay };
+        return .{
+            .ctx = self,
+            .admits = admitsForRelay,
+            .trustsOrg = trustsOrgForRelay,
+            .orgRevokes = orgRevokesForRelay,
+        };
     }
 
     fn admitsForRelay(ctx: *anyopaque, identity: [32]u8) bool {
@@ -552,16 +632,51 @@ pub const SwimProtocol = struct {
         return self.isOrgAuthorizedPeer(org_pubkey);
     }
 
-    /// Answers a Noise initiation for a relay client the WireGuard device does
-    /// not know. Returns true when it was answered.
-    pub fn answerRelayInitiation(self: *SwimProtocol, packet: []const u8, src: messages.Endpoint) bool {
-        const core = self.relay_core orelse return false;
-        const response = core.handleInitiation(packet, src, nowNs()) orelse return false;
-        _ = self.socket.sendToEndpoint(std.mem.asBytes(&response), src) catch return false;
+    fn orgRevokesForRelay(ctx: *anyopaque, org_pubkey: [32]u8, node: [32]u8) bool {
+        const self: *SwimProtocol = @ptrCast(@alignCast(ctx));
+        return self.orgRevokesNode(org_pubkey, node);
+    }
+
+    fn sendPacketZeroCopy(self: *SwimProtocol, data: []const u8, ep: messages.Endpoint) void {
+        if (comptime is_linux) {
+            if (self.active_batch_io) |batch| {
+                batch.queueZeroCopy(self.socket.fd, data, ep);
+                return;
+            }
+        }
+        _ = self.socket.sendToEndpoint(data, ep) catch {};
+    }
+
+    fn sendPacketCopy(self: *SwimProtocol, data: []const u8, ep: messages.Endpoint) bool {
+        if (comptime is_linux) {
+            if (self.active_batch_io) |batch| {
+                return batch.queueCopy(self.socket.fd, data, ep);
+            }
+        }
+        _ = self.socket.sendToEndpoint(data, ep) catch return false;
         return true;
     }
 
-    fn claimForRelay(self: *SwimProtocol, sender: [32]u8, binding: ?messages.WgBinding, cert: ?*const [messages.ORG_CERT_WIRE_SIZE]u8) void {
+    /// Answers a Noise initiation for a relay client the WireGuard device does
+    /// not know. Returns true when it was answered.
+    pub fn answerRelayInitiation(self: *SwimProtocol, packet: []const u8, src: messages.Endpoint) bool {
+        return self.answerRelayInitiationAt(packet, src, nowNs());
+    }
+
+    fn answerRelayInitiationAt(self: *SwimProtocol, packet: []const u8, src: messages.Endpoint, now_ns: i128) bool {
+        const core = self.relay_core orelse return false;
+        if (comptime is_linux) {
+            if (self.active_batch_io) |batch| {
+                // Flush queued forwards/replies before spending ~150 us on X25519
+                // so a burst of Noise initiations does not delay earlier 0x50 frames.
+                if (batch.tx.count > 0 and packet.len == 148) batch.flush(self.socket.fd);
+            }
+        }
+        const response = core.handleInitiation(packet, src, now_ns) orelse return false;
+        return self.sendPacketCopy(std.mem.asBytes(&response), src);
+    }
+
+    fn claimForRelay(self: *SwimProtocol, sender: [32]u8, binding: ?messages.WgBinding, cert: ?*const [messages.ORG_CERT_WIRE_SIZE]u8, lookup_member: bool, now_ns: i128) void {
         const core = self.relay_core orelse return;
         // A certificate vouches for a key only when its organization is trusted
         // here and it is neither revoked nor expired; the core checks its
@@ -570,8 +685,8 @@ pub const SwimProtocol = struct {
             (if (self.certAuthorizesPeer(sender, c.*)) c else null)
         else
             null;
-        const known_wg = if (self.membership.peers.get(sender)) |p| p.wg_pubkey else null;
-        _ = core.claim(.{ .identity = sender, .wg_binding = binding, .org_cert = trusted_cert, .known_wg = known_wg }, nowNs());
+        const known_wg = if (!lookup_member or self.opaque_relay) null else if (self.membership.peers.get(sender)) |p| p.wg_pubkey else null;
+        _ = core.claim(.{ .identity = sender, .wg_binding = binding, .org_cert = trusted_cert, .known_wg = known_wg }, now_ns);
     }
 
     pub fn isKnownRelayParticipant(self: *const SwimProtocol, pubkey: [32]u8) bool {
@@ -585,7 +700,7 @@ pub const SwimProtocol = struct {
 
     /// Check if a peer is authorized via org cert (checking peer's org cert against trusted orgs).
     pub fn isOrgAuthorizedPeer(self: *const SwimProtocol, org_pubkey: [32]u8) bool {
-        for (self.trusted_orgs[0..self.trusted_org_count]) |trusted| {
+        for (self.trusted_orgs.items) |trusted| {
             if (std.mem.eql(u8, &trusted, &org_pubkey)) return true;
         }
         return false;
@@ -593,10 +708,12 @@ pub const SwimProtocol = struct {
 
     /// Add a trusted org pubkey.
     pub fn addTrustedOrg(self: *SwimProtocol, org_pubkey: [32]u8) void {
-        if (self.trusted_org_count < self.trusted_orgs.len) {
-            self.trusted_orgs[self.trusted_org_count] = org_pubkey;
-            self.trusted_org_count += 1;
+        for (self.trusted_orgs.items) |existing| {
+            if (std.mem.eql(u8, &existing, &org_pubkey)) return;
         }
+        self.trusted_orgs.append(self.membership.allocator, org_pubkey) catch |err| {
+            tableFullLog("failed to store trusted org: {s}", .{@errorName(err)});
+        };
     }
 
     /// Set this node's org certificate.
@@ -609,22 +726,66 @@ pub const SwimProtocol = struct {
     /// Replaces the authorized keys and trusted organizations, as on a trust
     /// reload. Revocations, vouches and our own certificate are kept, and
     /// enforcement stays as configured, so emptied lists never open a node
-    /// that enforced trust. Relay clients are re-checked on their next frame.
+    /// that enforced trust. Relay clients are re-checked on their next frame,
+    /// and any currently alive or suspected members that are no longer
+    /// authorized are immediately evicted (calling `onPeerDead` outside
+    /// `membership.lock`).
     pub fn replaceTrust(self: *SwimProtocol, authorized: []const [32]u8, orgs: []const [32]u8) void {
-        self.authorized_count = 0;
+        self.authorized_keys.clearRetainingCapacity();
         for (authorized) |key| self.addAuthorizedKey(key);
-        self.trusted_org_count = 0;
+        self.trusted_orgs.clearRetainingCapacity();
         for (orgs) |org| self.addTrustedOrg(org);
         if (self.relay_core) |core| core.bumpTrustEpoch();
+        self.evictUnauthorizedPeers();
+    }
+
+    /// Replaces the retained org revocations from an authoritative source (such
+    /// as `revoked/*.revoke` on trust reload), verifies each Ed25519 signature
+    /// against its issuing org key, bumps the relay trust epoch, and evicts any
+    /// live or suspected peers whose org cert, delegated issuer, or vouch is now
+    /// revoked.
+    pub fn replaceRevocations(self: *SwimProtocol, revokes: []const messages.OrgCertRevoke) void {
+        self.org_revokes.clearRetainingCapacity();
+        self.revoked_nodes.clearRetainingCapacity();
+        self.org_revoke_readvertise_cursor = 0;
+
+        for (revokes) |rev| {
+            const signed = codec.orgRevokeSignedBytes(rev);
+            const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(rev.org_pubkey) catch continue;
+            if (!keys.verify(&signed, rev.signature, pk)) continue;
+
+            self.rememberOrgRevoke(rev);
+            const entry = OrgRevokedNode{
+                .org_pubkey = rev.org_pubkey,
+                .node_pubkey = rev.node_pubkey,
+            };
+            if (!self.rememberRevokedNode(entry)) {
+                self.applying_revoke = entry;
+                self.evictUnauthorizedPeers();
+                self.applying_revoke = null;
+            }
+            if (self.isOrgAuthorizedPeer(rev.org_pubkey)) {
+                self.enqueueOrgRevokeBroadcast(rev, self.config.max_gossip_broadcasts);
+            }
+        }
+
+        if (self.relay_core) |core| core.bumpTrustEpoch();
+        self.evictUnauthorizedPeers();
     }
 
     fn runPendingReload(self: *SwimProtocol) void {
+        if (!self.reload_requested.load(.monotonic)) return;
         if (!self.reload_requested.swap(false, .acq_rel)) return;
         if (self.reload_hook) |hook| hook.run(hook.ctx, self);
     }
 
     pub fn clearOrgCert(self: *SwimProtocol) void {
         self.our_org_cert = null;
+    }
+
+    /// Alias for `clearOrgCert` used when `node.cert` is removed on reload.
+    pub fn clearOurOrgCert(self: *SwimProtocol) void {
+        self.clearOrgCert();
     }
 
     pub fn setOrgCert(self: *SwimProtocol, cert_wire: [messages.ORG_CERT_WIRE_SIZE]u8) void {
@@ -692,24 +853,80 @@ pub const SwimProtocol = struct {
     /// already waited on several descriptors pass 0.
     pub fn tickWithTimeout(self: *SwimProtocol, poll_ms: i32) !void {
         self.tick_count += 1;
-        if (try self.socket.pollRead(poll_ms)) {
-            // Drain all available messages
-            while (true) {
-                var recv_buf: [Relay.MAX_RELAY_DATAGRAM]u8 = undefined;
-                const result = try self.socket.recvFrom(&recv_buf);
-                if (result == null) break;
-                const recv = result.?;
-                self.raw_recv += 1;
-                self.handleMessage(recv.data, recv.endpoint());
+        const socket_valid = if (comptime is_windows)
+            @intFromPtr(self.socket.fd) != Udp.win.INVALID_SOCKET
+        else
+            self.socket.fd >= 0;
+
+        if (socket_valid) {
+            // When poll_ms == 0 the caller already polled (or wants a direct
+            // non-blocking drain); skip redundant pollRead(0) and go straight
+            // to non-blocking recvmmsg / recvFrom.
+            const should_drain = if (poll_ms > 0) try self.socket.pollRead(poll_ms) else true;
+            if (should_drain) {
+                try self.drainSocket();
             }
         }
 
-        // 2. Check pending pings for timeouts
-        self.checkTimeouts();
+        self.runPeriodicTimers(nowNs());
+    }
 
-        // 3. Expire suspected peers
-        if (self.relay_core) |core| core.expire(nowNs(), 256);
+    fn drainSocket(self: *SwimProtocol) !void {
+        if (comptime is_linux) {
+            if (self.relay_core) |core| {
+                if (core.getBatchIo()) |batch| {
+                    self.drainSocketBatch(batch);
+                    return;
+                }
+            }
+        }
+        var drained: usize = 0;
+        var recv_buf: [Relay.MAX_RELAY_DATAGRAM]u8 = undefined;
+        while (drained < MAX_DRAIN_PER_TICK) : (drained += 1) {
+            const result = try self.socket.recvFrom(&recv_buf);
+            if (result == null) break;
+            const recv = result.?;
+            self.raw_recv += 1;
+            self.handleMessageAt(recv.data, recv.endpoint(), nowNs());
+        }
+    }
+
+    fn drainSocketBatch(self: *SwimProtocol, batch: *BatchUdp.RelayBatchIo) void {
+        if (comptime !is_linux) unreachable;
+        var drained: usize = 0;
+        while (drained < MAX_DRAIN_PER_TICK) {
+            const n = batch.rx.recvBatch(self.socket.fd);
+            if (n == 0) break;
+            const batch_now = nowNs();
+            self.active_batch_io = batch;
+            defer {
+                batch.flush(self.socket.fd);
+                self.active_batch_io = null;
+            }
+            for (0..n) |i| {
+                self.raw_recv += 1;
+                self.handleMessageAt(batch.rx.getPacket(i), batch.rx.getEndpoint(i), batch_now);
+            }
+            drained += n;
+            if (n < BatchUdp.BATCH_SIZE) break;
+        }
+    }
+
+    /// Periodic SWIM timers, expiry, and gossip maintenance. Reload requests
+    /// always execute immediately; the remaining sweeps are throttled to
+    /// TIMER_SWEEP_INTERVAL_NS so high-rate packet wakeups skip redundant work.
+    fn runPeriodicTimers(self: *SwimProtocol, now_ns: i128) void {
         self.runPendingReload();
+        if (self.last_timer_sweep_ns != 0 and now_ns - self.last_timer_sweep_ns < TIMER_SWEEP_INTERVAL_NS) {
+            return;
+        }
+        self.last_timer_sweep_ns = now_ns;
+
+        // 1. Check pending pings for timeouts
+        self.checkTimeoutsAt(now_ns);
+
+        // 2. Expire relay core entries and suspected peers
+        if (self.relay_core) |core| core.expire(now_ns, 256);
         var expired_buf: [256][32]u8 = undefined;
         const expired_n = self.membership.expireSuspected(&expired_buf);
         for (expired_buf[0..expired_n]) |pubkey| {
@@ -728,8 +945,7 @@ pub const SwimProtocol = struct {
             });
         }
 
-        // 4. Pick a random alive peer and send PING (rate-limited)
-        const now_ns = nowNs();
+        // 3. Pick a random alive peer and send PING (rate-limited)
         const interval_ns: i128 = @as(i128, self.config.gossip_interval_ms) * 1_000_000;
         if (now_ns - self.last_ping_sent_ns >= interval_ns) {
             if (self.membership.randomAlivePeer()) |peer| {
@@ -740,7 +956,7 @@ pub const SwimProtocol = struct {
             }
         }
 
-        // 5. Probe at most one unauthenticated candidate endpoint.
+        // 4. Probe at most one unauthenticated candidate endpoint.
         self.retransmitStalledHandshakes(now_ns);
         self.readvertiseSelf(now_ns);
         self.readvertiseOrgRevokes(now_ns);
@@ -748,18 +964,18 @@ pub const SwimProtocol = struct {
 
         self.probeCandidatePeer(now_ns);
 
-        // 6. Hole punch: send probes for active punches
+        // 5. Hole punch: send probes for active punches
         _ = self.holepuncher.sendProbes(&self.socket);
         self.holepuncher.expireTimeouts();
 
-        // 7. Check for unreachable cone NAT peers (every 30s)
+        // 6. Check for unreachable cone NAT peers (every 30s)
         const punch_check_interval: i128 = 30_000_000_000; // 30s
         if (now_ns - self.last_punch_check_ns >= punch_check_interval) {
             self.last_punch_check_ns = now_ns;
             self.checkUnreachablePeers();
         }
 
-        // 8. Periodically re-ping seeds if isolated or to refresh rendezvous
+        // 7. Periodically re-ping seeds if isolated or to refresh rendezvous
         self.reconnectSeeds(now_ns);
     }
 
@@ -805,61 +1021,7 @@ pub const SwimProtocol = struct {
     /// Process timers and gossip without polling the socket.
     /// Use this when an external event loop handles socket I/O.
     pub fn tickTimersOnly(self: *SwimProtocol) void {
-        // 1. Check pending pings for timeouts
-        self.checkTimeouts();
-
-        const now_ns = nowNs();
-
-        // 2. Expire suspected peers
-        if (self.relay_core) |core| core.expire(nowNs(), 256);
-        self.runPendingReload();
-        var expired_buf: [256][32]u8 = undefined;
-        const expired_n = self.membership.expireSuspected(&expired_buf);
-        for (expired_buf[0..expired_n]) |pubkey| {
-            std.debug.print("  peer expired (suspect timeout): {x:0>2}{x:0>2}...\n", .{ pubkey[0], pubkey[1] });
-            if (self.handler) |h| {
-                h.onPeerDead(h.ctx, pubkey);
-            }
-            self.enqueueGossip(.{
-                .subject_pubkey = pubkey,
-                .event = .dead,
-                .lamport = self.membership.lamport,
-                .endpoint = null,
-            });
-        }
-
-        // 3. Pick a random alive peer and send PING (rate-limited)
-        const interval_ns: i128 = @as(i128, self.config.gossip_interval_ms) * 1_000_000;
-        if (now_ns - self.last_ping_sent_ns >= interval_ns) {
-            if (self.membership.randomAlivePeer()) |peer| {
-                if (peer.gossip_endpoint) |ep| {
-                    self.sendPing(ep, peer.pubkey);
-                    self.last_ping_sent_ns = now_ns;
-                }
-            }
-        }
-
-        // 4. Probe at most one unauthenticated candidate endpoint.
-        self.retransmitStalledHandshakes(now_ns);
-        self.readvertiseSelf(now_ns);
-        self.readvertiseOrgRevokes(now_ns);
-        self.broadcastOrgControlQueue();
-
-        self.probeCandidatePeer(now_ns);
-
-        // 5. Hole punch: send probes for active punches
-        _ = self.holepuncher.sendProbes(&self.socket);
-        self.holepuncher.expireTimeouts();
-
-        // 6. Check for unreachable cone NAT peers (every 30s)
-        const punch_check_interval: i128 = 30_000_000_000;
-        if (now_ns - self.last_punch_check_ns >= punch_check_interval) {
-            self.last_punch_check_ns = now_ns;
-            self.checkUnreachablePeers();
-        }
-
-        // 7. Periodically re-ping seeds if isolated or to refresh rendezvous
-        self.reconnectSeeds(now_ns);
+        self.runPeriodicTimers(nowNs());
     }
 
     /// Receive-only tick for suspended/background mode.
@@ -914,6 +1076,10 @@ pub const SwimProtocol = struct {
     }
 
     fn handleMessage(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint) void {
+        self.handleMessageAt(data, sender_endpoint, nowNs());
+    }
+
+    fn handleMessageAt(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         // Check for holepunch probes (raw UDP with MGHP magic, not SWIM-encoded)
         if (Holepuncher.decodeProbe(data)) |probe| {
             self.handleHolepunchProbe(probe, sender_endpoint);
@@ -921,7 +1087,7 @@ pub const SwimProtocol = struct {
         }
 
         if (data.len > 0 and data[0] == @backingInt(messages.MessageType.relay_data)) {
-            self.handleRelayData(data, sender_endpoint);
+            self.handleRelayData(data, sender_endpoint, now_ns);
             return;
         }
 
@@ -935,7 +1101,7 @@ pub const SwimProtocol = struct {
         // Check for app messages (type 0x50) — relay or deliver locally
         // Wire: [0x50][32B dest][32B sender][12B nonce][N ciphertext][16B tag]
         if (data.len > 0 and data[0] == 0x50) {
-            self.handleAppMessage(data, sender_endpoint);
+            self.handleAppMessage(data, sender_endpoint, now_ns);
             return;
         }
 
@@ -943,7 +1109,7 @@ pub const SwimProtocol = struct {
         // These are handled by the tunnel FFI layer via onWgPacket callback.
         if (data.len >= 4) {
             const msg_type = std.mem.readInt(u32, data[0..4], .little);
-            if (msg_type == 1 and self.answerRelayInitiation(data, sender_endpoint)) return;
+            if (msg_type == 1 and self.answerRelayInitiationAt(data, sender_endpoint, now_ns)) return;
             if (msg_type >= 1 and msg_type <= 4) {
                 if (self.handler) |h| {
                     if (h.onWgPacket) |cb| {
@@ -956,7 +1122,7 @@ pub const SwimProtocol = struct {
 
         const decoded = codec.decode(data) catch return;
         self.pkts_recv += 1;
-        self.last_recv_ns.store(@intCast(nowNs()), .release);
+        self.last_recv_ns.store(@intCast(now_ns), .release);
 
         // Trust enforcement: check sender's pubkey against authorized set
         const sender_pubkey: [32]u8 = switch (decoded) {
@@ -974,7 +1140,7 @@ pub const SwimProtocol = struct {
         // membership, probing or rendezvous.
         if (std.mem.eql(u8, &sender_pubkey, &@as([32]u8, @splat(0)))) {
             switch (decoded) {
-                .ping => |p| self.sendMinimalAck(p.seq, sender_endpoint),
+                .ping => |p| self.sendMinimalAckAt(p.seq, sender_endpoint, now_ns),
                 else => {},
             }
             return;
@@ -991,16 +1157,16 @@ pub const SwimProtocol = struct {
         if (!org_control_message and !self.isAuthorizedPeer(sender_pubkey, presented_cert)) return;
 
         if (self.opaque_relay and !self.isMeshEndpoint(sender_endpoint)) switch (decoded) {
-            .ping => |p| return self.answerClientPing(&p, sender_endpoint),
-            .ack => |a| return self.claimForRelay(a.sender_pubkey, a.wg_binding, if (a.has_org_cert) &a.org_cert else null),
+            .ping => |p| return self.answerClientPing(&p, sender_endpoint, now_ns),
+            .ack => |a| return self.claimForRelay(a.sender_pubkey, a.wg_binding, if (a.has_org_cert) &a.org_cert else null, false, now_ns),
             // No probing or rendezvous on behalf of clients: that would reveal other clients.
             .ping_req, .holepunch_request, .holepunch_response => return,
             .org_alias_announce, .org_cert_revoke, .org_trust_vouch => {},
         };
 
         switch (decoded) {
-            .ping => |p| self.handlePing(&p, sender_endpoint),
-            .ack => |a| self.handleAck(&a, sender_endpoint),
+            .ping => |p| self.handlePing(&p, sender_endpoint, now_ns),
+            .ack => |a| self.handleAck(&a, sender_endpoint, now_ns),
             .ping_req => |r| self.handlePingReq(r, sender_endpoint),
             .holepunch_request => |req| self.handleHolepunchRequest(req, sender_endpoint),
             .holepunch_response => |resp| self.handleHolepunchResponse(resp),
@@ -1010,16 +1176,16 @@ pub const SwimProtocol = struct {
         }
     }
 
-    fn handleRelayData(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint) void {
+    fn handleRelayData(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         const frame = Relay.decodeRelayData(data) catch return;
         if (!std.mem.eql(u8, &frame.target_pubkey, &self.our_pubkey)) {
-            if (self.forwardingEndpoint(frame.sender_pubkey, frame.target_pubkey, data.len, sender_endpoint, null)) |ep| {
-                self.forwardSend(data, ep);
+            if (self.forwardingEndpoint(frame.sender_pubkey, frame.target_pubkey, data.len, sender_endpoint, null, now_ns)) |ep| {
+                self.forwardSend(data, ep, now_ns);
             }
             return;
         }
         if (!self.isAllowedRelayParticipant(frame.sender_pubkey)) return;
-        if (!self.relay_limiter.allow(frame.sender_pubkey, nowNs())) return;
+        if (!self.relay_limiter.allow(frame.sender_pubkey, now_ns)) return;
 
         if (self.handler) |h| {
             if (h.onRelayWgPacket) |cb| {
@@ -1033,10 +1199,10 @@ pub const SwimProtocol = struct {
 
     /// Where a frame for someone else should go, or null to drop it. See
     /// `Forwarding`. Frames forwarded by the relay core are budgeted there.
-    fn forwardingEndpoint(self: *SwimProtocol, sender: [32]u8, destination: [32]u8, len: usize, src: messages.Endpoint, why: ?*?RelayCore.DropReason) ?ForwardTarget {
+    fn forwardingEndpoint(self: *SwimProtocol, sender: [32]u8, destination: [32]u8, len: usize, src: messages.Endpoint, why: ?*?RelayCore.DropReason, now_ns: i128) ?ForwardTarget {
         if (self.forwarding == .none) return null;
         if (self.relay_core) |core| {
-            switch (core.route(sender, destination, len, src, nowNs())) {
+            switch (core.route(sender, destination, len, src, now_ns)) {
                 .forward => |ep| return .{ .endpoint = ep, .budgeted = true },
                 .drop => |reason| {
                     if (why) |out| out.* = reason;
@@ -1055,26 +1221,26 @@ pub const SwimProtocol = struct {
         const from = self.membership.peers.get(sender) orelse return null;
         const known = from.gossip_endpoint orelse return null;
         if (!known.eql(src)) return null;
-        if (!self.relay_limiter.allow(sender, nowNs())) return null;
+        if (!self.relay_limiter.allow(sender, now_ns)) return null;
         const to = self.membership.peers.get(destination) orelse return null;
         return .{ .endpoint = to.gossip_endpoint orelse to.public_endpoint orelse return null, .budgeted = false };
     }
 
     const ForwardTarget = struct { endpoint: messages.Endpoint, budgeted: bool };
 
-    fn forwardSend(self: *SwimProtocol, data: []const u8, target: ForwardTarget) void {
+    fn forwardSend(self: *SwimProtocol, data: []const u8, target: ForwardTarget, now_ns: i128) void {
         if (target.budgeted) {
             // The relay core already charged the sender and the global
             // forwarding budget; discovery keeps its own budget.
-            _ = self.socket.sendToEndpoint(data, target.endpoint) catch {};
+            self.sendPacketZeroCopy(data, target.endpoint);
             return;
         }
-        self.gossipSend(data, target.endpoint);
+        _ = self.tryGossipSendAt(data, target.endpoint, now_ns);
     }
 
     /// Handle an incoming 0x50 app message: deliver locally or relay.
     /// Wire: [0x50][32B dest_pubkey][32B sender_pubkey][12B nonce][N ciphertext][16B tag]
-    fn handleAppMessage(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint) void {
+    fn handleAppMessage(self: *SwimProtocol, data: []const u8, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         // Min size: 1 + 32 + 32 + 12 + 0 + 16 = 93 (empty payload)
         if (data.len < 93) return;
 
@@ -1094,11 +1260,11 @@ pub const SwimProtocol = struct {
         // Not for us: forward the sealed frame unchanged if its sender is
         // authentic (no per-message logging in this hot path).
         var why: ?RelayCore.DropReason = null;
-        const target = self.forwardingEndpoint(data[33..65].*, dest_pubkey.*, data.len, sender_endpoint, &why) orelse {
-            if (why) |reason| self.sendDeliveryStatus(reason, data, sender_endpoint);
+        const target = self.forwardingEndpoint(data[33..65].*, dest_pubkey.*, data.len, sender_endpoint, &why, now_ns) orelse {
+            if (why) |reason| self.sendDeliveryStatus(reason, data, sender_endpoint, now_ns);
             return;
         };
-        self.forwardSend(data, target);
+        self.forwardSend(data, target, now_ns);
     }
 
     /// Verify an org control message before acting on it.
@@ -1192,7 +1358,7 @@ pub const SwimProtocol = struct {
         if (self.rememberRevokedNode(entry)) {
             log.warn("node revoked by org (reason={d})", .{rev.reason});
         } else {
-            tableFullLog("revocation table full ({d} entries): org revocation (reason={d}) is enforced against current members only and will not be remembered", .{ self.revoked_nodes.len, rev.reason });
+            tableFullLog("revocation table allocation failed ({d} entries): org revocation (reason={d}) is enforced against current members only and will not be remembered", .{ self.revoked_nodes.items.len, rev.reason });
             self.applying_revoke = entry;
         }
         defer self.applying_revoke = null;
@@ -1200,20 +1366,24 @@ pub const SwimProtocol = struct {
         // If the revoked node, or any leaf cert issued by that node, is
         // currently authorized only by this org's cert/vouch, mark it dead.
         // Other orgs or explicit key trust are independent authorization
-        // boundaries. Affected peers are collected in batches, so the
-        // membership is walked once per batch, not once per peer.
+        // boundaries. Affected peers are collected in batches under shared lock
+        // and evicted after releasing membership.lock so callbacks cannot deadlock.
         var batch: [256][32]u8 = undefined;
         while (true) {
             var n: usize = 0;
-            var iter = self.membership.peers.iterator();
-            while (iter.next()) |member| {
-                const peer = member.value_ptr.*;
-                if (peer.state != .alive and peer.state != .suspected) continue;
-                if (!revokedOrgGrantAffectsPeer(rev, member.key_ptr.*, peer)) continue;
-                if (self.isAuthorizedPeer(member.key_ptr.*, null)) continue;
-                batch[n] = member.key_ptr.*;
-                n += 1;
-                if (n == batch.len) break;
+            {
+                self.membership.lock.lockSharedUncancelable(zio());
+                defer self.membership.lock.unlockShared(zio());
+                var iter = self.membership.peers.iterator();
+                while (iter.next()) |member| {
+                    const peer = member.value_ptr.*;
+                    if (peer.state != .alive and peer.state != .suspected) continue;
+                    if (!revokedOrgGrantAffectsPeer(rev, member.key_ptr.*, peer)) continue;
+                    if (self.isAuthorizedMemberLocked(member.key_ptr.*, peer)) continue;
+                    batch[n] = member.key_ptr.*;
+                    n += 1;
+                    if (n == batch.len) break;
+                }
             }
             for (batch[0..n]) |key| {
                 self.membership.markDead(key);
@@ -1229,27 +1399,26 @@ pub const SwimProtocol = struct {
         }
     }
 
-    /// Records an org-scoped revocation for enforcement. A full table drops
-    /// its oldest entry whose node's recorded certificate from that org has
-    /// expired (such a certificate is refused anyway). Returns false when the
-    /// table is full and nothing could be dropped.
+    /// Records an org-scoped revocation for enforcement. Grows dynamically; on
+    /// allocation failure it tries to reclaim an expired entry before failing.
     fn rememberRevokedNode(self: *SwimProtocol, entry: OrgRevokedNode) bool {
-        if (self.revoked_count >= self.revoked_nodes.len and !self.evictExpiredRevocation()) return false;
-        self.revoked_nodes[self.revoked_count] = entry;
-        self.revoked_count += 1;
+        if (self.orgRevokesNode(entry.org_pubkey, entry.node_pubkey)) return true;
+        self.revoked_nodes.append(self.membership.allocator, entry) catch {
+            if (!self.evictExpiredRevocation()) return false;
+            self.revoked_nodes.append(self.membership.allocator, entry) catch return false;
+        };
         return true;
     }
 
     fn evictExpiredRevocation(self: *SwimProtocol) bool {
         // Entries are appended in arrival order, so the first match is the oldest.
-        for (self.revoked_nodes[0..self.revoked_count], 0..) |revoked, i| {
+        for (self.revoked_nodes.items, 0..) |revoked, i| {
             const peer = self.membership.peers.get(revoked.node_pubkey) orelse continue;
             const org_pubkey = peer.org_pubkey orelse continue;
             if (!std.mem.eql(u8, &org_pubkey, &revoked.org_pubkey)) continue;
             const expires_at = peer.cert_expires_at orelse continue;
             if (expires_at == 0 or self.certExpiryValid(expires_at)) continue;
-            std.mem.copyForwards(OrgRevokedNode, self.revoked_nodes[i .. self.revoked_count - 1], self.revoked_nodes[i + 1 .. self.revoked_count]);
-            self.revoked_count -= 1;
+            _ = self.revoked_nodes.orderedRemove(i);
             return true;
         }
         return false;
@@ -1292,7 +1461,7 @@ pub const SwimProtocol = struct {
         }
     }
 
-    fn handlePing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint) void {
+    fn handlePing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         // Only a member pinging from the endpoint we recorded for it gets the
         // full answer (gossip, certificate, binding: many times the ping's
         // size). Senders we do not know yet and spoofed sources get a minimal
@@ -1302,14 +1471,14 @@ pub const SwimProtocol = struct {
 
         // Register sender FIRST so gossip callbacks see the real network address
         if (!std.mem.eql(u8, &ping.sender_pubkey, &@as([32]u8, @splat(0)))) {
-            self.registerOrUpdatePeerEndpoint(ping.sender_pubkey, sender_endpoint);
+            self.registerOrUpdatePeerEndpointAt(ping.sender_pubkey, sender_endpoint, now_ns);
             if (ping.has_org_cert) {
                 self.recordPeerCertificate(ping.sender_pubkey, ping.org_cert);
             }
             if (ping.wg_binding) |binding| {
                 self.recordWgBinding(ping.sender_pubkey, binding);
             }
-            self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null);
+            self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null, true, now_ns);
             self.removeCandidatePeer(ping.sender_pubkey);
             // Authenticated contact: detect + heal a peer restart.
             self.handleSenderIncarnation(ping.sender_pubkey, ping.incarnation, sender_endpoint);
@@ -1320,7 +1489,7 @@ pub const SwimProtocol = struct {
             self.applyGossip(entry);
         }
 
-        if (!full_answer) return self.sendMinimalAck(ping.seq, sender_endpoint);
+        if (!full_answer) return self.sendMinimalAckAt(ping.seq, sender_endpoint, now_ns);
 
         // Send ACK back
         const gossip = self.collectGossip();
@@ -1340,20 +1509,20 @@ pub const SwimProtocol = struct {
         // std.debug.print here (one stderr syscall per inbound PING) was the
         // CPU sink that, under a NAT retransmit storm, pegged a core and helped
         // melt the LAN. Count instead.
-        if (self.replySend(buf[0..written], sender_endpoint)) self.acks_sent +%= 1;
+        if (self.replySendAt(buf[0..written], sender_endpoint, now_ns)) self.acks_sent +%= 1;
     }
 
-    fn handleAck(self: *SwimProtocol, ack: *const codec.DecodedAck, sender_endpoint: messages.Endpoint) void {
+    fn handleAck(self: *SwimProtocol, ack: *const codec.DecodedAck, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         // Register sender FIRST so gossip callbacks see the real network address
         if (!std.mem.eql(u8, &ack.sender_pubkey, &@as([32]u8, @splat(0)))) {
-            self.registerOrUpdatePeerEndpoint(ack.sender_pubkey, sender_endpoint);
+            self.registerOrUpdatePeerEndpointAt(ack.sender_pubkey, sender_endpoint, now_ns);
             if (ack.has_org_cert) {
                 self.recordPeerCertificate(ack.sender_pubkey, ack.org_cert);
             }
             if (ack.wg_binding) |binding| {
                 self.recordWgBinding(ack.sender_pubkey, binding);
             }
-            self.claimForRelay(ack.sender_pubkey, ack.wg_binding, if (ack.has_org_cert) &ack.org_cert else null);
+            self.claimForRelay(ack.sender_pubkey, ack.wg_binding, if (ack.has_org_cert) &ack.org_cert else null, true, now_ns);
             self.removeCandidatePeer(ack.sender_pubkey);
             // Authenticated contact: detect + heal a peer restart.
             self.handleSenderIncarnation(ack.sender_pubkey, ack.incarnation, sender_endpoint);
@@ -1552,6 +1721,10 @@ pub const SwimProtocol = struct {
     }
 
     pub fn registerOrUpdatePeerEndpoint(self: *SwimProtocol, pubkey: [32]u8, endpoint: messages.Endpoint) void {
+        self.registerOrUpdatePeerEndpointAt(pubkey, endpoint, nowNs());
+    }
+
+    fn registerOrUpdatePeerEndpointAt(self: *SwimProtocol, pubkey: [32]u8, endpoint: messages.Endpoint, now_ns: i128) void {
         // Skip self
         if (std.mem.eql(u8, &pubkey, &self.our_pubkey)) return;
         // Skip zero pubkey (used for initial seed pings)
@@ -1563,6 +1736,11 @@ pub const SwimProtocol = struct {
             // Already known — mark alive
             self.membership.markAlive(pubkey, null);
         } else {
+            // O(1) fast reject when full of alive peers: avoids deriving mesh IPs,
+            // bumping lamport, and acquiring the write lock on every client ping
+            // once MAX_MEMBERS is reached (R-1).
+            if (!self.membership.canAdmitNewPeer()) return;
+
             // New peer — add to membership table
             self.membership.lamport +|= 1;
 
@@ -1582,7 +1760,7 @@ pub const SwimProtocol = struct {
                 .mesh_ip6 = mesh_ip6,
                 .wg_port = 51830,
                 .lamport = self.membership.lamport,
-                .last_seen_ns = nowNs(),
+                .last_seen_ns = now_ns,
                 .suspected_at_ns = null,
                 .last_rtt_ns = null,
                 .handshake_complete = false,
@@ -1653,7 +1831,7 @@ pub const SwimProtocol = struct {
                 if (std.meta.eql(old, endpoint)) return true;
             }
             peer.gossip_endpoint = endpoint;
-            peer.state = .alive;
+            self.membership.setStateLocked(peer, .alive);
             peer.last_seen_ns = nowNs();
             peer.suspected_at_ns = null;
             self.membership.lamport +|= 1;
@@ -1672,17 +1850,24 @@ pub const SwimProtocol = struct {
     /// which is correct for an unreliable gossip protocol. Tunnel DATA does not
     /// use this path, so egress throughput is unaffected.
     fn tryGossipSend(self: *SwimProtocol, data: []const u8, endpoint: messages.Endpoint) bool {
-        const now = nowNs();
+        return self.tryGossipSendAt(data, endpoint, nowNs());
+    }
+
+    fn tryGossipSendAt(self: *SwimProtocol, data: []const u8, endpoint: messages.Endpoint, now: i128) bool {
         if (self.last_token_refill_ns == 0) self.last_token_refill_ns = now;
-        const elapsed_s: f64 = @as(f64, @floatFromInt(now - self.last_token_refill_ns)) / 1_000_000_000.0;
-        self.last_token_refill_ns = now;
-        self.send_tokens = @min(SEND_BURST, self.send_tokens + elapsed_s * SEND_RATE_PPS);
+        const delta = now - self.last_token_refill_ns;
+        if (delta > 0) {
+            const elapsed_u64: u64 = if (delta >= std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(delta);
+            const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed_u64)) * 1e-9;
+            self.last_token_refill_ns = now;
+            self.send_tokens = @min(SEND_BURST, self.send_tokens + elapsed_s * SEND_RATE_PPS);
+        }
         if (self.send_tokens < 1.0) {
             self.sends_dropped_ratelimit +%= 1;
             return false; // over budget: drop to protect the network
         }
         self.send_tokens -= 1.0;
-        _ = self.socket.sendToEndpoint(data, endpoint) catch return false;
+        if (!self.sendPacketCopy(data, endpoint)) return false;
         self.pkts_sent +%= 1;
         return true;
     }
@@ -1693,20 +1878,27 @@ pub const SwimProtocol = struct {
 
     /// Answers to other nodes' pings, under their own token bucket.
     fn replySend(self: *SwimProtocol, data: []const u8, endpoint: messages.Endpoint) bool {
-        const now = nowNs();
+        return self.replySendAt(data, endpoint, nowNs());
+    }
+
+    fn replySendAt(self: *SwimProtocol, data: []const u8, endpoint: messages.Endpoint, now: i128) bool {
         if (self.last_reply_refill_ns == 0) {
             self.last_reply_refill_ns = now;
             self.reply_tokens = @floatFromInt(self.config.reply_burst);
         }
-        const elapsed_s: f64 = @as(f64, @floatFromInt(now - self.last_reply_refill_ns)) / 1_000_000_000.0;
-        self.last_reply_refill_ns = now;
-        self.reply_tokens = @min(@as(f64, @floatFromInt(self.config.reply_burst)), self.reply_tokens + elapsed_s * @as(f64, @floatFromInt(self.config.reply_pps)));
+        const delta = now - self.last_reply_refill_ns;
+        if (delta > 0) {
+            const elapsed_u64: u64 = if (delta >= std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(delta);
+            const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed_u64)) * 1e-9;
+            self.last_reply_refill_ns = now;
+            self.reply_tokens = @min(@as(f64, @floatFromInt(self.config.reply_burst)), self.reply_tokens + elapsed_s * @as(f64, @floatFromInt(self.config.reply_pps)));
+        }
         if (self.reply_tokens < 1.0) {
             self.replies_dropped_ratelimit +%= 1;
             return false;
         }
         self.reply_tokens -= 1.0;
-        _ = self.socket.sendToEndpoint(data, endpoint) catch return false;
+        if (!self.sendPacketCopy(data, endpoint)) return false;
         self.pkts_sent +%= 1;
         return true;
     }
@@ -1741,7 +1933,7 @@ pub const SwimProtocol = struct {
     /// gossip, certificate or binding. For anonymous senders and for senders
     /// we do not know at the endpoint they use, so an unauthenticated ping
     /// cannot be amplified into a full answer.
-    fn sendMinimalAck(self: *SwimProtocol, seq: u64, endpoint: messages.Endpoint) void {
+    fn sendMinimalAckAt(self: *SwimProtocol, seq: u64, endpoint: messages.Endpoint, now_ns: i128) void {
         var buf: [128]u8 = undefined;
         const written = codec.encodeAck(&buf, .{
             .sender_pubkey = self.our_pubkey,
@@ -1749,14 +1941,14 @@ pub const SwimProtocol = struct {
             .incarnation = self.our_incarnation,
             .gossip = &.{},
         }) catch return;
-        if (self.replySend(buf[0..written], endpoint)) self.acks_sent +%= 1;
+        if (self.replySendAt(buf[0..written], endpoint, now_ns)) self.acks_sent +%= 1;
     }
 
     /// An opaque relay's answer to a client ping: refresh the client's claim
     /// and describe only ourselves.
-    fn answerClientPing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint) void {
+    fn answerClientPing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint, now_ns: i128) void {
         if (std.mem.eql(u8, &ping.sender_pubkey, &@as([32]u8, @splat(0)))) return;
-        self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null);
+        self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null, false, now_ns);
         const own = [1]messages.GossipEntry{.{
             .subject_pubkey = self.our_pubkey,
             .event = .alive,
@@ -1776,19 +1968,19 @@ pub const SwimProtocol = struct {
             .has_org_cert = self.our_org_cert != null,
             .wg_binding = self.our_wg_binding,
         }) catch return;
-        if (self.replySend(buf[0..written], sender_endpoint)) self.acks_sent +%= 1;
+        if (self.replySendAt(buf[0..written], sender_endpoint, now_ns)) self.acks_sent +%= 1;
     }
 
     /// Tells the sender of a 0x50 frame we dropped why, within the relay
     /// core's status limits.
-    fn sendDeliveryStatus(self: *SwimProtocol, reason: RelayCore.DropReason, frame: []const u8, src: messages.Endpoint) void {
+    fn sendDeliveryStatus(self: *SwimProtocol, reason: RelayCore.DropReason, frame: []const u8, src: messages.Endpoint, now_ns: i128) void {
         if (!self.delivery_status) return;
         const core = self.relay_core orelse return;
-        const code = core.statusFor(reason, src, nowNs()) orelse return;
+        const code = core.statusFor(reason, src, now_ns) orelse return;
         const status = AppStatus.forFrame(frame, code) orelse return;
         var out: [AppStatus.SIZE]u8 = undefined;
         AppStatus.encode(&out, status);
-        _ = self.socket.sendToEndpoint(&out, src) catch {};
+        _ = self.sendPacketCopy(&out, src);
     }
 
     fn sendPing(self: *SwimProtocol, endpoint: messages.Endpoint, target_pubkey: [32]u8) void {
@@ -1849,7 +2041,10 @@ pub const SwimProtocol = struct {
     }
 
     fn checkTimeouts(self: *SwimProtocol) void {
-        const now = nowNs();
+        self.checkTimeoutsAt(nowNs());
+    }
+
+    fn checkTimeoutsAt(self: *SwimProtocol, now: i128) void {
         const timeout_ns: i128 = @as(i128, self.config.ping_timeout_ms) * 1_000_000;
 
         var i: usize = 0;
@@ -2054,7 +2249,7 @@ pub const SwimProtocol = struct {
     }
 
     fn orgRevokeKnown(self: *const SwimProtocol, rev: messages.OrgCertRevoke) bool {
-        for (self.org_revokes[0..self.org_revoke_count]) |known| {
+        for (self.org_revokes.items) |known| {
             if (std.mem.eql(u8, &known.org_pubkey, &rev.org_pubkey) and
                 std.mem.eql(u8, &known.node_pubkey, &rev.node_pubkey) and
                 known.reason == rev.reason and
@@ -2069,12 +2264,9 @@ pub const SwimProtocol = struct {
 
     fn rememberOrgRevoke(self: *SwimProtocol, rev: messages.OrgCertRevoke) void {
         if (self.orgRevokeKnown(rev)) return;
-        if (self.org_revoke_count >= self.org_revokes.len) {
-            log.warn("revocation re-broadcast list full ({d} entries): the newest org revocation is enforced but will not be re-advertised", .{self.org_revokes.len});
-            return;
-        }
-        self.org_revokes[self.org_revoke_count] = rev;
-        self.org_revoke_count += 1;
+        self.org_revokes.append(self.membership.allocator, rev) catch |err| {
+            log.warn("failed to retain org revocation for re-broadcast: {s}", .{@errorName(err)});
+        };
     }
 
     fn enqueueOrgRevokeBroadcast(self: *SwimProtocol, rev: messages.OrgCertRevoke, broadcasts: u32) void {
@@ -2160,7 +2352,8 @@ pub const SwimProtocol = struct {
     /// broadcast already went out `max_gossip_broadcasts` times; this only
     /// reaches peers that joined or missed it since.
     fn readvertiseOrgRevokes(self: *SwimProtocol, now: i128) void {
-        if (self.org_revoke_count == 0) return;
+        const total = self.org_revokes.items.len;
+        if (total == 0) return;
         const interval_ns: i128 = @as(i128, self.config.org_revoke_readvertise_interval_ms) * 1_000_000;
         if (interval_ns <= 0) return;
         if (now - self.last_org_revoke_readvertise_ns < interval_ns) return;
@@ -2168,10 +2361,9 @@ pub const SwimProtocol = struct {
 
         // Round-robin through the retained list, so every revocation is re-sent
         // in turn even when more are retained than the control queue holds.
-        const total = self.org_revoke_count;
         if (self.org_revoke_readvertise_cursor >= total) self.org_revoke_readvertise_cursor = 0;
         for (0..@min(total, MAX_ORG_CONTROL_QUEUE)) |_| {
-            self.enqueueOrgRevokeBroadcast(self.org_revokes[self.org_revoke_readvertise_cursor], 1);
+            self.enqueueOrgRevokeBroadcast(self.org_revokes.items[self.org_revoke_readvertise_cursor], 1);
             self.org_revoke_readvertise_cursor = (self.org_revoke_readvertise_cursor + 1) % total;
         }
     }
@@ -2592,10 +2784,10 @@ fn countRelayWgPacket(ctx: *anyopaque, data: []const u8, addr: [4]u8, port: u16)
 }
 
 fn inertTestSocket() Udp.UdpSocket {
-    const fd: std.posix.socket_t = if (builtin.os.tag == .windows)
-        @as(std.posix.socket_t, @ptrFromInt(std.math.maxInt(usize)))
+    const fd: Udp.SocketHandle = if (builtin.target.os.tag == .windows)
+        @as(Udp.SocketHandle, @ptrFromInt(std.math.maxInt(usize)))
     else
-        @as(std.posix.socket_t, -1);
+        @as(Udp.SocketHandle, -1);
     return .{ .fd = fd, .port = 0 };
 }
 
@@ -2705,6 +2897,7 @@ test "only an admitted authenticated endpoint confirmation moves a known peer" {
     var membership = Membership.MembershipTable.init(std.testing.allocator, 5000);
     defer membership.deinit();
     var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
     const key = @as([32]u8, @splat(3));
     const old = messages.Endpoint.initV4(.{ 198, 51, 100, 1 }, 10001);
@@ -2788,6 +2981,7 @@ test "gossiped join cannot admit an unauthorized subject with wg key" {
         .onPeerDead = ignorePeerDead,
     };
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, handler);
+    defer swim.deinit();
     swim.enableTrust();
     swim.addTrustedOrg(@as([32]u8, @splat(0xA0)));
 
@@ -2826,6 +3020,7 @@ test "unauthorized gossip candidates are capped and probed one at a time" {
     const socket = inertTestSocket();
 
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
     swim.addTrustedOrg(@as([32]u8, @splat(0xA0)));
 
@@ -2863,6 +3058,7 @@ test "candidate probes do not drain queued gossip" {
     const socket = inertTestSocket();
 
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
     swim.addTrustedOrg(@as([32]u8, @splat(0xA0)));
 
@@ -2899,6 +3095,7 @@ test "candidate probe timeout does not escalate to ping-req" {
     const socket = inertTestSocket();
 
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
     swim.addTrustedOrg(@as([32]u8, @splat(0xA0)));
     try membership.upsert(aliveTestPeer(@as([32]u8, @splat(0x60))));
@@ -2932,6 +3129,7 @@ test "candidate with invalid cert never graduates and is evicted" {
     const socket = inertTestSocket();
 
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
     swim.addTrustedOrg(@as([32]u8, @splat(0xA0)));
 
@@ -2972,6 +3170,7 @@ test "candidate endpoint refresh resets probes but not lifetime" {
     const socket = inertTestSocket();
 
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
     swim.addTrustedOrg(@as([32]u8, @splat(0xA0)));
 
@@ -3039,6 +3238,7 @@ test "cert-only gossip candidate is probed then graduates on direct cert" {
         .onPeerDead = ignorePeerDead,
     };
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, handler);
+    defer swim.deinit();
     swim.enableTrust();
 
     const org_kp = Org.generateOrgKeyPair();
@@ -3111,6 +3311,7 @@ test "v2 org cert binds WireGuard key on direct cert admission" {
         .onPeerDead = countPeerDead,
     };
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, handler);
+    defer swim.deinit();
     swim.enableTrust();
 
     const org_kp = Org.generateOrgKeyPair();
@@ -3153,6 +3354,7 @@ test "v2 org cert overrides preseeded gossip WireGuard key" {
         .onPeerDead = countPeerDead,
     };
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, handler);
+    defer swim.deinit();
     swim.enableTrust();
 
     const org_kp = Org.generateOrgKeyPair();
@@ -3207,6 +3409,7 @@ test "delegated v2 org cert admits and intermediate revocation evicts leaf" {
         .onPeerDead = countPeerDead,
     };
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, handler);
+    defer swim.deinit();
     swim.enableTrust();
 
     const org_kp = Org.generateOrgKeyPair();
@@ -3259,6 +3462,7 @@ test "gossiped join still admits an individually authorized subject" {
         .onPeerDead = ignorePeerDead,
     };
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, handler);
+    defer swim.deinit();
     swim.enableTrust();
 
     const peer_kp = keys.generate();
@@ -3288,6 +3492,7 @@ test "trusted org does not admit arbitrary peers without a cert" {
     defer socket.close();
 
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
     swim.addTrustedOrg(@as([32]u8, @splat(0xA0)));
 
@@ -3302,6 +3507,7 @@ test "valid trusted org cert admits and records peer until revoked" {
     defer socket.close();
 
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
 
     const org_kp = Org.generateOrgKeyPair();
@@ -3327,11 +3533,10 @@ test "valid trusted org cert admits and records peer until revoked" {
     try std.testing.expectEqual(@as(?i64, 0), recorded.cert_expires_at);
     try std.testing.expect(swim.isAuthorizedPeer(node_pubkey, null));
 
-    swim.revoked_nodes[0] = .{
+    try swim.revoked_nodes.append(allocator, .{
         .org_pubkey = org_pubkey,
         .node_pubkey = node_pubkey,
-    };
-    swim.revoked_count = 1;
+    });
     try std.testing.expect(!swim.isAuthorizedPeer(node_pubkey, null));
     try std.testing.expect(!swim.isAuthorizedPeer(node_pubkey, cert_wire));
 }
@@ -3344,6 +3549,7 @@ test "org revoke requires a valid trusted-org signature (C2 regression)" {
     defer socket.close();
 
     var swim = SwimProtocol.init(&membership, socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
 
     const org_kp = keys.generate();
@@ -3362,7 +3568,7 @@ test "org revoke requires a valid trusted-org signature (C2 regression)" {
     const forged = messages.OrgCertRevoke{ .org_pubkey = org_pubkey, .node_pubkey = victim, .reason = 2, .lamport = 5, .signature = @as([64]u8, @splat(0)) };
     swim.handleOrgRevoke(forged);
     try std.testing.expect(membership.peers.get(victim).?.state == .alive);
-    try std.testing.expectEqual(@as(usize, 0), swim.revoked_count);
+    try std.testing.expectEqual(@as(usize, 0), swim.revoked_nodes.items.len);
 
     // (2) Valid: correctly signed by the trusted org → revoked + marked dead.
     var valid = messages.OrgCertRevoke{ .org_pubkey = org_pubkey, .node_pubkey = victim, .reason = 2, .lamport = 6, .signature = undefined };
@@ -3370,8 +3576,8 @@ test "org revoke requires a valid trusted-org signature (C2 regression)" {
     valid.signature = keys.sign(&signed, org_kp.secret_key) catch unreachable;
     swim.handleOrgRevoke(valid);
     try std.testing.expect(membership.peers.get(victim).?.state == .dead);
-    try std.testing.expectEqual(@as(usize, 1), swim.revoked_count);
-    try std.testing.expectEqual(@as(usize, 1), swim.org_revoke_count);
+    try std.testing.expectEqual(@as(usize, 1), swim.revoked_nodes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), swim.org_revokes.items.len);
     try std.testing.expectEqual(@as(usize, 1), swim.org_control_count);
 
     // (3) Untrusted org with a valid self-signature → rejected.
@@ -3392,6 +3598,7 @@ test "org revokes are scoped to certificate issuer" {
     defer membership.deinit();
 
     var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
 
     const org_a = Org.generateOrgKeyPair();
@@ -3410,7 +3617,7 @@ test "org revokes are scoped to certificate issuer" {
     const revoke_from_a = try Org.issueOrgRevoke(org_a, node, 2, 20);
     swim.handleOrgRevoke(revoke_from_a);
 
-    try std.testing.expectEqual(@as(usize, 1), swim.revoked_count);
+    try std.testing.expectEqual(@as(usize, 1), swim.revoked_nodes.items.len);
     try std.testing.expect(swim.orgRevokesNode(org_a_pub, node));
     try std.testing.expect(swim.isAuthorizedPeer(node, null));
     try std.testing.expect(swim.isAuthorizedPeer(node, cert_b));
@@ -3419,7 +3626,7 @@ test "org revokes are scoped to certificate issuer" {
     const revoke_from_b = try Org.issueOrgRevoke(org_b, node, 2, 21);
     swim.handleOrgRevoke(revoke_from_b);
 
-    try std.testing.expectEqual(@as(usize, 2), swim.revoked_count);
+    try std.testing.expectEqual(@as(usize, 2), swim.revoked_nodes.items.len);
     try std.testing.expect(swim.orgRevokesNode(org_b_pub, node));
     try std.testing.expect(!swim.isAuthorizedPeer(node, null));
     try std.testing.expect(!swim.isAuthorizedPeer(node, cert_b));
@@ -3432,6 +3639,7 @@ test "org revokes are scoped to vouch issuer" {
     defer membership.deinit();
 
     var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
 
     const org_a = Org.generateOrgKeyPair();
@@ -3449,7 +3657,7 @@ test "org revokes are scoped to vouch issuer" {
     const revoke_from_a = try Org.issueOrgRevoke(org_a, node, 2, 31);
     swim.handleOrgRevoke(revoke_from_a);
 
-    try std.testing.expectEqual(@as(usize, 1), swim.revoked_count);
+    try std.testing.expectEqual(@as(usize, 1), swim.revoked_nodes.items.len);
     try std.testing.expect(swim.orgRevokesNode(org_a_pub, node));
     try std.testing.expect(swim.isAuthorizedPeer(node, null));
     try std.testing.expect(membership.peers.get(node).?.state == .alive);
@@ -3457,7 +3665,7 @@ test "org revokes are scoped to vouch issuer" {
     const revoke_from_b = try Org.issueOrgRevoke(org_b, node, 2, 32);
     swim.handleOrgRevoke(revoke_from_b);
 
-    try std.testing.expectEqual(@as(usize, 2), swim.revoked_count);
+    try std.testing.expectEqual(@as(usize, 2), swim.revoked_nodes.items.len);
     try std.testing.expect(swim.orgRevokesNode(org_b_pub, node));
     try std.testing.expect(!swim.isAuthorizedPeer(node, null));
     try std.testing.expect(membership.peers.get(node).?.state == .dead);
@@ -3469,6 +3677,7 @@ test "queued org revoke is applied locally and retained for broadcast" {
     defer membership.deinit();
 
     var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
 
     const org_kp = Org.generateOrgKeyPair();
@@ -3484,8 +3693,8 @@ test "queued org revoke is applied locally and retained for broadcast" {
     swim.queueOrgCertRevoke(rev);
 
     try std.testing.expectEqual(@as(usize, 1), swim.org_control_count);
-    try std.testing.expectEqual(@as(usize, 1), swim.org_revoke_count);
-    try std.testing.expectEqual(@as(usize, 1), swim.revoked_count);
+    try std.testing.expectEqual(@as(usize, 1), swim.org_revokes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), swim.revoked_nodes.items.len);
     try std.testing.expect(membership.peers.get(victim).?.state == .dead);
 }
 
@@ -3495,13 +3704,14 @@ test "retained org revoke can be re-advertised without duplicate queue entries" 
     defer membership.deinit();
 
     var swim = SwimProtocol.init(&membership, inertTestSocket(), .{ .org_revoke_readvertise_interval_ms = 1 }, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
 
     const org_kp = Org.generateOrgKeyPair();
     const victim = @as([32]u8, @splat(0x7a));
     const rev = try Org.issueOrgRevoke(org_kp, victim, 2, 11);
 
     swim.queueOrgCertRevoke(rev);
-    try std.testing.expectEqual(@as(usize, 1), swim.org_revoke_count);
+    try std.testing.expectEqual(@as(usize, 1), swim.org_revokes.items.len);
     try std.testing.expectEqual(@as(usize, 1), swim.org_control_count);
 
     swim.readvertiseOrgRevokes(2_000_000);
@@ -3936,6 +4146,7 @@ test "an org alias is renamed only by a newer announcement" {
     var membership = Membership.MembershipTable.init(allocator, 5000);
     defer membership.deinit();
     var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     const org_kp = Org.generateOrgKeyPair();
     swim.addTrustedOrg(org_kp.public_key.toBytes());
 
@@ -3957,7 +4168,7 @@ test "an org alias is renamed only by a newer announcement" {
     try std.testing.expectEqual(@as(usize, 1), swim.alias_count);
 }
 
-test "revocations are enforced when the table is full and expired entries make room" {
+test "revocations grow dynamically beyond 1024 and expired entries can be evicted" {
     const allocator = std.testing.allocator;
     var membership = Membership.MembershipTable.init(allocator, 5000);
     defer membership.deinit();
@@ -3967,52 +4178,41 @@ test "revocations are enforced when the table is full and expired entries make r
         .onPeerJoin = countPeerJoin,
         .onPeerDead = countPeerDead,
     });
+    defer swim.deinit();
     swim.enableTrust();
     const org_kp = Org.generateOrgKeyPair();
     const org_pubkey = org_kp.public_key.toBytes();
     swim.addTrustedOrg(org_pubkey);
-    try std.testing.expect(swim.revoked_nodes.len >= 1024);
 
-    // Fill the table with revocations of other nodes.
-    for (swim.revoked_nodes[0..], 0..) |*slot, i| {
+    // Seed 1024 revocations; the 1025th must STILL be stored dynamically and enforced.
+    for (0..1024) |i| {
         var node = @as([32]u8, @splat(0x10));
         std.mem.writeInt(u32, node[0..4], @intCast(i), .little);
-        slot.* = .{ .org_pubkey = org_pubkey, .node_pubkey = node };
+        try swim.revoked_nodes.append(allocator, .{ .org_pubkey = org_pubkey, .node_pubkey = node });
     }
-    swim.revoked_count = swim.revoked_nodes.len;
 
-    // A member admitted by this org's certificate.
     const victim = @as([32]u8, @splat(0x7c));
     try membership.upsert(aliveTestPeer(victim));
     swim.recordPeerCertificate(victim, try issueCertWire(org_kp, victim, "victim"));
     try std.testing.expect(swim.isAuthorizedPeer(victim, null));
 
-    // Nothing in the table has expired: the revocation cannot be remembered,
-    // but the member is still torn down.
     swim.handleOrgRevoke(try Org.issueOrgRevoke(org_kp, victim, 2, 40));
-    try std.testing.expectEqual(swim.revoked_nodes.len, swim.revoked_count);
-    try std.testing.expect(!swim.orgRevokesNode(org_pubkey, victim));
+    try std.testing.expectEqual(@as(usize, 1025), swim.revoked_nodes.items.len);
+    try std.testing.expect(swim.orgRevokesNode(org_pubkey, victim));
+    try std.testing.expect(!swim.isAuthorizedPeer(victim, null));
     try std.testing.expect(swim.applying_revoke == null);
     try std.testing.expect(membership.peers.get(victim).?.state == .dead);
     try std.testing.expectEqual(@as(usize, 1), joins.dead_count);
 
-    // The oldest entry whose node's certificate from this org has expired makes
-    // room for the next revocation, which is then remembered.
-    const expired_node = swim.revoked_nodes[0].node_pubkey;
+    // Expired cert revocations can be reclaimed via evictExpiredRevocation.
+    const expired_node = swim.revoked_nodes.items[0].node_pubkey;
     var expired = aliveTestPeer(expired_node);
     expired.org_pubkey = org_pubkey;
     expired.cert_expires_at = 1;
     try membership.upsert(expired);
-    const victim2 = @as([32]u8, @splat(0x7d));
-    try membership.upsert(aliveTestPeer(victim2));
-    swim.recordPeerCertificate(victim2, try issueCertWire(org_kp, victim2, "victim2"));
-    swim.handleOrgRevoke(try Org.issueOrgRevoke(org_kp, victim2, 2, 41));
-    try std.testing.expectEqual(swim.revoked_nodes.len, swim.revoked_count);
+    try std.testing.expect(swim.evictExpiredRevocation());
+    try std.testing.expectEqual(@as(usize, 1024), swim.revoked_nodes.items.len);
     try std.testing.expect(!swim.orgRevokesNode(org_pubkey, expired_node));
-    try std.testing.expect(swim.orgRevokesNode(org_pubkey, victim2));
-    try std.testing.expect(!swim.isAuthorizedPeer(victim2, null));
-    try std.testing.expect(membership.peers.get(victim2).?.state == .dead);
-    try std.testing.expectEqual(@as(usize, 2), joins.dead_count);
 }
 
 fn testBinding(node_kp: keys.KeyPair, wg_pubkey: [32]u8) !messages.WgBinding {
@@ -4093,6 +4293,7 @@ test "a self-signed binding never overrides a certificate-bound key" {
     var membership = Membership.MembershipTable.init(allocator, 5000);
     defer membership.deinit();
     var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.enableTrust();
     const org_kp = Org.generateOrgKeyPair();
     swim.addTrustedOrg(org_kp.public_key.toBytes());
@@ -4313,6 +4514,7 @@ test "a trust reload replaces keys and never opens a node that enforced trust" {
     var membership = Membership.MembershipTable.init(allocator, 100);
     defer membership.deinit();
     var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     const alice = @as([32]u8, @splat(0xA1));
     const bob = @as([32]u8, @splat(0xB0));
     const org = @as([32]u8, @splat(0x0C));
@@ -4334,6 +4536,7 @@ test "reload requests run once on the event loop and re-check relay clients" {
     var membership = Membership.MembershipTable.init(allocator, 100);
     defer membership.deinit();
     var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     var core = try RelayCore.RelayCore.init(allocator, .{ .max_clients = 16, .max_unproven = 4, .max_claims = 16, .max_handshake_sources = 16 }, @as([32]u8, @splat(0x40)), @as([32]u8, @splat(0x41)), swim.relayAdmission(), 0);
     defer core.deinit();
     swim.relay_core = &core;
@@ -4364,6 +4567,7 @@ test "retained revocations are re-sent once per interval, not as fresh broadcast
     var membership = Membership.MembershipTable.init(allocator, 100);
     defer membership.deinit();
     var swim = SwimProtocol.init(&membership, inertTestSocket(), .{ .org_revoke_readvertise_interval_ms = 1 }, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     const org_kp = Org.generateOrgKeyPair();
     const rev = try Org.issueOrgRevoke(org_kp, @as([32]u8, @splat(0x7b)), 2, 12);
     swim.queueOrgCertRevoke(rev);
@@ -4411,7 +4615,7 @@ test "opaque relays keep clients out of membership and describe only themselves"
     const ping_len = try codec.encodePing(&buf, .{ .sender_pubkey = alice.identity, .seq = 9, .gossip = &.{}, .wg_binding = alice.binding });
     swim.handleMessage(buf[0..ping_len], loopback(f.alice_socket));
     var recv_buf: [1500]u8 = undefined;
-    const ack_bytes = testReceive(f.alice_socket, &recv_buf, 0x03) orelse return error.NoAck;
+    const ack_bytes = testReceive(f.alice_socket, &recv_buf, @backingInt(messages.MessageType.ack)) orelse return error.NoAck;
     const ack = (try codec.decode(ack_bytes)).ack;
     try std.testing.expectEqual(@as(u64, 9), ack.seq);
     try std.testing.expectEqual(@as(u8, 1), ack.gossip_count);
@@ -4481,7 +4685,7 @@ test "answers to pings have their own budget" {
     const len = try codec.encodePing(&buf, .{ .sender_pubkey = @as([32]u8, @splat(0xA1)), .seq = 4, .gossip = &.{} });
     swim.handleMessage(buf[0..len], loopback(f.alice_socket));
     var recv_buf: [1500]u8 = undefined;
-    const ack = testReceive(f.alice_socket, &recv_buf, 0x03) orelse return error.NoAck;
+    const ack = testReceive(f.alice_socket, &recv_buf, @backingInt(messages.MessageType.ack)) orelse return error.NoAck;
     try std.testing.expectEqual(@as(u64, 4), (try codec.decode(ack)).ack.seq);
 }
 
@@ -4500,7 +4704,7 @@ test "only members pinging from their recorded endpoint get a full answer" {
     // becomes a member at her endpoint).
     var len = try codec.encodePing(&buf, .{ .sender_pubkey = alice, .seq = 1, .gossip = &.{} });
     swim.handleMessage(buf[0..len], loopback(f.alice_socket));
-    var ack = (try codec.decode(testReceive(f.alice_socket, &recv_buf, 0x03) orelse return error.NoAck)).ack;
+    var ack = (try codec.decode(testReceive(f.alice_socket, &recv_buf, @backingInt(messages.MessageType.ack)) orelse return error.NoAck)).ack;
     try std.testing.expectEqual(@as(u64, 1), ack.seq);
     try std.testing.expectEqual(@as(u8, 0), ack.gossip_count);
     try std.testing.expect(!ack.has_org_cert);
@@ -4510,7 +4714,7 @@ test "only members pinging from their recorded endpoint get a full answer" {
     // From her endpoint, a member gets gossip, our certificate and our binding.
     len = try codec.encodePing(&buf, .{ .sender_pubkey = alice, .seq = 2, .gossip = &.{} });
     swim.handleMessage(buf[0..len], loopback(f.alice_socket));
-    ack = (try codec.decode(testReceive(f.alice_socket, &recv_buf, 0x03) orelse return error.NoAck)).ack;
+    ack = (try codec.decode(testReceive(f.alice_socket, &recv_buf, @backingInt(messages.MessageType.ack)) orelse return error.NoAck)).ack;
     try std.testing.expectEqual(@as(u64, 2), ack.seq);
     try std.testing.expect(ack.gossip_count > 0);
     try std.testing.expect(ack.has_org_cert);
@@ -4519,7 +4723,7 @@ test "only members pinging from their recorded endpoint get a full answer" {
     // Alice's identity from another source gets the minimal answer there.
     len = try codec.encodePing(&buf, .{ .sender_pubkey = alice, .seq = 3, .gossip = &.{} });
     swim.handleMessage(buf[0..len], loopback(f.bob_socket));
-    ack = (try codec.decode(testReceive(f.bob_socket, &recv_buf, 0x03) orelse return error.NoAck)).ack;
+    ack = (try codec.decode(testReceive(f.bob_socket, &recv_buf, @backingInt(messages.MessageType.ack)) orelse return error.NoAck)).ack;
     try std.testing.expectEqual(@as(u64, 3), ack.seq);
     try std.testing.expectEqual(@as(u8, 0), ack.gossip_count);
     try std.testing.expect(!ack.has_org_cert);
@@ -4530,6 +4734,7 @@ test "an all-zero sender is authorized for nothing and its requests are dropped"
     var f = ForwardFixture.init() catch return;
     defer f.deinit();
     var swim = SwimProtocol.init(&f.membership, f.relay_socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     swim.setPublicEndpoint(loopback(f.relay_socket), .cone);
     const bob = @as([32]u8, @splat(0xB0));
     swim.registerOrUpdatePeerEndpoint(bob, loopback(f.bob_socket));
@@ -4548,13 +4753,17 @@ test "an all-zero sender is authorized for nothing and its requests are dropped"
     swim.handleMessage(buf[0..len], loopback(f.bob_socket));
     try std.testing.expect(testReceive(f.bob_socket, &recv_buf, 0x33) == null);
 
-    // On the wire a ping, ack or ping-req from the all-zero sender starts with
-    // 0x0N 00 00 00, the header of a WireGuard packet of type N, so the data
-    // plane takes it before SWIM ever sees it: no answer, no gossip applied.
+    // An anonymous (all-zero) ping gets only a minimal ACK (no gossip, no cert,
+    // no binding) and never registers a member, candidate, or gossip entry.
     const hint = [1]messages.GossipEntry{.{ .subject_pubkey = @as([32]u8, @splat(0xD1)), .event = .join, .lamport = 5, .endpoint = messages.Endpoint.initV4(.{ 127, 0, 0, 1 }, 45000) }};
     len = try codec.encodePing(&buf, .{ .sender_pubkey = zero, .seq = 7, .gossip = &hint });
     swim.handleMessage(buf[0..len], loopback(f.alice_socket));
-    try std.testing.expect(testReceive(f.alice_socket, &recv_buf, 0x03) == null);
+    const hello_ack_bytes = testReceive(f.alice_socket, &recv_buf, @backingInt(messages.MessageType.ack)) orelse return error.NoAck;
+    const hello_ack = (try codec.decode(hello_ack_bytes)).ack;
+    try std.testing.expectEqual(@as(u64, 7), hello_ack.seq);
+    try std.testing.expectEqual(@as(u8, 0), hello_ack.gossip_count);
+    try std.testing.expect(!hello_ack.has_org_cert);
+    try std.testing.expect(hello_ack.wg_binding == null);
     try std.testing.expectEqual(@as(usize, 1), f.membership.count());
     try std.testing.expectEqual(@as(usize, 0), swim.candidate_count);
 
@@ -4624,6 +4833,7 @@ test "a certificate from an untrusted org does not vouch for a relay key" {
     defer membership.deinit();
     const relay = try TestRelay.init();
     var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), relay.public, .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
     var core = try RelayCore.RelayCore.init(allocator, .{ .max_clients = 16, .max_unproven = 4, .max_claims = 16, .max_handshake_sources = 16 }, relay.private, relay.public, swim.relayAdmission(), nowNs());
     defer core.deinit();
     swim.relay_core = &core;
@@ -4644,4 +4854,337 @@ test "a certificate from an untrusted org does not vouch for a relay key" {
     len = try codec.encodePing(&buf, .{ .sender_pubkey = node_pubkey, .seq = 2, .gossip = &.{}, .org_cert = cert_wire, .has_org_cert = true });
     swim.handleMessage(buf[0..len], endpoint);
     try std.testing.expectEqual(@as(u32, 1), core.claimCount());
+}
+
+test "R-1 periodic SWIM timer sweep is throttled while reload requests stay immediate" {
+    const allocator = std.testing.allocator;
+    var membership = Membership.MembershipTable.init(allocator, 5000);
+    defer membership.deinit();
+    var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+
+    // First sweep runs immediately and records last_timer_sweep_ns.
+    const t0: i128 = 10_000_000_000;
+    swim.runPeriodicTimers(t0);
+    try std.testing.expectEqual(t0, swim.last_timer_sweep_ns);
+
+    // Rapid wakeups within TIMER_SWEEP_INTERVAL_NS skip the periodic sweep.
+    swim.runPeriodicTimers(t0 + 1_000_000);
+    try std.testing.expectEqual(t0, swim.last_timer_sweep_ns);
+
+    // Once TIMER_SWEEP_INTERVAL_NS elapses, the sweep runs again.
+    const t1 = t0 + TIMER_SWEEP_INTERVAL_NS;
+    swim.runPeriodicTimers(t1);
+    try std.testing.expectEqual(t1, swim.last_timer_sweep_ns);
+}
+
+test "R-2 batched tickWithTimeout(0) forwards burst frames and replies via recvmmsg/sendmmsg" {
+    var f = ForwardFixture.init() catch return;
+    defer f.deinit();
+    const relay = try TestRelay.init();
+    var swim = SwimProtocol.init(&f.membership, f.relay_socket, .{}, @as([32]u8, @splat(1)), relay.public, .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
+    var core = try RelayCore.RelayCore.init(std.testing.allocator, .{ .max_clients = 64, .max_unproven = 16, .max_claims = 64, .max_handshake_sources = 64 }, relay.private, relay.public, swim.relayAdmission(), nowNs());
+    defer core.deinit();
+    swim.relay_core = &core;
+    swim.forwarding = .authenticated;
+    swim.opaque_relay = true;
+
+    const alice = try TestRelayClient.init(0x21);
+    const bob = try TestRelayClient.init(0x22);
+    try alice.join(&swim, f.alice_socket, relay.public);
+    try bob.join(&swim, f.bob_socket, relay.public);
+
+    // Send a burst of 8 sealed 0x50 frames from Alice to the relay socket, then
+    // drain them via tickWithTimeout(0) (exercises Linux recvmmsg+sendmmsg in
+    // one batch; retries briefly for OSes like macOS where loopback delivery
+    // runs asynchronously in netisr).
+    const relay_ep = loopback(f.relay_socket);
+    for (0..8) |i| {
+        var frame: [100]u8 = @splat(0x70);
+        frame[0] = 0x50;
+        frame[1..33].* = bob.identity;
+        frame[33..65].* = alice.identity;
+        frame[65] = @intCast(i);
+        _ = try f.alice_socket.sendToEndpoint(&frame, relay_ep);
+    }
+
+    _ = try f.relay_socket.pollRead(100);
+    var tries: usize = 0;
+    while (core.stats.forwarded < 8 and tries < 50) : (tries += 1) {
+        try swim.tickWithTimeout(0);
+        if (core.stats.forwarded < 8) testSleepMs(2);
+    }
+    try std.testing.expectEqual(@as(u64, 8), core.stats.forwarded);
+
+    var received: usize = 0;
+    var recv_buf: [256]u8 = undefined;
+    while (testReceive(f.bob_socket, &recv_buf, 0x50)) |_| {
+        received += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 8), received);
+}
+
+test "P0-11: ping and ack from pubkey starting with 00 00 00 are never misclassified as WireGuard" {
+    var f = ForwardFixture.init() catch return;
+    defer f.deinit();
+
+    var wg_packets = RelayDeliveryCounter{};
+    const handler = EventHandler{
+        .ctx = &wg_packets,
+        .onPeerJoin = ignorePeerJoin,
+        .onPeerDead = ignorePeerDead,
+        .onWgPacket = countRelayWgPacket,
+    };
+    var swim = SwimProtocol.init(&f.membership, f.relay_socket, .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, handler);
+    defer swim.deinit();
+
+    // Node whose Ed25519 pubkey begins with 0x00, 0x00, 0x00: under the old
+    // 0x01..0x03 SWIM tags this formed WireGuard LE32 type 1/3 and was swallowed.
+    var zero_prefix_pk = @as([32]u8, @splat(0x42));
+    zero_prefix_pk[0] = 0x00;
+    zero_prefix_pk[1] = 0x00;
+    zero_prefix_pk[2] = 0x00;
+
+    var buf: [512]u8 = undefined;
+    var recv_buf: [512]u8 = undefined;
+    const ping_len = try codec.encodePing(&buf, .{ .sender_pubkey = zero_prefix_pk, .seq = 11, .gossip = &.{} });
+    swim.handleMessage(buf[0..ping_len], loopback(f.alice_socket));
+
+    try std.testing.expectEqual(@as(usize, 0), wg_packets.count);
+    try std.testing.expect(f.membership.peers.get(zero_prefix_pk) != null);
+    const ack_bytes = testReceive(f.alice_socket, &recv_buf, @backingInt(messages.MessageType.ack)) orelse return error.NoAck;
+    try std.testing.expectEqual(@as(u64, 11), (try codec.decode(ack_bytes)).ack.seq);
+
+    var zero_prefix_pk2 = @as([32]u8, @splat(0x43));
+    zero_prefix_pk2[0] = 0x00;
+    zero_prefix_pk2[1] = 0x00;
+    zero_prefix_pk2[2] = 0x00;
+    const ack_len = try codec.encodeAck(&buf, .{ .sender_pubkey = zero_prefix_pk2, .seq = 12, .gossip = &.{} });
+    swim.handleMessage(buf[0..ack_len], loopback(f.bob_socket));
+
+    try std.testing.expectEqual(@as(usize, 0), wg_packets.count);
+    try std.testing.expect(f.membership.peers.get(zero_prefix_pk2) != null);
+}
+
+test "P0-11: org trust vouch signature cannot replay as org alias announce and vice versa" {
+    const allocator = std.testing.allocator;
+    var membership = Membership.MembershipTable.init(allocator, 5000);
+    defer membership.deinit();
+    var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
+    const org_kp = Org.generateOrgKeyPair();
+    swim.addTrustedOrg(org_kp.public_key.toBytes());
+
+    // Valid OrgTrustVouch replayed into handleOrgAlias must fail verification.
+    const vouch = issueVouch(org_kp, @as([32]u8, @splat(0x61)), 10);
+    swim.handleOrgAlias(.{
+        .org_pubkey = vouch.org_pubkey,
+        .alias = vouch.vouched_pubkey,
+        .lamport = vouch.lamport,
+        .signature = vouch.signature,
+    });
+    try std.testing.expectEqual(@as(usize, 0), swim.alias_count);
+
+    // Valid OrgAliasAnnounce replayed into handleOrgVouch must fail verification.
+    const alias = issueAlias(org_kp, "acme", 20);
+    swim.handleOrgVouch(.{
+        .org_pubkey = alias.org_pubkey,
+        .vouched_pubkey = alias.alias,
+        .lamport = alias.lamport,
+        .signature = alias.signature,
+    });
+    try std.testing.expectEqual(@as(usize, 0), swim.vouched_count);
+}
+
+const EvictRecorder = struct {
+    membership: *Membership.MembershipTable,
+    dead_keys: [16][32]u8 = std.mem.zeroes([16][32]u8),
+    dead_count: usize = 0,
+    lock_was_free: bool = true,
+
+    fn onDead(ctx: *anyopaque, pubkey: [32]u8) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        // Prove membership.lock is NOT held when onPeerDead fires (prevents deadlock).
+        if (self.membership.lock.tryLock(zio())) {
+            self.membership.lock.unlock(zio());
+        } else {
+            self.lock_was_free = false;
+        }
+        if (self.dead_count < self.dead_keys.len) {
+            self.dead_keys[self.dead_count] = pubkey;
+            self.dead_count += 1;
+        }
+    }
+
+    fn saw(self: *const @This(), pubkey: [32]u8) bool {
+        for (self.dead_keys[0..self.dead_count]) |k| {
+            if (std.mem.eql(u8, &k, &pubkey)) return true;
+        }
+        return false;
+    }
+};
+
+test "P0-9: replaceTrust evicts newly unauthorized live and suspected peers and fires onPeerDead" {
+    const allocator = std.testing.allocator;
+    var membership = Membership.MembershipTable.init(allocator, 5000);
+    defer membership.deinit();
+
+    var rec = EvictRecorder{ .membership = &membership };
+    var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, .{
+        .ctx = &rec,
+        .onPeerJoin = ignorePeerJoin,
+        .onPeerDead = EvictRecorder.onDead,
+    });
+    defer swim.deinit();
+    var core = try RelayCore.RelayCore.init(allocator, .{ .max_clients = 16, .max_unproven = 4, .max_claims = 16, .max_handshake_sources = 16 }, @as([32]u8, @splat(0x40)), @as([32]u8, @splat(0x41)), swim.relayAdmission(), 0);
+    defer core.deinit();
+    swim.relay_core = &core;
+    swim.enableTrust();
+
+    const org1 = Org.generateOrgKeyPair();
+    const org2 = Org.generateOrgKeyPair();
+    const peer_keep = @as([32]u8, @splat(0xA1));
+    const peer_drop_key = @as([32]u8, @splat(0xA2));
+    const peer_drop_org = @as([32]u8, @splat(0xA3));
+    const peer_keep_suspected = @as([32]u8, @splat(0xA4));
+
+    swim.addAuthorizedKey(peer_keep);
+    swim.addAuthorizedKey(peer_drop_key);
+    swim.addTrustedOrg(org1.public_key.toBytes());
+    swim.addTrustedOrg(org2.public_key.toBytes());
+
+    try membership.upsert(aliveTestPeer(peer_keep));
+    try membership.upsert(aliveTestPeer(peer_drop_key));
+    try membership.upsert(aliveTestPeer(peer_drop_org));
+    swim.recordPeerCertificate(peer_drop_org, try issueCertWire(org1, peer_drop_org, "drop-org"));
+    var suspected = aliveTestPeer(peer_keep_suspected);
+    suspected.state = .suspected;
+    try membership.upsert(suspected);
+    swim.recordPeerCertificate(peer_keep_suspected, try issueCertWire(org2, peer_keep_suspected, "keep-org"));
+
+    const epoch_before = core.trust_epoch;
+    swim.replaceTrust(&.{peer_keep}, &.{org2.public_key.toBytes()});
+
+    try std.testing.expect(core.trust_epoch != epoch_before);
+    try std.testing.expect(rec.lock_was_free);
+    try std.testing.expectEqual(@as(usize, 2), rec.dead_count);
+    try std.testing.expect(rec.saw(peer_drop_key));
+    try std.testing.expect(rec.saw(peer_drop_org));
+    try std.testing.expect(membership.peers.get(peer_drop_key).?.state == .dead);
+    try std.testing.expect(membership.peers.get(peer_drop_org).?.state == .dead);
+    try std.testing.expect(membership.peers.get(peer_keep).?.state == .alive);
+    try std.testing.expect(membership.peers.get(peer_keep_suspected).?.state == .suspected);
+}
+
+test "P0-9: replaceRevocations evicts newly revoked live peers and clearOurOrgCert clears cert" {
+    const allocator = std.testing.allocator;
+    var membership = Membership.MembershipTable.init(allocator, 5000);
+    defer membership.deinit();
+
+    var rec = EvictRecorder{ .membership = &membership };
+    var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, .{
+        .ctx = &rec,
+        .onPeerJoin = ignorePeerJoin,
+        .onPeerDead = EvictRecorder.onDead,
+    });
+    defer swim.deinit();
+    var core = try RelayCore.RelayCore.init(allocator, .{ .max_clients = 16, .max_unproven = 4, .max_claims = 16, .max_handshake_sources = 16 }, @as([32]u8, @splat(0x40)), @as([32]u8, @splat(0x41)), swim.relayAdmission(), 0);
+    defer core.deinit();
+    swim.relay_core = &core;
+    swim.enableTrust();
+
+    const org_kp = Org.generateOrgKeyPair();
+    const issuer_kp = Org.generateOrgKeyPair();
+    swim.addTrustedOrg(org_kp.public_key.toBytes());
+
+    const direct_victim = @as([32]u8, @splat(0xB1));
+    const delegated_victim = @as([32]u8, @splat(0xB2));
+    const innocent = @as([32]u8, @splat(0xB3));
+
+    try membership.upsert(aliveTestPeer(direct_victim));
+    swim.recordPeerCertificate(direct_victim, try issueCertWire(org_kp, direct_victim, "direct"));
+    try membership.upsert(aliveTestPeer(delegated_victim));
+    swim.recordPeerCertificate(delegated_victim, try issueDelegatedCertV2Wire(org_kp, issuer_kp, delegated_victim, @as([32]u8, @splat(0x94)), "leaf"));
+    try membership.upsert(aliveTestPeer(innocent));
+    swim.recordPeerCertificate(innocent, try issueCertWire(org_kp, innocent, "innocent"));
+
+    const rev_direct = try Org.issueOrgRevoke(org_kp, direct_victim, 1, 10);
+    const rev_issuer = try Org.issueOrgRevoke(org_kp, issuer_kp.public_key.toBytes(), 2, 11);
+    const forged_innocent = messages.OrgCertRevoke{
+        .org_pubkey = org_kp.public_key.toBytes(),
+        .node_pubkey = innocent,
+        .reason = 2,
+        .lamport = 12,
+        .signature = @as([64]u8, @splat(0)),
+    };
+
+    const epoch_before = core.trust_epoch;
+    swim.replaceRevocations(&.{ rev_direct, rev_issuer, forged_innocent });
+
+    try std.testing.expect(core.trust_epoch != epoch_before);
+    try std.testing.expect(rec.lock_was_free);
+    try std.testing.expectEqual(@as(usize, 2), rec.dead_count);
+    try std.testing.expect(rec.saw(direct_victim));
+    try std.testing.expect(rec.saw(delegated_victim));
+    try std.testing.expect(membership.peers.get(direct_victim).?.state == .dead);
+    try std.testing.expect(membership.peers.get(delegated_victim).?.state == .dead);
+    try std.testing.expect(membership.peers.get(innocent).?.state == .alive);
+    try std.testing.expectEqual(@as(usize, 2), swim.revoked_nodes.items.len);
+    try std.testing.expectEqual(@as(usize, 2), swim.org_revokes.items.len);
+
+    // clearOurOrgCert clears a previously installed node certificate.
+    swim.setOrgCert(@as([messages.ORG_CERT_WIRE_SIZE]u8, @splat(0xC7)));
+    try std.testing.expect(swim.our_org_cert != null);
+    swim.clearOurOrgCert();
+    try std.testing.expect(swim.our_org_cert == null);
+}
+
+test "P0-10: dynamic trusted_orgs (25) and revocations (80) are never silently dropped" {
+    const allocator = std.testing.allocator;
+    var membership = Membership.MembershipTable.init(allocator, 5000);
+    defer membership.deinit();
+
+    var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
+    swim.enableTrust();
+
+    // Add 25 distinct trusted orgs (exceeding the old 16-org cap).
+    var org_kps: [25]Org.OrgKeyPair = undefined;
+    var org_pubs: [25][32]u8 = undefined;
+    for (0..25) |i| {
+        org_kps[i] = Org.generateOrgKeyPair();
+        org_pubs[i] = org_kps[i].public_key.toBytes();
+        swim.addTrustedOrg(org_pubs[i]);
+    }
+    try std.testing.expectEqual(@as(usize, 25), swim.trusted_orgs.items.len);
+    for (org_pubs) |pub_key| {
+        try std.testing.expect(swim.isOrgAuthorizedPeer(pub_key));
+    }
+
+    // replaceTrust with all 25 orgs also retains every single one.
+    swim.replaceTrust(&.{}, &org_pubs);
+    try std.testing.expectEqual(@as(usize, 25), swim.trusted_orgs.items.len);
+    for (org_pubs) |pub_key| {
+        try std.testing.expect(swim.isOrgAuthorizedPeer(pub_key));
+    }
+
+    // Issue and load 80 distinct revocations (exceeding the old 64-entry cap).
+    var revokes: [80]messages.OrgCertRevoke = undefined;
+    for (0..80) |i| {
+        var node_pk = @as([32]u8, @splat(0x50));
+        std.mem.writeInt(u32, node_pk[0..4], @intCast(i + 1), .little);
+        revokes[i] = try Org.issueOrgRevoke(org_kps[i % 25], node_pk, 2, @intCast(i + 1));
+    }
+    swim.replaceRevocations(&revokes);
+    try std.testing.expectEqual(@as(usize, 80), swim.org_revokes.items.len);
+    try std.testing.expectEqual(@as(usize, 80), swim.revoked_nodes.items.len);
+    for (revokes) |rev| {
+        try std.testing.expect(swim.orgRevokesNode(rev.org_pubkey, rev.node_pubkey));
+    }
+}
+
+test {
+    if (comptime is_linux) {
+        _ = BatchUdp;
+    }
 }

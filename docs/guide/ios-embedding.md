@@ -12,7 +12,7 @@ Apple builds pin this post-0.17.0 development toolchain because the 0.17.0
 release has an iOS `std.Io.Threaded.NullFile.fd` compilation regression. The
 pinned toolchain includes the upstream fix without local standard-library patches.
 
-Run these commands on macOS with Zig `0.18.0-dev.253+16d31ceed` and Xcode's command-line tools selected:
+Run these commands on macOS with Zig `0.18.0-dev.1708+99ab0934a` and Xcode's command-line tools selected:
 
 ```bash
 ./scripts/build-apple.sh
@@ -120,7 +120,7 @@ final class MeshSession {
         var length: UInt32 = 0
         let result = data.withUnsafeMutableBufferPointer { payload in
             sender.withUnsafeMutableBufferPointer {
-                meshguard_recv(ctx, payload.baseAddress, &length, $0.baseAddress)
+                meshguard_recv(ctx, payload.baseAddress, UInt32(payload.count), &length, $0.baseAddress)
             }
         }
         if result == 1 { return nil }
@@ -204,11 +204,13 @@ registry. Do not call leave, destroy, or switch from an event-loop callback:
 leave waits for that same thread. Do not block a callback waiting synchronously
 for the host queue, either.
 
-Application-message callbacks do not consume the receive queue. Continue
-draining `meshguard_recv`; once its 64 slots are full, new messages are dropped
-before their callbacks fire. Treat callback and poll observations as the same
-message rather than displaying them twice. Polling alone is usually simpler
-when managing several contexts.
+Application-message callbacks fire independently of the 64-slot `meshguard_recv`
+poll inbox: callback-only hosts do not need to drain `meshguard_recv` and will
+continue receiving messages indefinitely with duplicate suppression intact.
+Messages are also enqueued into `meshguard_recv` whenever inbox space permits;
+if you use both mechanisms on the same context, treat callback and poll
+observations as the same message rather than displaying them twice. Polling
+alone is usually simpler when managing several contexts.
 
 ## iOS lifecycle and network permissions
 
@@ -233,37 +235,43 @@ tunnels do not configure a VPN or TUN interface.
 
 ## Buffer sizes and diagnostics
 
-The ABI uses caller-owned byte buffers rather than packed C structs. Always
-allocate the required capacity before calling; the ABI does not receive a
-buffer-capacity argument for these outputs.
+The v1.0 C-ABI (`meshguard_abi_version() == MESHGUARD_ABI_VERSION`, currently `2`)
+uses caller-owned byte buffers with explicit `out_cap` byte capacities. When an
+output buffer is too small, buffer-writing functions return `-12`
+(`MESHGUARD_ERR_BUFFER_TOO_SMALL`) without overflowing; `meshguard_recv` and
+`meshguard_tunnel_recv` also leave the pending message queued and write the
+required byte length to `*out_len`. Fixed-size binary outputs are
+zero-initialized before writing and encode every multi-byte integer in
+**little-endian**.
 
 | Operation | Required output capacity |
 | --- | --- |
-| Public keys and identity seed | 32 bytes |
-| Base64 public key | 45 bytes, including NUL |
-| Application receive | 1,024-byte payload, 32-byte sender, `uint32_t` length |
+| Public keys and identity seed (`out_cap`) | 32 bytes (`MESHGUARD_PUBKEY_SIZE`) |
+| Base64 public key (`out_cap`) | 45 bytes, including NUL (`MESHGUARD_PUBKEY_B64_SIZE`) |
+| Application receive (`out_cap`) | Up to 1,024-byte payload (`MESHGUARD_MAX_APP_PAYLOAD`), 32-byte sender, `uint32_t` length |
 | Delivery status | 32-byte destination, 12-byte nonce, 1-byte code |
-| Tunnel receive | 1,500-byte payload, 32-byte sender, `uint32_t` length |
+| Tunnel receive (`out_cap`) | Up to 1,500-byte payload (`MESHGUARD_TUNNEL_RECV_BUF_SIZE`), 32-byte sender, `uint32_t` length |
 | Peer list | `max_peers × 32` bytes |
-| Peer information | At least 48 bytes |
-| Debug information and route counters | At least 32 bytes each |
+| Peer information (`out_cap`) | At least 48 bytes (`MESHGUARD_PEER_INFO_SIZE`) |
+| Debug information and route counters (`out_cap`) | At least 32 bytes each (`MESHGUARD_DEBUG_INFO_SIZE` / `MESHGUARD_ROUTE_STATS_SIZE`) |
 
-`meshguard_get_peer_info` writes IPv4 at bytes `0..3`, a big-endian port at
-`4..5`, mesh IPv4 at `6..9`, state at `10`, WireGuard-key presence at `11`,
-the key at `12..43`, connection heuristic at `44`, NAT type at `45`, and relay
-capability at `46`. Byte `47` is reserved and is not written. State values are
-`0` alive, `1` suspected, `2` dead, `3` left; the connection heuristic is
-`0` direct, `1` relayed, `2` unknown. It is not proof of the route used for a
-particular packet.
+`meshguard_get_peer_info` zeroes all 48 bytes before writing: IPv4 at bytes
+`0..3`, a **little-endian** `uint16_t` port at `4..5`, mesh IPv4 at `6..9`,
+state at `10`, WireGuard-key presence at `11`, the key at `12..43`, connection
+heuristic at `44`, NAT type at `45`, relay capability at `46`, and reserved `0`
+at `47`. State values are `0` alive, `1` suspected, `2` dead, `3` left; the
+connection heuristic is `0` direct, `1` relayed, `2` unknown. It is not proof of
+the route used for a particular packet.
 
-`meshguard_debug_info` writes little-endian fields: bound port (`0..1`), total
-peers (`2..3`), alive peers (`4..5`), running flag (`6`), SWIM-present flag (`7`),
-gossip port (`8..9`), membership size (`10..13`), sent packets (`14..17`), decoded
-received packets (`18..21`), raw received packets (`22..25`), and ticks
-(`26..29`). Zero-initialize the buffer; trailing bytes are not written.
-`meshguard_app_route_stats` writes four little-endian `uint64_t` counters:
-direct socket sends, relay socket sends, failed routes, and duplicate drops.
-These are transport counters, not delivery evidence.
+`meshguard_debug_info` zeroes all 32 bytes and writes little-endian fields:
+bound port (`0..1`), total peers (`2..3`), alive peers (`4..5`), running flag
+(`6`), SWIM-present flag (`7`), gossip port (`8..9`), membership size
+(`10..13`), sent packets (`14..17`), decoded received packets (`18..21`), raw
+received packets (`22..25`), ticks (`26..29`), and reserved zero bytes
+(`30..31`).
+`meshguard_app_route_stats` zeroes all 32 bytes and writes four little-endian
+`uint64_t` counters: direct socket sends, relay socket sends, failed routes, and
+duplicate drops. These are transport counters, not delivery evidence.
 
 WireGuard tunnel payloads are limited to **1,396 bytes** because the 1,400-byte
 frame includes a 4-byte framing header. `meshguard_tunnel_open` starts the

@@ -18,16 +18,20 @@
 const std = @import("std");
 const posix = std.posix;
 const builtin = @import("builtin");
-const is_linux = builtin.os.tag == .linux;
-const is_windows = builtin.os.tag == .windows;
-const is_macos = builtin.os.tag == .macos;
-const is_ios = builtin.os.tag == .ios;
+const is_linux = builtin.target.os.tag == .linux;
+const is_windows = builtin.target.os.tag == .windows;
+const is_macos = builtin.target.os.tag == .macos;
+const is_ios = builtin.target.os.tag == .ios;
 const is_darwin = is_macos or is_ios;
+const is_freebsd = builtin.target.os.tag == .freebsd;
+const is_bsd = is_darwin or is_freebsd or
+    builtin.target.os.tag == .openbsd or
+    builtin.target.os.tag == .netbsd or
+    builtin.target.os.tag == .dragonfly;
 const udp = @import("../net/udp.zig");
-const win = if (is_windows) struct {
-    extern "ws2_32" fn ioctlsocket(socket: posix.socket_t, cmd: i32, argp: *u32) c_int;
-    extern "ws2_32" fn closesocket(socket: posix.socket_t) c_int;
-} else struct {};
+const SocketHandle = udp.SocketHandle;
+const win = udp.win;
+const ws2 = udp.ws2;
 
 /// Multicast group for meshguard LAN discovery.
 pub const MULTICAST_GROUP = [4]u8{ 239, 99, 99, 1 };
@@ -35,30 +39,110 @@ pub const MULTICAST_PORT: u16 = 51820;
 const BEACON_MAGIC = "MGLAN";
 const BEACON_SIZE: usize = 5 + 2 + 32 + 2; // 41 bytes
 
-/// Cross-platform IP-level socket option constants for multicast.
-/// Linux, macOS (BSD), and Windows use different values for these options.
-const IP_ADD_MEMBERSHIP: u32 = if (is_linux) 35 else if (is_windows) 12 else if (is_darwin) 12 else 35;
-const IP_MULTICAST_TTL: u32 = if (is_linux) 33 else if (is_windows) 10 else if (is_darwin) 10 else 33;
-const IP_MULTICAST_LOOP: u32 = if (is_linux) 34 else if (is_windows) 11 else if (is_darwin) 11 else 34;
+/// Platform-specific IPv4 multicast sockopt numbers and value sizes.
+/// BSD/Darwin kernels (FreeBSD/macOS/iOS) use 10/11/12 and expect a 1-byte `u_char`
+/// (`u8`) for `IP_MULTICAST_TTL` and `IP_MULTICAST_LOOP`; Linux uses 33/34/35 with
+/// 4-byte `u32`/`c_int`, and Windows uses 10/11/12 with 4-byte `c_int`.
+pub const MulticastOptions = struct {
+    add_membership: u32,
+    multicast_ttl: u32,
+    multicast_loop: u32,
+    ttl_loop_opt_size: usize,
+};
 
-fn linuxSocket(domain: u32, sock_type: u32, protocol: u32) !std.posix.socket_t {
-    const fd = std.c.socket(@intCast(domain), @intCast(sock_type), @intCast(protocol));
-    // Winsock reports failure as INVALID_SOCKET and never sets the C errno.
-    if (comptime is_windows) {
-        if (fd < 0) return error.SocketCreateFailed;
-    }
-    switch (std.posix.errno(fd)) {
-        .SUCCESS => {
-            if (comptime is_windows) {
-                return @as(posix.socket_t, @ptrFromInt(@as(usize, @intCast(fd))));
-            }
-            return @intCast(fd);
+pub fn multicastOptionsForOs(comptime os_tag: std.Target.Os.Tag) MulticastOptions {
+    return switch (os_tag) {
+        .linux => .{
+            .add_membership = 35,
+            .multicast_ttl = 33,
+            .multicast_loop = 34,
+            .ttl_loop_opt_size = @sizeOf(u32),
         },
+        .windows => .{
+            .add_membership = 12,
+            .multicast_ttl = 10,
+            .multicast_loop = 11,
+            .ttl_loop_opt_size = @sizeOf(c_int),
+        },
+        .macos, .ios, .freebsd, .openbsd, .netbsd, .dragonfly => .{
+            .add_membership = 12,
+            .multicast_ttl = 10,
+            .multicast_loop = 11,
+            .ttl_loop_opt_size = @sizeOf(u8),
+        },
+        else => .{
+            .add_membership = 35,
+            .multicast_ttl = 33,
+            .multicast_loop = 34,
+            .ttl_loop_opt_size = @sizeOf(u32),
+        },
+    };
+}
+
+/// Cross-platform IP-level socket option constants for multicast.
+const MCAST_OPTS = multicastOptionsForOs(builtin.target.os.tag);
+const IP_ADD_MEMBERSHIP: u32 = MCAST_OPTS.add_membership;
+const IP_MULTICAST_TTL: u32 = MCAST_OPTS.multicast_ttl;
+const IP_MULTICAST_LOOP: u32 = MCAST_OPTS.multicast_loop;
+
+fn setSocketNonBlocking(sock_fd: SocketHandle) !void {
+    if (comptime is_linux) return; // Set atomically via SOCK_NONBLOCK at socket() creation.
+    if (comptime is_windows) {
+        // winsock2.h: FIONBIO = _IOW('f', 126, u_long). A blocking socket
+        // would stall the event loop in recvBeacons().
+        const FIONBIO: i32 = @bitCast(@as(u32, 0x8004667e));
+        var mode: u32 = 1; // non-blocking
+        if (win.ioctlsocket(sock_fd, FIONBIO, &mode) != 0) return error.SocketCreateFailed;
+    } else {
+        // On BSD/Darwin (FreeBSD, macOS, iOS) and other non-Linux POSIX targets,
+        // set O_NONBLOCK via fcntl so recvBeacons() never stalls the event loop.
+        const flags = posix.system.fcntl(sock_fd, posix.F.GETFL, @as(usize, 0));
+        switch (posix.errno(flags)) {
+            .SUCCESS => {},
+            else => return error.SocketCreateFailed,
+        }
+
+        const rc = posix.system.fcntl(
+            sock_fd,
+            posix.F.SETFL,
+            @as(usize, @intCast(flags)) | @as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK")),
+        );
+        switch (posix.errno(rc)) {
+            .SUCCESS => {},
+            else => return error.SocketCreateFailed,
+        }
+    }
+}
+
+fn createNonBlockingUdpSocket() !SocketHandle {
+    const sock_fd = blk: {
+        if (comptime is_linux) {
+            break :blk try linuxSocket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, 0);
+        } else if (comptime is_windows) {
+            break :blk try linuxSocket(ws2.AF.INET, ws2.SOCK.DGRAM, 0);
+        } else {
+            break :blk try linuxSocket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+        }
+    };
+    errdefer closeSocket(sock_fd);
+    try setSocketNonBlocking(sock_fd);
+    return sock_fd;
+}
+
+fn linuxSocket(domain: u32, sock_type: u32, protocol: u32) !SocketHandle {
+    if (comptime is_windows) {
+        const sock = win.socket(@intCast(domain), @intCast(sock_type), @intCast(protocol));
+        if (sock == win.INVALID_SOCKET) return error.SocketCreateFailed;
+        return @ptrFromInt(sock);
+    }
+    const fd = std.c.socket(@intCast(domain), @intCast(sock_type), @intCast(protocol));
+    switch (std.posix.errno(fd)) {
+        .SUCCESS => return @intCast(fd),
         else => |err| return std.posix.unexpectedErrno(err),
     }
 }
 
-fn closeSocket(fd: posix.socket_t) void {
+fn closeSocket(fd: SocketHandle) void {
     if (comptime is_windows) {
         _ = win.closesocket(fd);
     } else {
@@ -75,7 +159,7 @@ pub const APP_ID_DEFAULT: u16 = 0x5043;
 pub const OnLanPeerFn = *const fn (ctx: *anyopaque, pubkey: [32]u8, addr: [4]u8, gossip_port: u16) void;
 
 pub const LanDiscovery = struct {
-    sock_fd: posix.fd_t,
+    sock_fd: SocketHandle,
     our_pubkey: [32]u8,
     our_gossip_port: u16,
     app_id: u16,
@@ -86,48 +170,15 @@ pub const LanDiscovery = struct {
     /// Initialize LAN discovery: create multicast socket, join group.
     pub fn init(our_pubkey: [32]u8, gossip_port: u16, app_id: u16, on_peer: OnLanPeerFn, ctx: *anyopaque) !LanDiscovery {
         udp.ensureWinsockInit(); // No-op outside Windows.
-        // On Linux, set SOCK_NONBLOCK at creation. On Windows, we'll use ioctlsocket.
-        const sock_fd = blk: {
-            if (comptime is_linux) {
-                break :blk try linuxSocket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, 0);
-            } else {
-                break :blk try linuxSocket(posix.AF.INET, posix.SOCK.DGRAM, 0);
-            }
-        };
+        const sock_fd = try createNonBlockingUdpSocket();
         errdefer {
             closeSocket(sock_fd);
-        }
-
-        // On Windows, set non-blocking via ioctlsocket
-        if (comptime is_windows) {
-            // winsock2.h: FIONBIO = _IOW('f', 126, u_long). A blocking socket
-            // would stall the event loop in recvBeacons().
-            const FIONBIO: i32 = @bitCast(@as(u32, 0x8004667e));
-            var mode: u32 = 1; // non-blocking
-            if (win.ioctlsocket(sock_fd, FIONBIO, &mode) != 0) return error.SocketCreateFailed;
-        } else if (comptime is_darwin) {
-            // On Darwin (macOS/iOS), set non-blocking via fcntl (no SOCK_NONBLOCK at creation)
-            const flags = posix.system.fcntl(sock_fd, posix.F.GETFL, @as(usize, 0));
-            switch (posix.errno(flags)) {
-                .SUCCESS => {},
-                else => return error.SocketCreateFailed,
-            }
-
-            const rc = posix.system.fcntl(
-                sock_fd,
-                posix.F.SETFL,
-                @as(usize, @intCast(flags)) | @as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK")),
-            );
-            switch (posix.errno(rc)) {
-                .SUCCESS => {},
-                else => return error.SocketCreateFailed,
-            }
         }
 
         // Allow address reuse
         const one: c_int = 1;
         if (comptime is_windows) {
-            if (std.c.setsockopt(sock_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int)) != 0) {
+            if (win.setsockopt(sock_fd, ws2.SOL.SOCKET, ws2.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int)) != 0) {
                 return error.SocketCreateFailed;
             }
         } else {
@@ -135,7 +186,7 @@ pub const LanDiscovery = struct {
         }
         if (comptime is_windows) {
             // Winsock has no SO_REUSEPORT; SO_REUSEADDR above covers sharing the port.
-            if (std.c.setsockopt(sock_fd, posix.SOL.SOCKET, posix.SO.BROADCAST, @ptrCast(&one), @sizeOf(c_int)) != 0) {
+            if (win.setsockopt(sock_fd, ws2.SOL.SOCKET, ws2.SO.BROADCAST, @ptrCast(&one), @sizeOf(c_int)) != 0) {
                 return error.SocketCreateFailed;
             }
         } else {
@@ -148,18 +199,13 @@ pub const LanDiscovery = struct {
         }
 
         // Bind to multicast port
-        const bind_addr = posix.sockaddr.in{
-            .family = posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, MULTICAST_PORT),
-            .addr = 0, // INADDR_ANY
-            .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-        };
+        const bind_addr = udp.makeSockaddrIn(.{ 0, 0, 0, 0 }, MULTICAST_PORT);
         if (comptime is_windows) {
-            if (std.c.bind(sock_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)) != 0) {
+            if (win.bind(sock_fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr))) != 0) {
                 return error.AddressInUse;
             }
         } else {
-            if (std.c.bind(sock_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)) != 0) {
+            if (std.c.bind(sock_fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr))) != 0) {
                 return error.AddressInUse;
             }
         }
@@ -173,30 +219,39 @@ pub const LanDiscovery = struct {
             .interface = .{ 0, 0, 0, 0 }, // INADDR_ANY
         };
         if (comptime is_windows) {
-            if (std.c.setsockopt(sock_fd, posix.IPPROTO.IP, IP_ADD_MEMBERSHIP, @ptrCast(&mreq), @sizeOf(@TypeOf(mreq))) != 0) {
+            if (win.setsockopt(sock_fd, ws2.IPPROTO.IP, @intCast(IP_ADD_MEMBERSHIP), @ptrCast(&mreq), @sizeOf(@TypeOf(mreq))) != 0) {
                 return error.SocketCreateFailed;
             }
         } else {
             try posix.setsockopt(sock_fd, posix.IPPROTO.IP, IP_ADD_MEMBERSHIP, std.mem.asBytes(&mreq));
         }
 
-        // Set multicast TTL to 1 (LAN only)
-        const ttl: c_int = 1;
+        // Set multicast TTL to 1 (LAN only).
+        // BSD/Darwin kernels require a 1-byte u_char (u8); Linux uses u32 and Windows uses c_int.
         if (comptime is_windows) {
-            if (std.c.setsockopt(sock_fd, posix.IPPROTO.IP, IP_MULTICAST_TTL, @ptrCast(&ttl), @sizeOf(c_int)) != 0) {
+            const ttl: c_int = 1;
+            if (win.setsockopt(sock_fd, ws2.IPPROTO.IP, @intCast(IP_MULTICAST_TTL), @ptrCast(&ttl), @sizeOf(c_int)) != 0) {
                 return error.SocketCreateFailed;
             }
+        } else if (comptime is_bsd) {
+            const ttl: u8 = 1;
+            try posix.setsockopt(sock_fd, posix.IPPROTO.IP, IP_MULTICAST_TTL, std.mem.asBytes(&ttl));
         } else {
+            const ttl: u32 = 1;
             try posix.setsockopt(sock_fd, posix.IPPROTO.IP, IP_MULTICAST_TTL, std.mem.asBytes(&ttl));
         }
 
-        // Disable loopback (don't receive our own beacons)
-        const loopback: c_int = 0;
+        // Disable loopback (don't receive our own beacons).
         if (comptime is_windows) {
-            if (std.c.setsockopt(sock_fd, posix.IPPROTO.IP, IP_MULTICAST_LOOP, @ptrCast(&loopback), @sizeOf(c_int)) != 0) {
+            const loopback: c_int = 0;
+            if (win.setsockopt(sock_fd, ws2.IPPROTO.IP, @intCast(IP_MULTICAST_LOOP), @ptrCast(&loopback), @sizeOf(c_int)) != 0) {
                 return error.SocketCreateFailed;
             }
+        } else if (comptime is_bsd) {
+            const loopback: u8 = 0;
+            try posix.setsockopt(sock_fd, posix.IPPROTO.IP, IP_MULTICAST_LOOP, std.mem.asBytes(&loopback));
         } else {
+            const loopback: u32 = 0;
             try posix.setsockopt(sock_fd, posix.IPPROTO.IP, IP_MULTICAST_LOOP, std.mem.asBytes(&loopback));
         }
 
@@ -219,41 +274,31 @@ pub const LanDiscovery = struct {
         @memcpy(buf[7..39], &self.our_pubkey);
         std.mem.writeInt(u16, buf[39..41], self.our_gossip_port, .little);
 
-        const dest = posix.sockaddr.in{
-            .family = posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, MULTICAST_PORT),
-            .addr = std.mem.nativeToBig(u32, (@as(u32, MULTICAST_GROUP[0]) << 24) |
-                (@as(u32, MULTICAST_GROUP[1]) << 16) |
-                (@as(u32, MULTICAST_GROUP[2]) << 8) |
-                @as(u32, MULTICAST_GROUP[3])),
-            .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-        };
-
+        const dest = udp.makeSockaddrIn(MULTICAST_GROUP, MULTICAST_PORT);
         if (comptime is_windows) {
-            _ = std.c.sendto(self.sock_fd, buf[0..].ptr, buf.len, 0, @ptrCast(&dest), @sizeOf(posix.sockaddr.in));
+            _ = win.sendto(self.sock_fd, buf[0..].ptr, @intCast(buf.len), 0, @ptrCast(&dest), @sizeOf(@TypeOf(dest)));
         } else {
-            _ = std.c.sendto(self.sock_fd, buf[0..].ptr, buf.len, 0, @ptrCast(&dest), @sizeOf(posix.sockaddr.in));
+            _ = std.c.sendto(self.sock_fd, buf[0..].ptr, buf.len, 0, @ptrCast(&dest), @sizeOf(@TypeOf(dest)));
         }
 
-        const broadcast_dest = posix.sockaddr.in{
-            .family = posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, MULTICAST_PORT),
-            .addr = std.mem.nativeToBig(u32, 0xFFFF_FFFF),
-            .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-        };
-        _ = std.c.sendto(self.sock_fd, buf[0..].ptr, buf.len, 0, @ptrCast(&broadcast_dest), @sizeOf(posix.sockaddr.in));
+        const broadcast_dest = udp.makeSockaddrIn(.{ 255, 255, 255, 255 }, MULTICAST_PORT);
+        if (comptime is_windows) {
+            _ = win.sendto(self.sock_fd, buf[0..].ptr, @intCast(buf.len), 0, @ptrCast(&broadcast_dest), @sizeOf(@TypeOf(broadcast_dest)));
+        } else {
+            _ = std.c.sendto(self.sock_fd, buf[0..].ptr, buf.len, 0, @ptrCast(&broadcast_dest), @sizeOf(@TypeOf(broadcast_dest)));
+        }
     }
 
     /// Check for incoming beacons (non-blocking). Returns number of peers discovered.
     pub fn recvBeacons(self: *LanDiscovery) u32 {
         var count: u32 = 0;
         var buf: [128]u8 = undefined;
-        var src_addr: posix.sockaddr.in = undefined;
-        var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
 
         while (count < 16) { // Max 16 beacons per tick
+            var src_addr: udp.SockAddrIn = undefined;
+            var addr_len: udp.socklen_t = @sizeOf(udp.SockAddrIn);
             const n = if (comptime is_windows) blk: {
-                const rc = std.c.recvfrom(self.sock_fd, buf[0..].ptr, buf.len, 0, @ptrCast(&src_addr), &addr_len);
+                const rc = win.recvfrom(self.sock_fd, buf[0..].ptr, @intCast(buf.len), 0, @ptrCast(&src_addr), &addr_len);
                 if (rc < 0) break;
                 break :blk @as(usize, @intCast(rc));
             } else blk: {
@@ -300,3 +345,128 @@ pub const LanDiscovery = struct {
         closeSocket(self.sock_fd);
     }
 };
+
+// ─── Tests ───
+
+test "P0-14 multicastOptionsForOs returns exact platform sockopt constants and value sizes" {
+    const linux_opts = multicastOptionsForOs(.linux);
+    try std.testing.expectEqual(@as(u32, 35), linux_opts.add_membership);
+    try std.testing.expectEqual(@as(u32, 33), linux_opts.multicast_ttl);
+    try std.testing.expectEqual(@as(u32, 34), linux_opts.multicast_loop);
+    try std.testing.expectEqual(@as(usize, 4), linux_opts.ttl_loop_opt_size);
+
+    inline for ([_]std.Target.Os.Tag{ .freebsd, .macos, .ios }) |bsd_os| {
+        const bsd_opts = multicastOptionsForOs(bsd_os);
+        try std.testing.expectEqual(@as(u32, 12), bsd_opts.add_membership);
+        try std.testing.expectEqual(@as(u32, 10), bsd_opts.multicast_ttl);
+        try std.testing.expectEqual(@as(u32, 11), bsd_opts.multicast_loop);
+        try std.testing.expectEqual(@as(usize, 1), bsd_opts.ttl_loop_opt_size);
+    }
+
+    const win_opts = multicastOptionsForOs(.windows);
+    try std.testing.expectEqual(@as(u32, 12), win_opts.add_membership);
+    try std.testing.expectEqual(@as(u32, 10), win_opts.multicast_ttl);
+    try std.testing.expectEqual(@as(u32, 11), win_opts.multicast_loop);
+    try std.testing.expectEqual(@as(usize, @sizeOf(c_int)), win_opts.ttl_loop_opt_size);
+
+    const host_opts = multicastOptionsForOs(builtin.target.os.tag);
+    try std.testing.expectEqual(host_opts.add_membership, IP_ADD_MEMBERSHIP);
+    try std.testing.expectEqual(host_opts.multicast_ttl, IP_MULTICAST_TTL);
+    try std.testing.expectEqual(host_opts.multicast_loop, IP_MULTICAST_LOOP);
+}
+
+test "P0-14 LAN discovery socket is non-blocking and recvBeacons drains without stalling" {
+    udp.ensureWinsockInit();
+    const sock_fd = try createNonBlockingUdpSocket();
+    errdefer closeSocket(sock_fd);
+
+    if (comptime !is_windows) {
+        const flags = posix.system.fcntl(sock_fd, posix.F.GETFL, @as(usize, 0));
+        try std.testing.expectEqual(posix.E.SUCCESS, posix.errno(flags));
+        const nonblock_bit = @as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK");
+        try std.testing.expect((@as(usize, @intCast(flags)) & nonblock_bit) != 0);
+    }
+
+    var bind_addr = udp.makeSockaddrIn(.{ 127, 0, 0, 1 }, 0);
+    if (comptime is_windows) {
+        try std.testing.expectEqual(@as(c_int, 0), win.bind(sock_fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr))));
+        var bound_len: c_int = @sizeOf(@TypeOf(bind_addr));
+        try std.testing.expectEqual(@as(c_int, 0), win.getsockname(sock_fd, @ptrCast(&bind_addr), &bound_len));
+    } else {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.bind(sock_fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr))));
+        var bound_len: posix.socklen_t = @sizeOf(@TypeOf(bind_addr));
+        try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(sock_fd, @ptrCast(&bind_addr), &bound_len));
+    }
+    const bound_port = std.mem.bigToNative(u16, bind_addr.port);
+    try std.testing.expect(bound_port != 0);
+
+    const Collector = struct {
+        count: u32 = 0,
+        last_pubkey: [32]u8 = @splat(0),
+        last_addr: [4]u8 = .{ 0, 0, 0, 0 },
+        last_port: u16 = 0,
+
+        fn onPeer(raw: *anyopaque, pubkey: [32]u8, addr: [4]u8, gossip_port: u16) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.count += 1;
+            self.last_pubkey = pubkey;
+            self.last_addr = addr;
+            self.last_port = gossip_port;
+        }
+    };
+
+    const our_pk: [32]u8 = @splat(0x11);
+    const peer_pk: [32]u8 = @splat(0x22);
+    var collector = Collector{};
+    var lan = LanDiscovery{
+        .sock_fd = sock_fd,
+        .our_pubkey = our_pk,
+        .our_gossip_port = 51821,
+        .app_id = APP_ID_DEFAULT,
+        .on_peer = Collector.onPeer,
+        .on_peer_ctx = @ptrCast(&collector),
+        .running = std.atomic.Value(bool).init(true),
+    };
+    defer lan.deinit();
+
+    // Empty queue MUST return 0 immediately (non-blocking).
+    try std.testing.expectEqual(@as(u32, 0), lan.recvBeacons());
+
+    var sender = try udp.UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer sender.close();
+
+    // Helper to encode a 41-byte MGLAN beacon.
+    const encodeBeacon = struct {
+        fn make(app_id: u16, pk: [32]u8, port: u16) [BEACON_SIZE]u8 {
+            var b: [BEACON_SIZE]u8 = undefined;
+            @memcpy(b[0..5], BEACON_MAGIC);
+            std.mem.writeInt(u16, b[5..7], app_id, .little);
+            @memcpy(b[7..39], &pk);
+            std.mem.writeInt(u16, b[39..41], port, .little);
+            return b;
+        }
+    }.make;
+
+    // 1. Our own beacon must be ignored; 2. wrong app_id must be ignored; 3. peer beacon accepted.
+    const self_beacon = encodeBeacon(APP_ID_DEFAULT, our_pk, 51821);
+    const other_app = encodeBeacon(0x1234, peer_pk, 51822);
+    const valid_peer = encodeBeacon(APP_ID_DEFAULT, peer_pk, 51829);
+    _ = try sender.sendTo(&self_beacon, .{ 127, 0, 0, 1 }, bound_port);
+    _ = try sender.sendTo(&other_app, .{ 127, 0, 0, 1 }, bound_port);
+    _ = try sender.sendTo(&valid_peer, .{ 127, 0, 0, 1 }, bound_port);
+
+    // Loopback delivery is synchronous on Linux/Windows; allow a short drain retry.
+    var discovered: u32 = 0;
+    for (0..20) |_| {
+        discovered += lan.recvBeacons();
+        if (discovered >= 1) break;
+    }
+    try std.testing.expectEqual(@as(u32, 1), discovered);
+    try std.testing.expectEqual(@as(u32, 1), collector.count);
+    try std.testing.expectEqualSlices(u8, &peer_pk, &collector.last_pubkey);
+    try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &collector.last_addr);
+    try std.testing.expectEqual(@as(u16, 51829), collector.last_port);
+
+    // Subsequent empty drain must return 0 immediately without blocking.
+    try std.testing.expectEqual(@as(u32, 0), lan.recvBeacons());
+}

@@ -21,27 +21,42 @@ export function bindingPayload(publicKey, wgPublicKey) {
 
 // A pass (organization certificate) travels in its 314-byte v2 slot; v1 passes are zero-padded.
 export const PASS_SIZE = 314;
+export const WIRE_PROTOCOL_VERSION = 1;
+export const SWIM_PING = 0x60;
+export const SWIM_PING_REQ = 0x61;
+export const SWIM_ACK = 0x62;
+export const EXT_ORG_CERT = 0x01;
+export const EXT_WG_BINDING = 0x02;
 export function padPass(pass) {
   if (!(pass instanceof Uint8Array) || (pass.length !== 186 && pass.length !== PASS_SIZE)) throw new Error('Invalid pass');
   const out = new Uint8Array(PASS_SIZE); out.set(pass); return out;
 }
 
-// Native SWIM header (50 bytes) followed by exactly one 115-byte self entry, then the
-// optional extensions in wire order: [0x01][314-byte pass], [0x02][wg key][signature].
+// Native v1.0 SWIM header (51 bytes: [type][version=1][32B pubkey][8B seq][8B inc][1B count=1])
+// followed by one 115-byte self entry, then length-prefixed TLV extensions:
+//   [0x01][u16 LE 314][314-byte pass]
+//   [0x02][u16 LE 96][32B wg key][64B signature]
 export function selfAdvertisement(identity, endpoint, type, sequence, incarnation, binding, pass) {
-  const out = new Uint8Array(165 + (pass ? 1 + PASS_SIZE : 0) + (binding ? 97 : 0));
+  const out = new Uint8Array(166 + (pass ? 3 + PASS_SIZE : 0) + (binding ? 3 + 96 : 0));
   const view = new DataView(out.buffer);
-  out[0] = type; out.set(identity.publicKey(), 1);
-  view.setBigUint64(33, sequence, true); view.setBigUint64(41, incarnation, true);
-  out[49] = 1; out.set(identity.publicKey(), 50); out[82] = 1;
-  view.setBigUint64(83, sequence, true);
-  out[91] = 1; out[92] = 4;
-  out.set(endpoint.address.split('.').map(Number), 93);
-  view.setUint16(109, endpoint.port, true);
-  out[111] = 1; out.set(identity.wgPublicKey(), 112); out[164] = 3;
-  let at = 165;
-  if (pass) { out[at] = 1; out.set(pass, at + 1); at += 1 + PASS_SIZE; }
-  if (binding) { out[at] = 2; out.set(identity.wgPublicKey(), at + 1); out.set(binding, at + 33); }
+  out[0] = type; out[1] = WIRE_PROTOCOL_VERSION;
+  out.set(identity.publicKey(), 2);
+  view.setBigUint64(34, sequence, true); view.setBigUint64(42, incarnation, true);
+  out[50] = 1; out.set(identity.publicKey(), 51); out[83] = 1;
+  view.setBigUint64(84, sequence, true);
+  out[92] = 1; out[93] = 4;
+  out.set(endpoint.address.split('.').map(Number), 94);
+  view.setUint16(110, endpoint.port, true);
+  out[112] = 1; out.set(identity.wgPublicKey(), 113); out[165] = 3;
+  let at = 166;
+  if (pass) {
+    out[at] = EXT_ORG_CERT; view.setUint16(at + 1, PASS_SIZE, true);
+    out.set(pass, at + 3); at += 3 + PASS_SIZE;
+  }
+  if (binding) {
+    out[at] = EXT_WG_BINDING; view.setUint16(at + 1, 96, true);
+    out.set(identity.wgPublicKey(), at + 3); out.set(binding, at + 35);
+  }
   return out;
 }
 
@@ -55,10 +70,11 @@ export function parseStatus(frame) {
 }
 
 export function gossipKeys(frame) {
-  if (frame.length < 50 || ![1, 3].includes(frame[0]) || frame.length < 50 + frame[49] * 115) return [];
+  if (frame.length < 51 || ![SWIM_PING, SWIM_ACK].includes(frame[0])
+    || frame[1] !== WIRE_PROTOCOL_VERSION || frame.length < 51 + frame[50] * 115) return [];
   const peers = [];
-  for (let n = 0; n < frame[49]; n++) {
-    const at = 50 + n * 115;
+  for (let n = 0; n < frame[50]; n++) {
+    const at = 51 + n * 115;
     if ([0, 1].includes(frame[at + 32]) && frame[at + 61] === 1) {
       peers.push({ publicKey: frame.slice(at, at + 32), wgPublicKey: frame.slice(at + 62, at + 94) });
     }
@@ -143,7 +159,7 @@ export class MeshguardRelayClient extends EventTarget {
     if (this.socket?.readyState !== WebSocket.OPEN || this.socket.bufferedAmount > 65536) return false;
     this.socket.send(frame); return true;
   }
-  advertise(type = 1, sequence = this.sequence++) {
+  advertise(type = SWIM_PING, sequence = this.sequence++) {
     if (this.endpoint) this.sendRaw(selfAdvertisement(this.identity, this.endpoint, type, sequence, this.incarnation, this.binding, this.pass));
   }
   handshake() {
@@ -155,8 +171,9 @@ export class MeshguardRelayClient extends EventTarget {
       this.identity.completeHandshake(frame); this.ready = true; this.stats.handshakes++;
       this.emit('state', { state: 'connected', endpoint: this.endpoint }); return;
     }
-    if ([1, 3].includes(frame[0]) && frame.length >= 50 && same(frame.slice(1, 33), this.relay.publicKey)) {
-      if (frame[0] === 1) this.advertise(3, new DataView(frame.buffer, frame.byteOffset).getBigUint64(33, true));
+    if ([SWIM_PING, SWIM_ACK].includes(frame[0]) && frame.length >= 51
+      && frame[1] === WIRE_PROTOCOL_VERSION && same(frame.slice(2, 34), this.relay.publicKey)) {
+      if (frame[0] === SWIM_PING) this.advertise(SWIM_ACK, new DataView(frame.buffer, frame.byteOffset).getBigUint64(34, true));
       // Gossip is discovery only. It cannot replace explicitly trusted WG keys.
       for (const peer of gossipKeys(frame)) {
         const trusted = this.peers.get(b64(peer.publicKey));

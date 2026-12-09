@@ -421,18 +421,21 @@ pub fn ntpQuery() ?u64 {
         var socket = Udp.UdpSocket.bind(0) catch continue;
         defer socket.close();
 
-        const addr = posix.sockaddr.in{
-            .family = posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, NTP_PORT),
-            .addr = @bitCast(server),
-            .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-        };
-        if (std.c.connect(socket.fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) != 0) continue;
+        const addr = Udp.makeSockaddrIn(server, NTP_PORT);
+        if (comptime @import("builtin").target.os.tag == .windows) {
+            if (Udp.win.connect(socket.fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) != 0) continue;
+        } else {
+            if (std.c.connect(socket.fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) != 0) continue;
+        }
 
         var origin: [8]u8 = undefined;
         zio().random(&origin);
         const req = buildNtpRequest(origin);
-        if (std.c.sendto(socket.fd, &req, req.len, 0, null, 0) < 0) continue;
+        if (comptime @import("builtin").target.os.tag == .windows) {
+            if (Udp.win.sendto(socket.fd, &req, @intCast(req.len), 0, null, 0) < 0) continue;
+        } else {
+            if (std.c.sendto(socket.fd, &req, req.len, 0, null, 0) < 0) continue;
+        }
 
         if (!(socket.pollRead(2000) catch continue)) continue;
 

@@ -56,8 +56,46 @@ jobs:
           fi
           echo "✓ CHANGELOG.md has entry for $TAG"
 
-  build:
+  # ─── Mandatory test gate: a broken tag must never build or publish ───
+  test:
+    name: Release test gate
     needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsodium-dev iproute2 iputils-ping
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.18.0-dev.1708+99ab0934a
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
+      - name: Unit, FFI and main tests
+        run: zig build test
+
+      - name: WASM build and ABI tests
+        run: zig build wasm wasm-test -Doptimize=ReleaseSmall
+
+      - name: Build native binary and FFI library (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Control endpoint and startup regression checks
+        run: python3 scripts/test-control-startup.py zig-out/bin/meshguard
+
+      - name: Relay forwarding between mobile contexts
+        run: python3 scripts/test-relay.py zig-out/bin/meshguard zig-out/lib/libmeshguard-ffi.so -v
+
+      - name: Linux netns TUN IPv4 + IPv6 E2E test
+        run: sudo python3 scripts/test-tun-e2e.py --binary zig-out/bin/meshguard -v
+
+  build:
+    needs: [validate, test]
     runs-on: [self-hosted, zig]
     strategy:
       matrix:
@@ -98,14 +136,14 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: 0.17.0
+          version: 0.18.0-dev.1708+99ab0934a
           use-cache: false
 
       - name: Check Zig version
         run: |
           ZIG_VERSION="$(zig version)"
-          if [ "$ZIG_VERSION" != "0.17.0" ]; then
-            echo "::error::Expected Zig 0.17.0, got $ZIG_VERSION"
+          if [ "$ZIG_VERSION" != "0.18.0-dev.1708+99ab0934a" ]; then
+            echo "::error::Expected Zig 0.18.0-dev.1708+99ab0934a, got $ZIG_VERSION"
             exit 1
           fi
           echo "✓ Zig $ZIG_VERSION"
@@ -145,7 +183,7 @@ jobs:
 
   apple:
     name: Apple FFI release artifacts
-    needs: validate
+    needs: [validate, test]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -153,10 +191,13 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: 0.18.0-dev.253+16d31ceed
+          version: 0.18.0-dev.1708+99ab0934a
 
       - name: Build Apple libraries and XCFramework
         run: ./scripts/build-apple.sh
+
+      - name: Test Apple consumer linking
+        run: ./scripts/test-apple-link.sh
 
       - name: Upload Apple artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -171,7 +212,7 @@ jobs:
 
   libraries:
     name: Linux, FreeBSD and Android FFI release artifacts
-    needs: validate
+    needs: [validate, test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -179,7 +220,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: 0.17.0
+          version: 0.18.0-dev.1708+99ab0934a
 
       # The runner image provides the Android NDK (ANDROID_NDK_HOME).
       - name: Build library packages
@@ -202,7 +243,7 @@ jobs:
 
   web:
     name: Browser runtime and gateway packages
-    needs: validate
+    needs: [validate, test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -210,7 +251,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: 0.17.0
+          version: 0.18.0-dev.1708+99ab0934a
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -242,7 +283,9 @@ jobs:
   release:
     permissions:
       contents: write
-    needs: [build, apple, libraries, web]
+      id-token: write
+      attestations: write
+    needs: [test, build, apple, libraries, web]
     runs-on: [self-hosted, zig]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -263,6 +306,11 @@ jobs:
       - name: Generate checksums
         working-directory: release
         run: sha256sum -- * > checksums.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
 
       - name: Extract changelog for this version
         run: |

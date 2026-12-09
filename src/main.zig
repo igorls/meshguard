@@ -130,7 +130,7 @@ fn childExitedSuccessfully(term: std.process.Child.Term) bool {
 
 fn isChildStillRunning(child: *std.process.Child) bool {
     const id = child.id orelse return false;
-    const is_win = comptime @import("builtin").os.tag == .windows;
+    const is_win = comptime @import("builtin").target.os.tag == .windows;
     if (is_win) {
         const WaitForSingleObject = struct {
             extern "kernel32" fn WaitForSingleObject(hHandle: std.os.windows.HANDLE, dwMilliseconds: std.os.windows.DWORD) callconv(.winapi) std.os.windows.DWORD;
@@ -636,6 +636,15 @@ fn cmdOrgKeygen(allocator: std.mem.Allocator) !void {
     try writeFormatted(stdout, "Sign nodes with: meshguard org-sign <node.pub> --name <label> [--wg-pubkey <key>]\n", .{});
 }
 
+/// Decode a standard Base64 string into a fixed-size output buffer, verifying
+/// exact decoded length BEFORE writing to `out` (Zig's Decoder.decode does not
+/// bounds-check `dest.len`, so unpadded 44-char strings decode to 33 bytes).
+fn decodeBase64Exact(comptime N: usize, src: []const u8, out: *[N]u8) !void {
+    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(src) catch return error.InvalidBase64;
+    if (decoded_len != N) return error.InvalidLength;
+    std.base64.standard.Decoder.decode(out, src) catch return error.InvalidBase64;
+}
+
 /// Sign a node's public key with the org private key, producing a NodeCertificate.
 fn loadRaw32KeyArg(key_or_path: []const u8, out: *[32]u8) !void {
     var raw_buf: [256]u8 = undefined;
@@ -651,9 +660,7 @@ fn loadRaw32KeyArg(key_or_path: []const u8, out: *[32]u8) !void {
         }
         break :blk std.mem.trim(u8, raw_buf[0..total], "\n\r \t");
     };
-    // The decoder does not bound its output: a 32-byte key is exactly 44 characters.
-    if (key_text.len != lib.identity.Trust.PUBLIC_KEY_B64_LEN) return error.InvalidKey;
-    try std.base64.standard.Decoder.decode(out, key_text);
+    decodeBase64Exact(32, key_text, out) catch return error.InvalidKey;
 }
 
 fn cmdOrgSign(allocator: std.mem.Allocator, node_key_path: []const u8, extra_args: []const []const u8) !void {
@@ -902,22 +909,84 @@ fn cmdOrgRevoke(allocator: std.mem.Allocator, node_key_arg: []const u8, extra_ar
     try stdout.writeStreamingAll(zio(), "\nThis revocation will be broadcast to known peers on next 'meshguard up'.\n");
 }
 
-fn loadPendingOrgRevocations(
+const StartupTrust = struct {
+    authorized_peers: []lib.identity.Trust.AuthorizedPeer = &.{},
+    trusted_orgs: []lib.identity.Trust.TrustedOrg = &.{},
+    org_revocations: []lib.protocol.Messages.OrgCertRevoke = &.{},
+
+    fn deinit(self: *StartupTrust, allocator: std.mem.Allocator) void {
+        for (self.authorized_peers) |peer| allocator.free(peer.name);
+        if (self.authorized_peers.len > 0) allocator.free(self.authorized_peers);
+        for (self.trusted_orgs) |org| allocator.free(org.name);
+        if (self.trusted_orgs.len > 0) allocator.free(self.trusted_orgs);
+        if (self.org_revocations.len > 0) allocator.free(self.org_revocations);
+        self.* = .{};
+    }
+};
+
+const StartupTrustDiag = struct {
+    source: []const u8 = "",
+    err: ?anyerror = null,
+};
+
+/// Load trust lists and pending org revocations at daemon startup, failing closed
+/// on any real filesystem/permission error (treating only `FileNotFound` as empty)
+/// and refusing to start an unconfigured open mesh on non-relay nodes unless
+/// `--open` was explicitly passed (P0-10).
+fn loadStartupTrust(
     allocator: std.mem.Allocator,
     config_dir: []const u8,
-    swim: *lib.discovery.Swim.SwimProtocol,
-    stdout: std.Io.File,
-) !void {
-    const revokes = try lib.identity.Org.loadOrgRevocations(allocator, config_dir);
-    defer allocator.free(revokes);
+    open_mode: bool,
+    is_relay: bool,
+    diag: ?*StartupTrustDiag,
+) !StartupTrust {
+    var result = StartupTrust{};
+    errdefer result.deinit(allocator);
 
-    for (revokes) |rev| {
-        swim.queueOrgCertRevoke(rev);
+    if (!open_mode) {
+        result.authorized_peers = lib.identity.Trust.loadAuthorizedKeys(allocator, config_dir) catch |err| blk: {
+            if (err == error.FileNotFound) break :blk &.{};
+            if (diag) |d| d.* = .{ .source = "authorized_keys/", .err = err };
+            return err;
+        };
+
+        result.trusted_orgs = lib.identity.Trust.loadTrustedOrgs(allocator, config_dir) catch |err| blk: {
+            if (err == error.FileNotFound) break :blk &.{};
+            if (diag) |d| d.* = .{ .source = "trusted_orgs/", .err = err };
+            return err;
+        };
+
+        if (result.authorized_peers.len == 0 and result.trusted_orgs.len == 0 and !is_relay) {
+            return error.EmptyTrustList;
+        }
     }
 
-    if (revokes.len > 0) {
-        try writeFormatted(stdout, "  org revocations: {d} pending broadcast(s)\n", .{revokes.len});
+    result.org_revocations = lib.identity.Org.loadOrgRevocations(allocator, config_dir) catch |err| blk: {
+        if (err == error.FileNotFound) break :blk &.{};
+        if (diag) |d| d.* = .{ .source = "revoked/", .err = err };
+        return err;
+    };
+
+    return result;
+}
+
+/// Load and resolve `services/` policies for `meshguard up`, refusing to start
+/// `--kernel` WireGuard mode when any active policy is configured because kernel
+/// WireGuard bypasses userspace `ServiceFilter` enforcement (P0-14).
+fn loadServiceFilterForUp(
+    config_dir: []const u8,
+    use_kernel_wg: bool,
+    gossip_only: bool,
+    policy_diag: *lib.services.Policy.LoadDiagnostics,
+) !lib.services.Policy.ServiceFilter {
+    const ServicePolicy = lib.services.Policy;
+    var service_filter = try ServicePolicy.ServiceFilter.loadFromDir(config_dir, policy_diag);
+    service_filter.resolveAliases(config_dir);
+    service_filter.resolveOrgNames(config_dir);
+    if (use_kernel_wg and !gossip_only and !service_filter.isAllowAll()) {
+        return error.KernelModeServicePolicyUnsupported;
     }
+    return service_filter;
 }
 
 fn cmdRevoke(allocator: std.mem.Allocator, key_or_name: []const u8) !void {
@@ -1096,7 +1165,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
     try stdout.writeStreamingAll(zio(), "meshguard starting...\n");
     try writeFormatted(stdout, "  mesh IP: {s}\n", .{ip_str});
     try writeFormatted(stdout, "  mesh IPv6: {s}/{d}\n", .{ ip6_str, lib.wireguard.Ip.default_mesh_mask6 });
-    try writeFormatted(stdout, "  interface: {s}\n", .{if (gossip_only) "none" else if (comptime @import("builtin").os.tag == .linux) lib.wireguard.Config.DEFAULT_IFNAME else if (comptime @import("builtin").os.tag == .macos) "utun" else if (comptime @import("builtin").os.tag == .freebsd) "tun" else "wintun"});
+    try writeFormatted(stdout, "  interface: {s}\n", .{if (gossip_only) "none" else if (comptime @import("builtin").target.os.tag == .linux) lib.wireguard.Config.DEFAULT_IFNAME else if (comptime @import("builtin").target.os.tag == .macos) "utun" else if (comptime @import("builtin").target.os.tag == .freebsd) "tun" else "wintun"});
 
     try writeFormatted(stdout, "  mode: {s}\n", .{if (gossip_only) "gossip-only" else if (use_kernel_wg) "kernel" else "userspace"});
 
@@ -1115,9 +1184,44 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
     // Derive WG public key from clamped private key (X25519 base point mult)
     const wg_public_key = std.crypto.dh.X25519.recoverPublicKey(wg_private_key);
 
+    // Validate trust lists and service policies BEFORE creating network
+    // interfaces or binding control sockets, failing closed on I/O errors,
+    // empty non-relay trust without --open (P0-10), malformed policies, or
+    // incompatible --kernel + services/ policies (P0-14).
+    var trust_diag = StartupTrustDiag{};
+    var startup_trust = loadStartupTrust(allocator, config_dir, open_mode, relay_flags.relay, &trust_diag) catch |err| {
+        if (err == error.EmptyTrustList) {
+            try stderr.writeStreamingAll(
+                zio(),
+                "error: refusing to start with an open mesh: no authorized peers or trusted orgs configured\n" ++
+                    "  hint: trust a peer with 'meshguard trust <pubkey>' or an org with 'meshguard trust <org-pubkey> --org'\n" ++
+                    "  hint: pass '--open' explicitly to accept all peers without authentication\n",
+            );
+        } else {
+            try writeFormatted(stderr, "error: refusing to start: failed to read {s}: {s}\n", .{ trust_diag.source, @errorName(err) });
+        }
+        std.process.exit(1);
+    };
+    defer startup_trust.deinit(allocator);
+
+    const ServicePolicy = lib.services.Policy;
+    var policy_diag = ServicePolicy.LoadDiagnostics{};
+    var service_filter = loadServiceFilterForUp(config_dir, use_kernel_wg, gossip_only, &policy_diag) catch |err| {
+        if (err == error.KernelModeServicePolicyUnsupported) {
+            try stderr.writeStreamingAll(
+                zio(),
+                "error: refusing to start: --kernel WireGuard mode bypasses userspace services/ policies\n" ++
+                    "  hint: run in userspace mode (omit --kernel) to enforce services/ policies, or configure nftables/iptables\n",
+            );
+        } else {
+            try writeFormatted(stderr, "error: refusing to start: service policy {f}: {s}\n", .{ &policy_diag, @errorName(err) });
+        }
+        std.process.exit(1);
+    };
+
     // Setup WireGuard interface (kernel or TUN)
     if (use_kernel_wg and !gossip_only) {
-        if (comptime @import("builtin").os.tag != .linux) {
+        if (comptime @import("builtin").target.os.tag != .linux) {
             try stderr.writeStreamingAll(zio(), "error: kernel WireGuard mode is only available on Linux\n");
             std.process.exit(1);
         } else {
@@ -1137,6 +1241,15 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
                 }
                 std.process.exit(1);
             };
+
+            // Assign fd99:6d67::/64 mesh IPv6 address on kernel mg0 interface (P0-3).
+            if (lib.wireguard.RtNetlink.getInterfaceIndex(lib.wireguard.Config.DEFAULT_IFNAME)) |ifindex| {
+                lib.wireguard.RtNetlink.addAddress6(ifindex, mesh_ip6, lib.wireguard.Ip.default_mesh_mask6) catch |err| {
+                    try writeFormatted(stderr, "warning: failed to set WG IPv6 address: {s}\n", .{@errorName(err)});
+                };
+            } else |err| {
+                try writeFormatted(stderr, "warning: failed to query WG ifindex for IPv6: {s}\n", .{@errorName(err)});
+            }
         }
     } else {
         // Userspace mode: create TUN interface and configure IP via rtnetlink
@@ -1156,7 +1269,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             break :blk if (ep.addr6) |addr6|
                 lib.net.Udp.UdpSocket.bindAddr6(addr6, gossip_port) catch {
                     try stderr.writeStreamingAll(zio(), "error: failed to bind gossip port to announced IPv6 address\n");
-                    if (comptime @import("builtin").os.tag == .linux) {
+                    if (comptime @import("builtin").target.os.tag == .linux) {
                         lib.wireguard.Config.teardown(lib.wireguard.Config.DEFAULT_IFNAME) catch {};
                     }
                     std.process.exit(1);
@@ -1164,7 +1277,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             else
                 lib.net.Udp.UdpSocket.bindAddr(ep.addr, gossip_port) catch {
                     try stderr.writeStreamingAll(zio(), "error: failed to bind gossip port to announced address\n");
-                    if (comptime @import("builtin").os.tag == .linux) {
+                    if (comptime @import("builtin").target.os.tag == .linux) {
                         lib.wireguard.Config.teardown(lib.wireguard.Config.DEFAULT_IFNAME) catch {};
                     }
                     std.process.exit(1);
@@ -1172,7 +1285,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
         } else {
             break :blk lib.net.Udp.UdpSocket.bind(gossip_port) catch {
                 try writeFormatted(stderr, "error: failed to bind gossip port {d}\n", .{gossip_port});
-                if (comptime @import("builtin").os.tag == .linux) {
+                if (comptime @import("builtin").target.os.tag == .linux) {
                     lib.wireguard.Config.teardown(lib.wireguard.Config.DEFAULT_IFNAME) catch {};
                 }
                 std.process.exit(1);
@@ -1227,6 +1340,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             .onAppMessage = &wgOnAppMessage,
         },
     );
+    defer swim.deinit();
 
     // Wire control socket to SWIM datagram sender and tick handler
     control.setSendHandler(&swim, &sendControlDatagram);
@@ -1241,7 +1355,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
     control.listen() catch |err| {
         try writeFormatted(stdout, "  control socket: failed ({s})\n", .{@errorName(err)});
         if (control_path != null) {
-            if (comptime @import("builtin").os.tag == .linux) {
+            if (comptime @import("builtin").target.os.tag == .linux) {
                 if (use_kernel_wg and !gossip_only) lib.wireguard.Config.teardown(lib.wireguard.Config.DEFAULT_IFNAME) catch {};
             }
             return err;
@@ -1251,67 +1365,45 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
         try writeFormatted(stdout, "  control socket: {s}\n", .{control.socket_path});
     }
 
-    // Load authorized keys and enable trust enforcement (unless --open)
+    // Apply validated trust lists (loaded fail-closed before socket/interface setup).
     if (!open_mode) {
-        const authorized_peers = lib.identity.Trust.loadAuthorizedKeys(allocator, config_dir) catch &.{};
-        defer {
-            for (authorized_peers) |peer| {
-                allocator.free(peer.name);
-            }
-            allocator.free(authorized_peers);
-        }
-        if (authorized_peers.len > 0) {
-            for (authorized_peers) |peer| {
+        if (startup_trust.authorized_peers.len > 0) {
+            for (startup_trust.authorized_peers) |peer| {
                 swim.addAuthorizedKey(peer.public_key.toBytes());
             }
             swim.enableTrust();
-            try writeFormatted(stdout, "  trust: {d} authorized peer(s)\n", .{authorized_peers.len});
+            try writeFormatted(stdout, "  trust: {d} authorized peer(s)\n", .{startup_trust.authorized_peers.len});
         }
 
-        // Load trusted organizations
-        const trusted_orgs = lib.identity.Trust.loadTrustedOrgs(allocator, config_dir) catch &.{};
-        defer {
-            for (trusted_orgs) |org| {
-                allocator.free(org.name);
-            }
-            allocator.free(trusted_orgs);
-        }
-        if (trusted_orgs.len > 0) {
-            for (trusted_orgs) |org| {
+        if (startup_trust.trusted_orgs.len > 0) {
+            for (startup_trust.trusted_orgs) |org| {
                 swim.addTrustedOrg(org.public_key);
             }
             // Enable trust enforcement when org trust is configured
             if (!swim.enforce_trust) swim.enableTrust();
-            try writeFormatted(stdout, "  org trust: {d} trusted org(s)\n", .{trusted_orgs.len});
+            try writeFormatted(stdout, "  org trust: {d} trusted org(s)\n", .{startup_trust.trusted_orgs.len});
         }
 
         if (!swim.enforce_trust) {
-            if (relay_flags.relay) {
-                // A relay never opens because its trust lists are empty.
-                swim.enableTrust();
-                try stdout.writeStreamingAll(zio(), "  trust: closed, no authorized keys or trusted orgs yet (add them, then reload)\n");
-            } else {
-                try stdout.writeStreamingAll(zio(), "  trust: open, no authorized keys or trusted orgs (--relay refuses everyone instead)\n");
-            }
+            // Only --relay reaches here with empty lists (non-relay failed closed above).
+            swim.enableTrust();
+            try stdout.writeStreamingAll(zio(), "  trust: closed, no authorized keys or trusted orgs yet (add them, then reload)\n");
         }
-
-        trust_reload = .{ .allocator = allocator, .config_dir = config_dir, .stdout = stdout };
-        swim.reload_hook = .{ .ctx = &trust_reload, .run = TrustReload.run };
-        control.reload_flag = &swim.reload_requested;
     } else {
         try stdout.writeStreamingAll(zio(), "  trust: OPEN (accepting all peers)\n");
     }
 
-    // Load service access policies. A malformed policy fails closed: refuse to
-    // start rather than run with an allow-all filter the operator did not write.
-    const ServicePolicy = lib.services.Policy;
-    var policy_diag = ServicePolicy.LoadDiagnostics{};
-    var service_filter = ServicePolicy.ServiceFilter.loadFromDir(config_dir, &policy_diag) catch |err| {
-        try writeFormatted(getStdErr(), "error: refusing to start: service policy {f}: {s}\n", .{ &policy_diag, @errorName(err) });
-        std.process.exit(1);
+    trust_reload = .{
+        .allocator = allocator,
+        .config_dir = config_dir,
+        .stdout = stdout,
+        .service_filter = if (!gossip_only) &service_filter else null,
+        .use_kernel_wg = use_kernel_wg and !gossip_only,
+        .open_mode = open_mode,
     };
-    service_filter.resolveAliases(config_dir);
-    service_filter.resolveOrgNames(config_dir);
+    swim.reload_hook = .{ .ctx = &trust_reload, .run = TrustReload.run };
+    control.reload_flag = &swim.reload_requested;
+
     if (service_filter.global != null or service_filter.peer_count > 0 or service_filter.org_count > 0) {
         try writeFormatted(stdout, "  services: {d} peer, {d} org, {s} global, default={s}\n", .{
             @as(usize, service_filter.peer_count),
@@ -1345,6 +1437,11 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
         if (gossip_socket.setBufferSizes(8 * 1024 * 1024)) |bytes| {
             try writeFormatted(stdout, "  relay socket buffers: {d} KiB\n", .{bytes / 1024});
         }
+    } else if (!gossip_only) {
+        // Tunnel data plane: 4 MiB socket buffers prevent GRO/GSO burst drops and TCP retransmits.
+        if (gossip_socket.setBufferSizes(4 * 1024 * 1024)) |bytes| {
+            try writeFormatted(stdout, "  tunnel socket buffers: {d} KiB\n", .{bytes / 1024});
+        }
     }
     swim.opaque_relay = relay_flags.opaque_relay;
     swim.delivery_status = relay_flags.delivery_status;
@@ -1370,7 +1467,12 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
         try writeFormatted(stdout, "  org cert: {s} (org member)\n", .{cert.getName()});
     } else |_| {}
 
-    try loadPendingOrgRevocations(allocator, config_dir, &swim, stdout);
+    for (startup_trust.org_revocations) |rev| {
+        swim.queueOrgCertRevoke(rev);
+    }
+    if (startup_trust.org_revocations.len > 0) {
+        try writeFormatted(stdout, "  org revocations: {d} pending broadcast(s)\n", .{startup_trust.org_revocations.len});
+    }
 
     // Determine public endpoint: --announce overrides STUN
     if (announce_addr) |addr| {
@@ -1454,9 +1556,9 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             try writeFormatted(stderr, "error: gossip-only loop failed: {s}\n", .{@errorName(err)});
         };
     } else if (use_kernel_wg) {
-        // Kernel mode: SWIM owns the socket
+        // Kernel mode: multiplex SWIM gossip, control socket (status/down/reload), and SIGHUP (P0-14)
         try stdout.writeStreamingAll(zio(), "meshguard is running (kernel WG mode). Press Ctrl+C to stop.\n");
-        swim.run() catch |err| {
+        kernelEventLoop(&swim, &control) catch |err| {
             try writeFormatted(stderr, "error: gossip loop failed: {s}\n", .{@errorName(err)});
         };
     } else {
@@ -1467,7 +1569,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
         wg_handler_ctx.wg_device = &wg_device;
         wg_handler_ctx.use_kernel = false;
 
-        if (comptime @import("builtin").os.tag == .linux) {
+        if (comptime @import("builtin").target.os.tag == .linux) {
             // ─── Linux: TUN device + rtnetlink + multiplexed event loop ───
             var tun_dev = lib.net.Tun.TunDevice.open("mg0") catch |err| {
                 try writeFormatted(stderr, "error: failed to open TUN device: {s}\n", .{@errorName(err)});
@@ -1511,7 +1613,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             userspaceEventLoop(&swim, &wg_device, &gossip_socket, tun_dev, stdout, encrypt_workers, &service_filter, &control) catch |err| {
                 try writeFormatted(stderr, "error: event loop failed: {s}\n", .{@errorName(err)});
             };
-        } else if (comptime @import("builtin").os.tag == .windows) {
+        } else if (comptime @import("builtin").target.os.tag == .windows) {
             // ─── Windows: Wintun adapter + netsh config + simplified event loop ───
             const WintunDev = lib.net.Wintun.WintunDevice;
             const WinCfg = lib.net.WinCfg;
@@ -1555,7 +1657,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             windowsEventLoop(&swim, &wg_device, &gossip_socket, &tun_dev, stdout, &service_filter, &control) catch |err| {
                 try writeFormatted(stderr, "error: event loop failed: {s}\n", .{@errorName(err)});
             };
-        } else if (comptime @import("builtin").os.tag == .macos) {
+        } else if (comptime @import("builtin").target.os.tag == .macos) {
             // ─── macOS: utun device + ifconfig/route config + simplified event loop ───
             const DarwinCfg = lib.net.DarwinCfg;
 
@@ -1603,7 +1705,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
             macosEventLoop(&swim, &wg_device, &gossip_socket, &tun_dev, stdout, &service_filter, &control) catch |err| {
                 try writeFormatted(stderr, "error: event loop failed: {s}\n", .{@errorName(err)});
             };
-        } else if (comptime @import("builtin").os.tag == .freebsd) {
+        } else if (comptime @import("builtin").target.os.tag == .freebsd) {
             // ─── FreeBSD: tun(4) device + ifconfig/route config + poll-based event loop ───
             const FreeBsdCfg = lib.net.FreeBsdCfg;
 
@@ -1663,7 +1765,7 @@ fn cmdUp(allocator: std.mem.Allocator, extra_args: []const []const u8) !void {
     // Cleanup
     try stdout.writeStreamingAll(zio(), "\nmeshguard stopping...\n");
     if (use_kernel_wg) {
-        if (comptime @import("builtin").os.tag == .linux) {
+        if (comptime @import("builtin").target.os.tag == .linux) {
             lib.wireguard.Config.teardown(lib.wireguard.Config.DEFAULT_IFNAME) catch {};
         }
     }
@@ -1759,7 +1861,7 @@ fn cmdConnect(allocator: std.mem.Allocator, extra_args: []const []const u8) !voi
 
     // Stop running service first (otherwise we can't bind the port)
     // Only relevant on Linux where systemd may be managing the service.
-    if (comptime @import("builtin").os.tag == .linux) {
+    if (comptime @import("builtin").target.os.tag == .linux) {
         const was_running = blk: {
             const stat = std.Io.Dir.openFileAbsolute(zio(), "/etc/systemd/system/meshguard.service", .{}) catch break :blk false;
             stat.close(zio());
@@ -2038,7 +2140,7 @@ fn finalizePunch(
     try writeFormatted(stdout, "    meshguard up --seed {s}\n\n", .{peer_ep});
 
     // Check if systemd service exists and offer auto-restart (Linux only)
-    if (comptime @import("builtin").os.tag == .linux) {
+    if (comptime @import("builtin").target.os.tag == .linux) {
         const service_exists = blk: {
             const stat = std.Io.Dir.openFileAbsolute(zio(), "/etc/systemd/system/meshguard.service", .{}) catch break :blk false;
             stat.close(zio());
@@ -2100,7 +2202,7 @@ fn reloadSignalHandler(sig: posix.SIG) callconv(.c) void {
 fn installSignalHandler(swim_ref: *lib.discovery.Swim.SwimProtocol) void {
     g_swim_stop = swim_ref;
 
-    if (comptime @import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) {
+    if (comptime @import("builtin").target.os.tag == .linux or @import("builtin").target.os.tag == .macos or @import("builtin").target.os.tag == .freebsd) {
         const sa: posix.Sigaction = .{
             .handler = .{ .handler = &signalHandler },
             .mask = std.mem.zeroes(@TypeOf(@as(posix.Sigaction, undefined).mask)),
@@ -2114,7 +2216,7 @@ fn installSignalHandler(swim_ref: *lib.discovery.Swim.SwimProtocol) void {
             .flags = 0,
         };
         posix.sigaction(posix.SIG.HUP, &reload_sa, null);
-    } else if (comptime @import("builtin").os.tag == .windows) {
+    } else if (comptime @import("builtin").target.os.tag == .windows) {
         // SetConsoleCtrlHandler for Ctrl+C / console close
         const k32 = struct {
             extern "kernel32" fn SetConsoleCtrlHandler(
@@ -2192,12 +2294,19 @@ fn wgOnPeerJoin(ctx: *anyopaque, peer: *const lib.discovery.Membership.Peer) voi
                     null;
             } else null;
 
-            if (comptime @import("builtin").os.tag == .linux) {
+            if (comptime @import("builtin").target.os.tag == .linux) {
+                const peer_ip6 = if (std.mem.allEqual(u8, &peer.mesh_ip6, 0))
+                    lib.wireguard.Ip.deriveIpv6FromPubkeyBytes(peer.pubkey)
+                else
+                    peer.mesh_ip6;
                 lib.wireguard.Config.addPeer(lib.wireguard.Config.DEFAULT_IFNAME, .{
                     .public_key = wg_key,
                     .endpoint_addr = endpoint_addr,
                     .endpoint_port = if (endpoint_addr != null) peer.wg_port else 0,
-                    .allowed_ips = &.{.{ .addr = peer.mesh_ip, .cidr = 32 }},
+                    .allowed_ips = &.{
+                        lib.wireguard.Netlink.AllowedIp.ipv4(peer.mesh_ip, 32),
+                        lib.wireguard.Netlink.AllowedIp.ipv6(peer_ip6, 128),
+                    },
                     .persistent_keepalive = 25,
                 }) catch {
                     writeFormatted(handler.stdout, "  warning: failed to add WG peer {s}\n", .{ip_str}) catch {};
@@ -2217,6 +2326,7 @@ fn wgOnPeerJoin(ctx: *anyopaque, peer: *const lib.discovery.Membership.Peer) voi
                 writeFormatted(handler.stdout, "  warning: failed to add userspace WG peer {s}\n", .{ip_str}) catch {};
                 return;
             };
+            dev.setPeerOrgPubkey(wg_key, peer.org_pubkey);
 
             // Only one side should initiate. The userspace device keeps a
             // single handshake state per peer, so simultaneous initiation
@@ -2257,7 +2367,7 @@ fn wgOnPeerDead(ctx: *anyopaque, pubkey: [32]u8) void {
     if (handler.use_kernel) {
         if (handler.membership.peers.get(pubkey)) |peer| {
             if (peer.wg_pubkey) |wg_key| {
-                if (comptime @import("builtin").os.tag == .linux) {
+                if (comptime @import("builtin").target.os.tag == .linux) {
                     lib.wireguard.Config.removePeer(lib.wireguard.Config.DEFAULT_IFNAME, wg_key) catch {};
                 }
             }
@@ -2281,12 +2391,19 @@ fn wgOnPeerPunched(ctx: *anyopaque, peer: *const lib.discovery.Membership.Peer, 
         const ip_str = lib.wireguard.Ip.formatIp(peer.mesh_ip, &ip_buf);
 
         if (handler.use_kernel) {
-            if (comptime @import("builtin").os.tag == .linux) {
+            if (comptime @import("builtin").target.os.tag == .linux) {
+                const peer_ip6 = if (std.mem.allEqual(u8, &peer.mesh_ip6, 0))
+                    lib.wireguard.Ip.deriveIpv6FromPubkeyBytes(peer.pubkey)
+                else
+                    peer.mesh_ip6;
                 lib.wireguard.Config.addPeer(lib.wireguard.Config.DEFAULT_IFNAME, .{
                     .public_key = wg_key,
                     .endpoint_addr = endpoint.addr,
                     .endpoint_port = peer.wg_port,
-                    .allowed_ips = &.{.{ .addr = peer.mesh_ip, .cidr = 32 }},
+                    .allowed_ips = &.{
+                        lib.wireguard.Netlink.AllowedIp.ipv4(peer.mesh_ip, 32),
+                        lib.wireguard.Netlink.AllowedIp.ipv6(peer_ip6, 128),
+                    },
                     .persistent_keepalive = 25,
                 }) catch {
                     writeFormatted(handler.stdout, "  warning: failed to update WG peer after punch\n", .{}) catch {};
@@ -2452,12 +2569,9 @@ fn tunReaderPipeline(
                 if (vhdr.gso_type != Offload.GSO_NONE) {
                     // ── ZERO-COPY GSO path ──
                     // Split directly into pool buffers, eliminating the seg_bufs intermediate copy.
-                    // All segments share the same dst IP → one peer lookup for entire GSO batch.
-                    if (ip_data.len < 20) continue;
-                    const dst_ip: [4]u8 = ip_data[16..20].*;
-                    const peer_slot = wg_dev.lookupByMeshIp(dst_ip) orelse continue;
-                    const peer = wg_dev.peers[peer_slot] orelse continue;
-                    if (peer.endpoint_addr[0] == 0) continue;
+                    // All segments share the same dst IP → one locked peer lookup for entire GSO batch (IPv4 + IPv6).
+                    const route = lookupPeerRouteLocked(wg_dev, ip_data) orelse continue;
+                    const peer_slot = route.slot;
 
                     // Ensure we have enough buffers in local cache (up to 64 segments)
                     const max_segs: usize = 64;
@@ -2495,7 +2609,10 @@ fn tunReaderPipeline(
 
                     // Allocate or reuse batch for this peer
                     if (local_batches[peer_slot] == null) {
-                        local_batches[peer_slot] = pool.allocBatch() orelse continue;
+                        local_batches[peer_slot] = pool.allocBatch() orelse {
+                            pool.freeBuffers(pool_indices[0..seg_count]);
+                            continue;
+                        };
                     }
                     touched_peers[peer_slot] = true;
 
@@ -2504,8 +2621,8 @@ fn tunReaderPipeline(
                         const buf_idx = pool_indices[s];
                         var pkt = &pool.buffers[buf_idx];
                         pkt.len = @intCast(seg_sizes[s]);
-                        pkt.endpoint_addr = peer.endpoint_addr;
-                        pkt.endpoint_port = peer.endpoint_port;
+                        pkt.endpoint_addr = route.endpoint_addr;
+                        pkt.endpoint_port = route.endpoint_port;
 
                         const batch_idx = local_batches[peer_slot] orelse {
                             // Batch pool exhausted: drop the remaining segments rather
@@ -2613,24 +2730,12 @@ fn tunReaderIoUring(
                 const ip_data = data[Offload.VNET_HDR_LEN..];
 
                 if (vhdr.gso_type != Offload.GSO_NONE) {
-                    // ── ZERO-COPY GSO path (identical to tunReaderPipeline) ──
-                    if (ip_data.len < 20) {
-                        reader.resubmit(slot, tun_fd) catch {};
-                        continue;
-                    }
-                    const dst_ip: [4]u8 = ip_data[16..20].*;
-                    const peer_slot = wg_dev.lookupByMeshIp(dst_ip) orelse {
+                    // ── ZERO-COPY GSO path (identical to tunReaderPipeline, IPv4 + IPv6) ──
+                    const route = lookupPeerRouteLocked(wg_dev, ip_data) orelse {
                         reader.resubmit(slot, tun_fd) catch {};
                         continue;
                     };
-                    const peer = wg_dev.peers[peer_slot] orelse {
-                        reader.resubmit(slot, tun_fd) catch {};
-                        continue;
-                    };
-                    if (peer.endpoint_addr[0] == 0) {
-                        reader.resubmit(slot, tun_fd) catch {};
-                        continue;
-                    }
+                    const peer_slot = route.slot;
 
                     const max_segs: usize = 64;
                     while (buf_cache_count < max_segs) {
@@ -2670,6 +2775,7 @@ fn tunReaderIoUring(
 
                     if (local_batches[peer_slot] == null) {
                         local_batches[peer_slot] = pool.allocBatch() orelse {
+                            pool.freeBuffers(pool_indices[0..seg_count]);
                             reader.resubmit(slot, tun_fd) catch {};
                             continue;
                         };
@@ -2680,8 +2786,8 @@ fn tunReaderIoUring(
                         const buf_idx = pool_indices[s];
                         var pkt = &pool.buffers[buf_idx];
                         pkt.len = @intCast(seg_sizes[s]);
-                        pkt.endpoint_addr = peer.endpoint_addr;
-                        pkt.endpoint_port = peer.endpoint_port;
+                        pkt.endpoint_addr = route.endpoint_addr;
+                        pkt.endpoint_port = route.endpoint_port;
 
                         const batch_idx = local_batches[peer_slot] orelse {
                             // Batch pool exhausted: drop the remaining segments rather
@@ -2736,6 +2842,30 @@ fn tunReaderIoUring(
     }
 }
 
+/// Route an outbound IPv4 or IPv6 packet to its destination WgDevice peer slot.
+/// Caller MUST hold `wg_dev.lock` (shared or exclusive).
+fn lookupPeerSlotByIpLocked(wg_dev: *const lib.wireguard.Device.WgDevice, ip_pkt: []const u8) ?usize {
+    return wg_dev.lookupByIpPacketLocked(ip_pkt);
+}
+
+/// Snapshot of a peer's routing slot and IPv4 underlay endpoint taken under shared wg_dev.lock.
+const PeerRoute = struct {
+    slot: usize,
+    endpoint_addr: [4]u8,
+    endpoint_port: u16,
+};
+
+/// Thread-safe peer lookup + endpoint snapshot for the TX pipeline (IPv4 + IPv6).
+fn lookupPeerRouteLocked(wg_dev: *lib.wireguard.Device.WgDevice, ip_pkt: []const u8) ?PeerRoute {
+    const route = wg_dev.lookupRouteForPacket(ip_pkt) orelse return null;
+    if (route.endpoint_port == 0 or std.mem.allEqual(u8, &route.endpoint_addr, 0)) return null;
+    return .{
+        .slot = route.slot,
+        .endpoint_addr = route.endpoint_addr,
+        .endpoint_port = route.endpoint_port,
+    };
+}
+
 /// Stage a single IP segment into the per-peer batch.
 fn stageSegment(
     wg_dev: *lib.wireguard.Device.WgDevice,
@@ -2750,10 +2880,8 @@ fn stageSegment(
     const Pipeline = lib.net.Pipeline;
     if (ip_packet.len < 20 or ip_packet.len > 1500) return;
 
-    const dst_ip: [4]u8 = ip_packet[16..20].*;
-    const peer_slot = wg_dev.lookupByMeshIp(dst_ip) orelse return;
-    const peer = wg_dev.peers[peer_slot] orelse return;
-    if (peer.endpoint_addr[0] == 0) return;
+    const route = lookupPeerRouteLocked(wg_dev, ip_packet) orelse return;
+    const peer_slot = route.slot;
 
     // Allocate or reuse batch for this peer
     if (local_batches[peer_slot] == null) {
@@ -2777,8 +2905,8 @@ fn stageSegment(
     // ZERO-COPY: write IP payload at offset 16, leaving room for WG transport header
     @memcpy(pkt.data[Pipeline.WG_HEADER_LEN..][0..ip_packet.len], ip_packet);
     pkt.len = @intCast(ip_packet.len);
-    pkt.endpoint_addr = peer.endpoint_addr;
-    pkt.endpoint_port = peer.endpoint_port;
+    pkt.endpoint_addr = route.endpoint_addr;
+    pkt.endpoint_port = route.endpoint_port;
 
     // Add to batch
     batch.buf_indices[batch.count] = buf_idx;
@@ -2802,26 +2930,35 @@ fn dispatchBatch(
     batch_idx: u16,
 ) void {
     const Pipeline = lib.net.Pipeline;
+    var batch = &pool.batches[batch_idx];
     // SECURITY (H6): shared lock excludes removePeer from zeroing this tunnel
     // mid-use. Outermost on the data path (taken before tx_ring.push_lock).
     wg_dev.lock.lockSharedUncancelable(zio());
     defer wg_dev.lock.unlockShared(zio());
-    var peer = &(wg_dev.peers[peer_slot] orelse return);
-    var batch = &pool.batches[batch_idx];
+    var peer = &(wg_dev.peers[peer_slot] orelse {
+        pool.freeBuffers(batch.buf_indices[0..batch.count]);
+        pool.freeBatch(batch_idx);
+        return;
+    });
     batch.peer_slot = peer_slot;
 
     const tun = &(peer.active_tunnel orelse {
-        // No active tunnel — return resources
-        var i: usize = 0;
-        while (i < batch.count) : (i += 1) {
-            pool.freeBuffers(&.{batch.buf_indices[i]});
-        }
+        // No active tunnel — bulk-return resources
+        pool.freeBuffers(batch.buf_indices[0..batch.count]);
         pool.freeBatch(batch_idx);
         return;
     });
 
-    // 1. Lock per-peer push_lock briefly for nonce assignment + ring insertion
+    // 1. Lock per-peer push_lock briefly for bounded ring check + nonce assignment
     peer.tx_ring.push_lock.lockUncancelable(zio());
+
+    // Reject before reserving nonces if the peer's TxRing is full (no overwrite/leak)
+    if (peer.tx_ring.isFull()) {
+        peer.tx_ring.push_lock.unlock(zio());
+        pool.freeBuffers(batch.buf_indices[0..batch.count]);
+        pool.freeBatch(batch_idx);
+        return;
+    }
 
     // Remember which key set these nonces belong to (see cryptoWorkerPipeline).
     batch.tunnel_generation = tun.generation;
@@ -2833,7 +2970,8 @@ fn dispatchBatch(
     }
 
     // Push batch index into per-peer TxRing (maintains nonce ordering)
-    peer.tx_ring.push(batch_idx);
+    const pushed = peer.tx_ring.tryPush(batch_idx);
+    std.debug.assert(pushed);
 
     peer.tx_ring.push_lock.unlock(zio());
 
@@ -2865,11 +3003,12 @@ fn cryptoWorkerPipeline(
         var peer = &(wg_dev.peers[batch.peer_slot] orelse continue);
         var tun = &(peer.active_tunnel orelse continue);
 
-        // STAGE 2: Encrypt all packets in-place (100% cache-local, no locks)
+        // STAGE 2: Encrypt all packets in-place (100% cache-local, no locks, 1 clock read/batch)
         if (tun.generation == batch.tunnel_generation) {
+            const batch_now_ns = nowAwakeNs();
             for (0..batch.count) |i| {
                 var pkt = &pool.buffers[batch.buf_indices[i]];
-                if (tun.encryptPreassigned(&pkt.data, batch.lengths[i], batch.nonces[i])) |enc_len| {
+                if (tun.encryptPreassignedWithTime(&pkt.data, batch.lengths[i], batch.nonces[i], batch_now_ns)) |enc_len| {
                     pkt.len = @intCast(enc_len);
                 } else {
                     pkt.len = 0; // mark as failed
@@ -2909,10 +3048,26 @@ fn flushPeerTxRing(
     const Pipeline = lib.net.Pipeline;
     const BatchUdp = lib.net.BatchUdp;
 
-    // Track GSO availability — start optimistic, disable on first failure
+    // Track GSO availability atomically across crypto workers (DP-4)
     const GsoState = struct {
-        var available: bool = true;
-        var logged: bool = false;
+        var available = std.atomic.Value(bool).init(true);
+        var logged = std.atomic.Value(bool).init(false);
+
+        fn isTransientErr(err_num: usize) bool {
+            return err_num == @backingInt(posix.E.AGAIN) or
+                err_num == @backingInt(posix.E.INTR) or
+                err_num == @backingInt(posix.E.NOBUFS);
+        }
+
+        fn recordFailure(err_num: usize) void {
+            if (isTransientErr(err_num)) return;
+            available.store(false, .release);
+            if (!logged.swap(true, .acq_rel)) {
+                var err_buf: [128]u8 = undefined;
+                const msg = std.fmt.bufPrint(&err_buf, "  GSO failed: errno={d}, using sendmmsg fallback\n", .{err_num}) catch "  GSO failed\n";
+                writeFdNoErr(2, msg);
+            }
+        }
     };
 
     // Zero-copy GSO sender — builds iovec array pointing into pool buffers
@@ -2927,47 +3082,54 @@ fn flushPeerTxRing(
         // Strict ROB: if next sequential batch isn't Ready, stop!
         if (head_batch.state.load(.acquire) != @backingInt(Pipeline.BatchState.Ready)) break;
 
-        if (GsoState.available and head_batch.count > 1) {
+        var fallback_start: usize = 0;
+        var gso_ok = GsoState.available.load(.acquire);
+        if (gso_ok and head_batch.count > 1) {
             // ── Zero-copy GSO path ──
+            // ZeroCopyGSOSender.append enforces Linux UDP_SEGMENT length invariants
+            // (all non-final segments == segment_size, at most one trailing shorter
+            // segment sealing the burst), returning false whenever we must flush.
+            var chunk_start: usize = 0;
+            var gso_failed = false;
             for (0..head_batch.count) |i| {
                 const pkt = &pool.buffers[head_batch.buf_indices[i]];
-                if (pkt.len > 0) {
-                    if (!gso_tx.append(pkt.data[0..pkt.len])) {
-                        // Buffer full — flush current chunk, reset, continue
+                if (pkt.len == 0) continue;
+
+                if (!gso_tx.append(pkt.data[0..pkt.len])) {
+                    if (gso_tx.used > 0) {
                         const result = gso_tx.sendGSO(udp_fd, peer.endpoint_addr, peer.endpoint_port);
                         if (result.bytes_sent == 0 and result.err != 0) {
-                            // GSO syscall failed — fall through to sendmmsg
-                            GsoState.available = false;
-                            if (!GsoState.logged) {
-                                GsoState.logged = true;
-                                var err_buf: [128]u8 = undefined;
-                                const msg = std.fmt.bufPrint(&err_buf, "  GSO failed: errno={d}, using sendmmsg fallback\n", .{result.err}) catch "  GSO failed\n";
-                                writeFdNoErr(2, msg);
-                            }
+                            GsoState.recordFailure(result.err);
+                            gso_ok = GsoState.available.load(.acquire);
+                            gso_tx.reset();
+                            fallback_start = chunk_start;
+                            gso_failed = true;
                             break;
                         }
                         gso_tx.reset();
-                        _ = gso_tx.append(pkt.data[0..pkt.len]);
+                    }
+                    chunk_start = i;
+                    if (!gso_tx.append(pkt.data[0..pkt.len])) {
+                        // Single packet exceeds GSO chunk: send via sendmmsg fallback
+                        fallback_start = i;
+                        gso_failed = true;
+                        break;
                     }
                 }
             }
 
             // Flush remaining GSO segments for this batch
-            if (GsoState.available and gso_tx.used > 0) {
+            if (!gso_failed and gso_tx.used > 0) {
                 const result = gso_tx.sendGSO(udp_fd, peer.endpoint_addr, peer.endpoint_port);
                 if (result.bytes_sent == 0 and result.err != 0) {
-                    GsoState.available = false;
-                    if (!GsoState.logged) {
-                        GsoState.logged = true;
-                        var err_buf: [128]u8 = undefined;
-                        const msg = std.fmt.bufPrint(&err_buf, "  GSO failed: errno={d}, using sendmmsg fallback\n", .{result.err}) catch "  GSO failed\n";
-                        writeFdNoErr(2, msg);
-                    }
+                    GsoState.recordFailure(result.err);
+                    fallback_start = chunk_start;
+                    gso_failed = true;
                 }
                 gso_tx.reset();
             }
 
-            if (GsoState.available) {
+            if (!gso_failed) {
                 // GSO succeeded — free resources and advance
                 pool.freeBuffers(head_batch.buf_indices[0..head_batch.count]);
                 head_batch.state.store(@backingInt(Pipeline.BatchState.Empty), .release);
@@ -2975,11 +3137,11 @@ fn flushPeerTxRing(
                 peer.tx_ring.advanceHead();
                 continue;
             }
-            // If GSO just failed, fall through to sendmmsg for this batch
+            // If GSO failed mid-batch, fall through to sendmmsg ONLY for unsent segments
         }
 
         // ── sendmmsg fallback path ──
-        for (0..head_batch.count) |i| {
+        for (fallback_start..head_batch.count) |i| {
             const pkt = &pool.buffers[head_batch.buf_indices[i]];
             if (pkt.len > 0) {
                 mmsg_tx.queue(pkt.data[0..pkt.len], peer.endpoint_addr, peer.endpoint_port);
@@ -3034,6 +3196,7 @@ fn dataPlaneWorker(
         if (fds[0].revents & posix.POLL.IN != 0) {
             tx.reset();
             var send_idx: usize = 0;
+            const batch_now_ns = nowAwakeNs();
 
             while (send_idx < BatchUdp.BATCH_SIZE) {
                 const n = posix.read(tun_fd, &tun_buf) catch break;
@@ -3055,18 +3218,18 @@ fn dataPlaneWorker(
                         );
                         for (0..seg_count) |s| {
                             if (send_idx >= BatchUdp.BATCH_SIZE) break;
-                            encryptAndQueue(swim, wg_dev, seg_bufs[s][0..seg_sizes[s]], &encrypt_bufs[send_idx], &relay_bufs[send_idx], &tx, &send_idx);
+                            encryptAndQueue(swim, wg_dev, seg_bufs[s][0..seg_sizes[s]], &encrypt_bufs[send_idx], &relay_bufs[send_idx], &tx, &send_idx, batch_now_ns);
                         }
                     } else {
                         if (ip_data.len < 20) continue;
                         const mutable_data = tun_buf[Offload.VNET_HDR_LEN..n];
                         Offload.completeChecksum(vhdr.*, mutable_data);
-                        encryptAndQueue(swim, wg_dev, mutable_data, &encrypt_bufs[send_idx], &relay_bufs[send_idx], &tx, &send_idx);
+                        encryptAndQueue(swim, wg_dev, mutable_data, &encrypt_bufs[send_idx], &relay_bufs[send_idx], &tx, &send_idx, batch_now_ns);
                     }
                 } else {
                     if (n < 20) continue;
                     const ip_packet = tun_buf[0..n];
-                    encryptAndQueue(swim, wg_dev, ip_packet, &encrypt_bufs[send_idx], &relay_bufs[send_idx], &tx, &send_idx);
+                    encryptAndQueue(swim, wg_dev, ip_packet, &encrypt_bufs[send_idx], &relay_bufs[send_idx], &tx, &send_idx, batch_now_ns);
                 }
             }
 
@@ -3075,7 +3238,8 @@ fn dataPlaneWorker(
     }
 }
 
-/// Encrypt an IP packet and queue it for batch sending.
+/// Encrypt an IPv4 or IPv6 packet and queue it for batch sending.
+/// Holds shared `wg_dev.lock` once across lookup, encryption, and endpoint capture (P0-3, P0-6, DP-2).
 fn encryptAndQueue(
     swim: *lib.discovery.Swim.SwimProtocol,
     wg_dev: *lib.wireguard.Device.WgDevice,
@@ -3084,40 +3248,48 @@ fn encryptAndQueue(
     relay_buf: *[lib.nat.Relay.RELAY_FRAME_HEADER_SIZE + lib.nat.Relay.MAX_RELAY_PAYLOAD]u8,
     tx: *lib.net.BatchUdp.BatchSender,
     send_idx: *usize,
+    now_ns: i128,
 ) void {
-    const dst_ip: [4]u8 = ip_packet[16..20].*;
-    const target_slot = wg_dev.lookupByMeshIp(dst_ip);
-    if (target_slot) |slot| {
-        if (wg_dev.encryptForPeer(slot, ip_packet, encrypt_buf)) |enc_len| {
-            queueWgCiphertextForSlot(swim, wg_dev, slot, encrypt_buf[0..enc_len], relay_buf, tx, send_idx);
-        } else |_| {}
+    const Endpoint = @import("protocol/messages.zig").Endpoint;
+    var identity_key: [32]u8 = undefined;
+    var direct_ep: ?Endpoint = null;
+    var enc_len: usize = 0;
+
+    {
+        wg_dev.lock.lockSharedUncancelable(zio());
+        defer wg_dev.lock.unlockShared(zio());
+        const slot = wg_dev.lookupByIpPacketLocked(ip_packet) orelse return;
+        enc_len = wg_dev.encryptForPeerLocked(slot, ip_packet, encrypt_buf, now_ns) catch return;
+        const peer = if (wg_dev.peers[slot]) |*p| p else return;
+        identity_key = peer.identity_key;
+        direct_ep = peer.endpoint();
     }
+
+    queueWgCiphertext(swim, identity_key, direct_ep, encrypt_buf[0..enc_len], relay_buf, tx, send_idx);
 }
 
-fn queueWgCiphertextForSlot(
+fn queueWgCiphertext(
     swim: *lib.discovery.Swim.SwimProtocol,
-    wg_dev: *lib.wireguard.Device.WgDevice,
-    slot: usize,
+    identity_key: [32]u8,
+    direct_ep: ?@import("protocol/messages.zig").Endpoint,
     payload: []const u8,
     relay_buf: *[lib.nat.Relay.RELAY_FRAME_HEADER_SIZE + lib.nat.Relay.MAX_RELAY_PAYLOAD]u8,
     tx: *lib.net.BatchUdp.BatchSender,
     send_idx: *usize,
 ) void {
-    const peer = wg_dev.peers[slot] orelse return;
-
     var target_nat: lib.protocol.Messages.NatType = .unknown;
     var relay_ep: ?@import("protocol/messages.zig").Endpoint = null;
     swim.membership.lock.lockSharedUncancelable(zio());
-    if (swim.membership.peers.get(peer.identity_key)) |member| target_nat = member.nat_type;
-    relay_ep = relayEndpointForPeer(swim, peer.identity_key);
+    if (swim.membership.peers.get(identity_key)) |member| target_nat = member.nat_type;
+    relay_ep = relayEndpointForPeer(swim, identity_key);
     swim.membership.lock.unlockShared(zio());
 
     const relay_available = relay_ep != null;
-    if (peer.endpoint()) |direct_ep| {
+    if (direct_ep) |ep| {
         const path = lib.nat.Relay.choosePath(swim.our_nat_type, target_nat, true, relay_available);
         if (path == .direct or path == .holepunch or !relay_available) {
-            if (direct_ep.addr6 == null) {
-                tx.queue(payload, direct_ep.addr, direct_ep.port);
+            if (ep.addr6 == null) {
+                tx.queue(payload, ep.addr, ep.port);
                 send_idx.* += 1;
                 return;
             }
@@ -3127,121 +3299,147 @@ fn queueWgCiphertextForSlot(
 
     if (relay_ep) |ep| {
         if (ep.addr6 != null) return;
-        const relay_len = lib.nat.Relay.encodeRelayData(relay_buf, swim.our_pubkey, peer.identity_key, payload) catch return;
+        const relay_len = lib.nat.Relay.encodeRelayData(relay_buf, swim.our_pubkey, identity_key, payload) catch return;
         tx.queue(relay_buf[0..relay_len], ep.addr, ep.port);
         send_idx.* += 1;
     }
 }
 
+const RX_DECRYPT_BATCH: usize = 128;
+
+/// Build virtio_net_hdr + updated IP/TCP header for a coalesced GSO super-packet.
+/// Preserves the final segment's TCP PSH flag and populates the partial pseudo-header
+/// checksum expected by VIRTIO_NET_HDR_F_NEEDS_CSUM.
+fn prepareCoalescedHeader(
+    first_pkt: []const u8,
+    last_pkt: []const u8,
+    iph_len: usize,
+    tcph_len: usize,
+    total_len: usize,
+    first_seg_payload: usize,
+    vhdr_out: *[lib.net.Offload.VNET_HDR_LEN]u8,
+    hdr_out: *[120]u8,
+) usize {
+    const Offload = lib.net.Offload;
+    const headers_len = iph_len + tcph_len;
+    const ip_version = first_pkt[0] >> 4;
+
+    @memcpy(hdr_out[0..headers_len], first_pkt[0..headers_len]);
+
+    // Preserve PSH (0x08) from the final coalesced segment so interactive TCP streams don't stall.
+    hdr_out[iph_len + 13] |= last_pkt[iph_len + 13] & 0x08;
+
+    const protocol: u8 = if (ip_version == 4) first_pkt[9] else first_pkt[6];
+    if (ip_version == 4) {
+        std.mem.writeInt(u16, hdr_out[2..4], @intCast(total_len), .big);
+        hdr_out[10] = 0;
+        hdr_out[11] = 0;
+        const ip_csum = ~Offload.inetChecksum(hdr_out[0..iph_len], 0);
+        std.mem.writeInt(u16, hdr_out[10..12], ip_csum, .big);
+
+        const partial = Offload.pseudoHeaderChecksumFolded(protocol, hdr_out[12..16], hdr_out[16..20], 0);
+        std.mem.writeInt(u16, hdr_out[iph_len + 16 ..][0..2], partial, .big);
+    } else {
+        std.mem.writeInt(u16, hdr_out[4..6], @intCast(total_len - 40), .big);
+        const partial = Offload.pseudoHeaderChecksumFolded(protocol, hdr_out[8..24], hdr_out[24..40], 0);
+        std.mem.writeInt(u16, hdr_out[iph_len + 16 ..][0..2], partial, .big);
+    }
+
+    const vhdr = Offload.makeGSOHeader(
+        protocol,
+        ip_version == 6,
+        @intCast(iph_len),
+        @intCast(tcph_len),
+        @intCast(first_seg_payload),
+    );
+    @memcpy(vhdr_out, std.mem.asBytes(&vhdr));
+    return headers_len;
+}
+
 /// Write decrypted packets to TUN, coalescing consecutive same-flow TCP
-/// segments into GSO super-packets to reduce TUN write syscalls.
-///
-/// For a batch of N packets where many are same-flow TCP, this can reduce
-/// syscalls from N to ~1, since the kernel segments the super-packet for us.
+/// segments into GSO super-packets via zero-copy scatter-gather `writev`
+/// (`[virtio_net_hdr, modified_ip_tcp_hdr, seg0_payload, seg1_payload, ...]`).
+/// Eliminates the 64 KiB stack `super_pkt` buffer and payload memcpy while
+/// preserving trailing PSH and enforcing GSO segment-size invariants.
 fn writeCoalescedToTun(
     tun_dev: *const lib.net.Tun.TunDevice,
-    storage: *const [64][1500]u8,
-    lens: *const [64]usize,
+    storage: []const [1500]u8,
+    lens: []const usize,
     n: usize,
 ) void {
     const Offload = lib.net.Offload;
+    var iovs: [2 + RX_DECRYPT_BATCH]posix.iovec_const = undefined;
 
     var i: usize = 0;
     while (i < n) {
         const pkt_a = storage[i][0..lens[i]];
 
-        // Try to coalesce consecutive packets
+        // Try to coalesce consecutive same-flow TCP packets via scatter-gather writev
         if (pkt_a.len >= 40) {
-            var coalesce_end = i;
-            var total_payload: usize = 0;
-            var first_seg_payload: usize = 0;
+            const ip_version = pkt_a[0] >> 4;
+            const iph_len: usize = if (ip_version == 4)
+                @as(usize, pkt_a[0] & 0x0F) * 4
+            else if (ip_version == 6)
+                40
+            else
+                0;
 
-            // Check how many consecutive packets can coalesce with pkt_a
-            var j: usize = i + 1;
-            while (j < n) : (j += 1) {
-                const prev = storage[coalesce_end][0..lens[coalesce_end]];
-                const curr = storage[j][0..lens[j]];
-                const payload_b = Offload.canCoalesceTCP(prev, curr);
-                if (payload_b == 0) break;
-                if (coalesce_end == i) {
-                    // Record first segment's payload size for gso_size
-                    const ip_version = pkt_a[0] >> 4;
-                    var iph_len: usize = undefined;
-                    if (ip_version == 4) {
-                        iph_len = @as(usize, pkt_a[0] & 0x0F) * 4;
-                    } else {
-                        iph_len = 40;
-                    }
-                    const tcph_len = @as(usize, pkt_a[iph_len + 12] >> 4) * 4;
-                    first_seg_payload = pkt_a.len - iph_len - tcph_len;
-                    total_payload = first_seg_payload;
-                }
-                total_payload += payload_b;
-                coalesce_end = j;
-            }
-
-            if (coalesce_end > i and first_seg_payload > 0) {
-                // Coalesce: build super-packet = headers of pkt_a + all payloads
-                const ip_version = pkt_a[0] >> 4;
-                var iph_len: usize = undefined;
-                if (ip_version == 4) {
-                    iph_len = @as(usize, pkt_a[0] & 0x0F) * 4;
-                } else {
-                    iph_len = 40;
-                }
+            if (iph_len >= 20 and pkt_a.len >= iph_len + 20) {
                 const tcph_len = @as(usize, pkt_a[iph_len + 12] >> 4) * 4;
                 const headers_len = iph_len + tcph_len;
-                const total_len = headers_len + total_payload;
+                if (tcph_len >= 20 and headers_len <= 120 and pkt_a.len > headers_len) {
+                    const first_seg_payload = pkt_a.len - headers_len;
+                    var total_payload = first_seg_payload;
+                    var coalesce_end = i;
 
-                if (total_len <= 65535) {
-                    // Build the super-packet in a stack buffer
-                    var super_pkt: [65535]u8 = undefined;
-                    @memcpy(super_pkt[0..headers_len], pkt_a[0..headers_len]);
+                    var j: usize = i + 1;
+                    while (j < n and (j - i) < RX_DECRYPT_BATCH) : (j += 1) {
+                        const prev = storage[coalesce_end][0..lens[coalesce_end]];
+                        const curr = storage[j][0..lens[j]];
+                        const payload_b = Offload.canCoalesceTCP(prev, curr);
+                        if (payload_b == 0) break;
+                        // GSO requires all non-final segments == gso_size and final <= gso_size.
+                        if (payload_b > first_seg_payload) break;
+                        if (headers_len + total_payload + payload_b > 65535) break;
 
-                    // Copy payloads from all segments
-                    var off: usize = headers_len;
-                    var k: usize = i;
-                    while (k <= coalesce_end) : (k += 1) {
-                        const seg = storage[k][0..lens[k]];
-                        const seg_payload = seg[headers_len..];
-                        @memcpy(super_pkt[off..][0..seg_payload.len], seg_payload);
-                        off += seg_payload.len;
+                        total_payload += payload_b;
+                        coalesce_end = j;
+
+                        // Shorter segment or trailing PSH must terminate this GSO super-packet.
+                        if (payload_b < first_seg_payload or (curr[iph_len + 13] & 0x08) != 0) break;
                     }
 
-                    // Fix IP total length and last segment's TCP flags (PSH)
-                    if (ip_version == 4) {
-                        std.mem.writeInt(u16, super_pkt[2..4], @intCast(total_len), .big);
-                        // Recalculate IP checksum
-                        super_pkt[10] = 0;
-                        super_pkt[11] = 0;
-                        var csum: u32 = 0;
-                        var ci: usize = 0;
-                        while (ci < iph_len) : (ci += 2) {
-                            csum += @as(u32, super_pkt[ci]) << 8 | @as(u32, super_pkt[ci + 1]);
+                    if (coalesce_end > i) {
+                        const total_len = headers_len + total_payload;
+                        var vhdr_bytes: [Offload.VNET_HDR_LEN]u8 = undefined;
+                        var hdr_buf: [120]u8 = undefined;
+                        const last_pkt = storage[coalesce_end][0..lens[coalesce_end]];
+                        _ = prepareCoalescedHeader(
+                            pkt_a,
+                            last_pkt,
+                            iph_len,
+                            tcph_len,
+                            total_len,
+                            first_seg_payload,
+                            &vhdr_bytes,
+                            &hdr_buf,
+                        );
+
+                        iovs[0] = .{ .base = &vhdr_bytes, .len = Offload.VNET_HDR_LEN };
+                        iovs[1] = .{ .base = &hdr_buf, .len = headers_len };
+                        var iov_count: usize = 2;
+                        var k: usize = i;
+                        while (k <= coalesce_end) : (k += 1) {
+                            const seg = storage[k][0..lens[k]];
+                            const seg_payload = seg[headers_len..];
+                            iovs[iov_count] = .{ .base = seg_payload.ptr, .len = seg_payload.len };
+                            iov_count += 1;
                         }
-                        while (csum > 0xFFFF) csum = (csum & 0xFFFF) + (csum >> 16);
-                        const ip_csum = ~@as(u16, @intCast(csum & 0xFFFF));
-                        super_pkt[10] = @intCast(ip_csum >> 8);
-                        super_pkt[11] = @intCast(ip_csum & 0xFF);
-                    } else {
-                        std.mem.writeInt(u16, super_pkt[4..6], @intCast(total_len - 40), .big);
+                        writevFdNoErr(tun_dev.fd, iovs[0..iov_count]);
+
+                        i = coalesce_end + 1;
+                        continue;
                     }
-
-                    // Build GSO header
-                    const protocol: u8 = if (ip_version == 4) pkt_a[9] else pkt_a[6];
-                    const vhdr = Offload.makeGSOHeader(
-                        protocol,
-                        ip_version == 6,
-                        @intCast(iph_len),
-                        @intCast(tcph_len),
-                        @intCast(first_seg_payload),
-                    );
-
-                    // Write super-packet with GSO header to TUN
-                    tun_dev.writeGSO(vhdr, super_pkt[0..total_len]) catch {};
-
-                    i = coalesce_end + 1;
-                    continue;
                 }
             }
         }
@@ -3255,6 +3453,38 @@ fn writeCoalescedToTun(
         writevFdNoErr(tun_dev.fd, iov[0..]);
         i += 1;
     }
+}
+
+/// Flush all currently buffered decrypted packets to the Linux TUN device and reset `n_decrypted`.
+fn flushDecryptedToTun(
+    tun_dev: *const lib.net.Tun.TunDevice,
+    storage: []const [1500]u8,
+    lens: []const usize,
+    n_decrypted: *usize,
+) void {
+    const count = n_decrypted.*;
+    if (count == 0) return;
+    if (tun_dev.vnet_hdr) {
+        writeCoalescedToTun(tun_dev, storage, lens, count);
+    } else {
+        for (0..count) |d| {
+            writeFdNoErr(tun_dev.fd, storage[d][0..lens[d]]);
+        }
+    }
+    n_decrypted.* = 0;
+}
+
+/// Check service policy while avoiding membership lock + org lookup whenever
+/// the filter is allow-all or has no org-scoped policies (DP-2).
+inline fn serviceFilterAllowsPacket(
+    sf: *const lib.services.Policy.ServiceFilter,
+    membership: *lib.discovery.Membership.MembershipTable,
+    identity_key: [32]u8,
+    ip_pkt: []const u8,
+) bool {
+    if (sf.isAllowAll()) return true;
+    const org_pk = if (sf.hasOrgPolicies()) orgPubkeyLocked(membership, identity_key) else null;
+    return sf.allowPacket(identity_key, org_pk, ip_pkt);
 }
 
 /// Read a peer's org pubkey from the membership table under a shared lock.
@@ -3295,25 +3525,45 @@ fn sendWgCiphertextToPeer(
     payload: []const u8,
     preferred_relay: ?@import("protocol/messages.zig").Endpoint,
 ) bool {
+    const Endpoint = @import("protocol/messages.zig").Endpoint;
     if (preferred_relay) |ep| {
         return sendRelayFrameToEndpoint(swim, udp_sock, target_pubkey, payload, ep);
     }
 
-    const relay_ep = preferred_relay orelse relayEndpointForPeer(swim, target_pubkey);
-    const relay_available = relay_ep != null;
-
-    if (wg_dev.findByIdentity(target_pubkey)) |slot| {
-        if (wg_dev.peers[slot]) |peer| {
-            if (peer.endpoint()) |direct_ep| {
-                const path: lib.nat.Relay.RelayPath = if (swim.membership.peers.get(target_pubkey)) |member|
-                    lib.nat.Relay.choosePath(swim.our_nat_type, member.nat_type, true, relay_available)
-                else
-                    .direct;
-                if (path == .direct or path == .holepunch or !relay_available) {
-                    _ = udp_sock.sendToEndpoint(payload, direct_ep) catch return false;
-                    return true;
-                }
+    // Snapshot peer endpoint under wg_dev.lock BEFORE locking membership (consistent lock order).
+    var direct_ep: ?Endpoint = null;
+    {
+        wg_dev.lock.lockSharedUncancelable(zio());
+        defer wg_dev.lock.unlockShared(zio());
+        if (wg_dev.findByIdentity(target_pubkey)) |slot| {
+            if (wg_dev.peers[slot]) |peer| {
+                direct_ep = peer.endpoint();
             }
+        }
+    }
+
+    var relay_ep: ?Endpoint = null;
+    var target_nat: lib.protocol.Messages.NatType = .unknown;
+    var has_member = false;
+    {
+        swim.membership.lock.lockSharedUncancelable(zio());
+        defer swim.membership.lock.unlockShared(zio());
+        relay_ep = relayEndpointForPeer(swim, target_pubkey);
+        if (swim.membership.peers.get(target_pubkey)) |member| {
+            target_nat = member.nat_type;
+            has_member = true;
+        }
+    }
+
+    const relay_available = relay_ep != null;
+    if (direct_ep) |ep| {
+        const path: lib.nat.Relay.RelayPath = if (has_member)
+            lib.nat.Relay.choosePath(swim.our_nat_type, target_nat, true, relay_available)
+        else
+            .direct;
+        if (path == .direct or path == .holepunch or !relay_available) {
+            _ = udp_sock.sendToEndpoint(payload, ep) catch return false;
+            return true;
         }
     }
 
@@ -3330,8 +3580,68 @@ fn sendWgCiphertextForSlot(
     slot: usize,
     payload: []const u8,
 ) bool {
-    const peer = wg_dev.peers[slot] orelse return false;
-    return sendWgCiphertextToPeer(swim, wg_dev, udp_sock, peer.identity_key, payload, null);
+    const identity_key: [32]u8 = blk: {
+        wg_dev.lock.lockSharedUncancelable(zio());
+        defer wg_dev.lock.unlockShared(zio());
+        const peer = wg_dev.peers[slot] orelse return false;
+        break :blk peer.identity_key;
+    };
+    return sendWgCiphertextToPeer(swim, wg_dev, udp_sock, identity_key, payload, null);
+}
+
+const WG_MAINTENANCE_INTERVAL_NS: i128 = std.time.ns_per_s; // 1 second
+
+/// Periodic WireGuard tunnel maintenance (P0-5):
+///   1. Expires and zeroes stale `previous_tunnel` / `next_tunnel` past REJECT_AFTER_TIME (180s)
+///      (promoting a valid `next_tunnel` if `active_tunnel` expired), and
+///   2. Initiates 120s proactive rekey handshakes (respecting the 5s per-peer rate limit)
+///      for peers whose active tunnel reached REKEY_AFTER_TIME (120s) or REKEY_AFTER_MESSAGES.
+/// Generated 148-byte handshake initiations are transmitted to each peer's current endpoint
+/// or relay outside `wg_dev.lock`. Returns the number of rekey initiations generated.
+fn tickWgRekeyAndExpiry(
+    swim: *lib.discovery.Swim.SwimProtocol,
+    wg_dev: *lib.wireguard.Device.WgDevice,
+    udp_sock: *lib.net.Udp.UdpSocket,
+    now_ns: i128,
+) usize {
+    var rekey_buf: [lib.wireguard.Device.MAX_PEERS]lib.wireguard.Device.RekeyInitiation = undefined;
+    const count = wg_dev.tickRekey(&rekey_buf, now_ns);
+    for (rekey_buf[0..count]) |*entry| {
+        const init_bytes = std.mem.asBytes(&entry.initiation);
+        _ = sendWgCiphertextToPeer(swim, wg_dev, udp_sock, entry.identity_key, init_bytes, null);
+    }
+    return count;
+}
+
+/// Initiate WireGuard handshakes for peers that currently lack a live active tunnel
+/// without holding `wg_dev.lock` across network I/O.
+fn initiateMissingTunnels(
+    swim: *lib.discovery.Swim.SwimProtocol,
+    wg_dev: *lib.wireguard.Device.WgDevice,
+    udp_sock: *lib.net.Udp.UdpSocket,
+    now_ns: i128,
+) void {
+    var missing: [lib.wireguard.Device.MAX_PEERS]usize = undefined;
+    var n_missing: usize = 0;
+    {
+        wg_dev.lock.lockSharedUncancelable(zio());
+        defer wg_dev.lock.unlockShared(zio());
+        for (&wg_dev.peers, 0..) |*slot, i| {
+            if (slot.*) |*peer| {
+                const has_live = if (peer.active_tunnel) |*t| t.isValidAt(now_ns) else false;
+                if (!has_live) {
+                    missing[n_missing] = i;
+                    n_missing += 1;
+                }
+            }
+        }
+    }
+    for (missing[0..n_missing]) |slot| {
+        if (wg_dev.initiateHandshakeAt(slot, now_ns)) |init_msg| {
+            const init_bytes = std.mem.asBytes(&init_msg);
+            _ = sendWgCiphertextForSlot(swim, wg_dev, udp_sock, slot, init_bytes);
+        } else |_| {}
+    }
 }
 
 fn processRelayedWgPacket(
@@ -3341,33 +3651,32 @@ fn processRelayedWgPacket(
     swim: *lib.discovery.Swim.SwimProtocol,
     udp_sock: *lib.net.Udp.UdpSocket,
     stdout: std.Io.File,
-    decrypt_storage: *[64][1500]u8,
-    decrypt_lens: *[64]usize,
-    decrypt_slots: *[64]usize,
+    decrypt_storage: [][1500]u8,
+    decrypt_lens: []usize,
     n_decrypted: *usize,
     service_filter: *const lib.services.Policy.ServiceFilter,
+    batch_now_ns: i128,
 ) void {
     if (!swim.isAllowedRelayParticipant(frame.sender_pubkey)) return;
     if (!swim.isAllowedRelayParticipant(frame.target_pubkey)) return;
-    if (!swim.relay_limiter.allow(frame.sender_pubkey, nowAwakeNs())) return;
+    if (!swim.relay_limiter.allow(frame.sender_pubkey, batch_now_ns)) return;
 
     const Device = lib.wireguard.Device;
     switch (Device.PacketType.classify(frame.payload)) {
         .wg_transport => {
-            if (n_decrypted.* < 64) {
-                if (wg_dev.decryptTransport(frame.payload, &decrypt_storage[n_decrypted.*])) |result| {
-                    const org_pk = orgPubkeyLocked(swim.membership, result.identity_key);
-                    if (!service_filter.allowPacket(result.identity_key, org_pk, decrypt_storage[n_decrypted.*][0..result.len])) return;
-                    decrypt_lens[n_decrypted.*] = result.len;
-                    decrypt_slots[n_decrypted.*] = result.slot;
-                    n_decrypted.* += 1;
+            if (n_decrypted.* < decrypt_storage.len) {
+                if (wg_dev.decryptTransportWithTime(frame.payload, &decrypt_storage[n_decrypted.*], batch_now_ns)) |result| {
+                    if (result.len > 0 and serviceFilterAllowsPacket(service_filter, swim.membership, result.identity_key, decrypt_storage[n_decrypted.*][0..result.len])) {
+                        decrypt_lens[n_decrypted.*] = result.len;
+                        n_decrypted.* += 1;
+                    }
                 } else |_| {}
             }
         },
         .wg_handshake_init => {
             if (frame.payload.len >= @sizeOf(lib.wireguard.Noise.HandshakeInitiation)) {
                 const msg: *const lib.wireguard.Noise.HandshakeInitiation = @ptrCast(@alignCast(frame.payload.ptr));
-                if (wg_dev.handleInitiation(msg, relay_endpoint.addr)) |hs_result| {
+                if (wg_dev.handleInitiationAt(msg, relay_endpoint.addr, batch_now_ns)) |hs_result| {
                     const resp_bytes = std.mem.asBytes(&hs_result.response);
                     _ = sendWgCiphertextToPeer(swim, wg_dev, udp_sock, frame.sender_pubkey, resp_bytes, relay_endpoint);
                     writeFormatted(stdout, "  WG handshake: responded via relay\n", .{}) catch {};
@@ -3377,7 +3686,7 @@ fn processRelayedWgPacket(
         .wg_handshake_resp => {
             if (frame.payload.len >= @sizeOf(lib.wireguard.Noise.HandshakeResponse)) {
                 const msg: *const lib.wireguard.Noise.HandshakeResponse = @ptrCast(@alignCast(frame.payload.ptr));
-                if (wg_dev.handleResponse(msg)) |_| {
+                if (wg_dev.handleResponseWithTime(msg, batch_now_ns)) |_| {
                     writeFormatted(stdout, "  WG handshake: completed via relay\n", .{}) catch {};
                 } else |_| {}
             }
@@ -3407,21 +3716,17 @@ fn decryptRxWorker(
 ) void {
     const Offload = lib.net.Offload;
 
-    // Per-worker decrypt buffer
+    // Per-worker private packet + decrypt buffers (copy-out prevents slot-reuse races)
+    var pkt_buf: [2048]u8 = undefined;
     var out_buf: [1500]u8 = undefined;
 
     while (running.load(.acquire)) {
-        const result = decrypt_q.pop() orelse break; // null = closed
+        const pkt_len = decrypt_q.pop(&pkt_buf) orelse break; // null = closed
 
-        const pkt = decrypt_q.getPacket(result.idx);
-        if (wg_dev.decryptTransport(pkt, &out_buf)) |dec| {
+        if (wg_dev.decryptTransportWithTime(pkt_buf[0..pkt_len], &out_buf, nowAwakeNs())) |dec| {
+            if (dec.len == 0) continue; // WireGuard keepalive (already promoted next_tunnel if needed)
             // Service filter: check access before TUN write (IPv4 + IPv6, M5).
-            {
-                // identity_key comes from decryptTransport (captured under the
-                // device lock) — no unlocked peers[] re-read (H6 race).
-                const org_pk = orgPubkeyLocked(membership, dec.identity_key);
-                if (!service_filter.allowPacket(dec.identity_key, org_pk, out_buf[0..dec.len])) continue;
-            }
+            if (!serviceFilterAllowsPacket(service_filter, membership, dec.identity_key, out_buf[0..dec.len])) continue;
 
             // Write decrypted packet to TUN
             if (tun_dev_ptr.vnet_hdr) {
@@ -3440,14 +3745,17 @@ fn decryptRxWorker(
 
 /// Process a single incoming UDP packet: classify and dispatch to the appropriate handler.
 /// Shared by both GRO (single coalesced buffer) and legacy batch (recvmmsg) receive paths.
-/// Re-reads authorized_keys/, trusted_orgs/ and node.cert on SIGHUP or the
-/// owner's control RELOAD, on the event loop. A read failure keeps the current
-/// lists. Enforcement only ever tightens: a node that enforced trust keeps
-/// enforcing even if its lists become empty.
+/// Re-reads authorized_keys/, trusted_orgs/, revoked/, services/, and node.cert
+/// on SIGHUP or the owner's control RELOAD, on the event loop. A read failure
+/// keeps the current lists/policy. Enforcement only ever tightens: a node that
+/// enforced trust keeps enforcing even if its lists become empty.
 const TrustReload = struct {
     allocator: std.mem.Allocator,
     config_dir: []const u8,
     stdout: std.Io.File,
+    service_filter: ?*lib.services.Policy.ServiceFilter = null,
+    use_kernel_wg: bool = false,
+    open_mode: bool = false,
 
     fn run(raw: *anyopaque, swim: *lib.discovery.Swim.SwimProtocol) void {
         const self: *TrustReload = @ptrCast(@alignCast(raw));
@@ -3457,37 +3765,98 @@ const TrustReload = struct {
     }
 
     fn reload(self: *TrustReload, swim: *lib.discovery.Swim.SwimProtocol) !void {
-        const Trust = lib.identity.Trust;
-        const peers = try Trust.loadAuthorizedKeys(self.allocator, self.config_dir);
-        defer {
-            for (peers) |peer| self.allocator.free(peer.name);
-            self.allocator.free(peers);
-        }
-        const orgs = try Trust.loadTrustedOrgs(self.allocator, self.config_dir);
-        defer {
-            for (orgs) |org| self.allocator.free(org.name);
-            self.allocator.free(orgs);
-        }
-        const keys = try self.allocator.alloc([32]u8, peers.len);
-        defer self.allocator.free(keys);
-        for (peers, keys) |peer, *key| key.* = peer.public_key.toBytes();
-        const org_keys = try self.allocator.alloc([32]u8, orgs.len);
-        defer self.allocator.free(org_keys);
-        for (orgs, org_keys) |org, *key| key.* = org.public_key;
+        var peer_count: usize = 0;
+        var org_count: usize = 0;
+        var revoke_count: usize = 0;
 
-        swim.replaceTrust(keys, org_keys);
-        if (!swim.enforce_trust and (keys.len > 0 or org_keys.len > 0)) swim.enableTrust();
+        if (!self.open_mode) {
+            const Trust = lib.identity.Trust;
+            const peers = try Trust.loadAuthorizedKeys(self.allocator, self.config_dir);
+            defer {
+                for (peers) |peer| self.allocator.free(peer.name);
+                self.allocator.free(peers);
+            }
+            const orgs = try Trust.loadTrustedOrgs(self.allocator, self.config_dir);
+            defer {
+                for (orgs) |org| self.allocator.free(org.name);
+                self.allocator.free(orgs);
+            }
+            const revokes = try lib.identity.Org.loadOrgRevocations(self.allocator, self.config_dir);
+            defer self.allocator.free(revokes);
 
-        // Our own certificate may have been renewed.
+            const keys = try self.allocator.alloc([32]u8, peers.len);
+            defer self.allocator.free(keys);
+            for (peers, keys) |peer, *key| key.* = peer.public_key.toBytes();
+            const org_keys = try self.allocator.alloc([32]u8, orgs.len);
+            defer self.allocator.free(org_keys);
+            for (orgs, org_keys) |org, *key| key.* = org.public_key;
+
+            swim.replaceTrust(keys, org_keys);
+            if (!swim.enforce_trust and (keys.len > 0 or org_keys.len > 0)) swim.enableTrust();
+            swim.replaceRevocations(revokes);
+
+            peer_count = keys.len;
+            org_count = org_keys.len;
+            revoke_count = revokes.len;
+        }
+
+        // Our own certificate may have been renewed or deleted.
         const cert_path = try std.fs.path.join(self.allocator, &.{ self.config_dir, "node.cert" });
         defer self.allocator.free(cert_path);
         if (lib.identity.Org.loadCertificate(self.allocator, cert_path)) |cert| {
             var wire: [lib.protocol.Messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
             cert.serialize(&wire);
             swim.setOrgCert(wire);
-        } else |_| {}
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                if (swim.our_org_cert != null) {
+                    swim.clearOrgCert();
+                    writeFormatted(self.stdout, "  org cert cleared (node.cert removed)\n", .{}) catch {};
+                }
+            },
+            else => {
+                writeFormatted(self.stdout, "  org cert reload failed ({s}); keeping current certificate\n", .{@errorName(err)}) catch {};
+            },
+        }
 
-        try writeFormatted(self.stdout, "  trust reloaded: {d} authorized peer(s), {d} trusted org(s)\n", .{ keys.len, org_keys.len });
+        // Reload services/ policies safely; reject malformed/incompatible reloads without losing good policy.
+        var services_reloaded = false;
+        if (self.service_filter) |sf| {
+            const ServicePolicy = lib.services.Policy;
+            var policy_diag = ServicePolicy.LoadDiagnostics{};
+            if (ServicePolicy.ServiceFilter.loadFromDir(self.config_dir, &policy_diag)) |loaded_filter| {
+                var next_filter = loaded_filter;
+                next_filter.resolveAliases(self.config_dir);
+                next_filter.resolveOrgNames(self.config_dir);
+                if (self.use_kernel_wg and !next_filter.isAllowAll()) {
+                    writeFormatted(
+                        self.stdout,
+                        "  service policy reload rejected: --kernel mode bypasses userspace services/ policies; keeping current policy\n",
+                        .{},
+                    ) catch {};
+                } else {
+                    sf.* = next_filter;
+                    services_reloaded = true;
+                }
+            } else |err| {
+                writeFormatted(
+                    self.stdout,
+                    "  service policy reload failed ({f}: {s}); keeping current policy\n",
+                    .{ &policy_diag, @errorName(err) },
+                ) catch {};
+            }
+        }
+
+        if (!self.open_mode) {
+            try writeFormatted(self.stdout, "  trust reloaded: {d} authorized peer(s), {d} trusted org(s), {d} revocation(s){s}\n", .{
+                peer_count,
+                org_count,
+                revoke_count,
+                if (services_reloaded) @as([]const u8, ", services reloaded") else @as([]const u8, ""),
+            });
+        } else if (services_reloaded) {
+            try self.stdout.writeStreamingAll(zio(), "  services policy reloaded\n");
+        }
     }
 };
 
@@ -3600,11 +3969,11 @@ fn processIncomingPacket(
     swim: *lib.discovery.Swim.SwimProtocol,
     udp_sock: *lib.net.Udp.UdpSocket,
     stdout: std.Io.File,
-    decrypt_storage: *[64][1500]u8,
-    decrypt_lens: *[64]usize,
-    decrypt_slots: *[64]usize,
+    decrypt_storage: [][1500]u8,
+    decrypt_lens: []usize,
     n_decrypted: *usize,
     service_filter: *const lib.services.Policy.ServiceFilter,
+    batch_now_ns: i128,
 ) void {
     const Device = lib.wireguard.Device;
 
@@ -3621,9 +3990,9 @@ fn processIncomingPacket(
                     stdout,
                     decrypt_storage,
                     decrypt_lens,
-                    decrypt_slots,
                     n_decrypted,
                     service_filter,
+                    batch_now_ns,
                 );
             } else {
                 swim.feedPacket(pkt, sender_addr, sender_port);
@@ -3637,16 +4006,12 @@ fn processIncomingPacket(
     const pkt_type = Device.PacketType.classify(pkt);
     // Optimization: Extract dominant data-plane case to explicit if branch
     if (pkt_type == .wg_transport) {
-        if (n_decrypted.* < 64) {
-            if (wg_dev.decryptTransport(pkt, &decrypt_storage[n_decrypted.*])) |result| {
-                // Check service filter before buffering (IPv4 + IPv6, M5).
-                {
-                    const org_pk = orgPubkeyLocked(swim.membership, result.identity_key);
-                    if (!service_filter.allowPacket(result.identity_key, org_pk, decrypt_storage[n_decrypted.*][0..result.len])) return;
+        if (n_decrypted.* < decrypt_storage.len) {
+            if (wg_dev.decryptTransportWithTime(pkt, &decrypt_storage[n_decrypted.*], batch_now_ns)) |result| {
+                if (result.len > 0 and serviceFilterAllowsPacket(service_filter, swim.membership, result.identity_key, decrypt_storage[n_decrypted.*][0..result.len])) {
+                    decrypt_lens[n_decrypted.*] = result.len;
+                    n_decrypted.* += 1;
                 }
-                decrypt_lens[n_decrypted.*] = result.len;
-                decrypt_slots[n_decrypted.*] = result.slot;
-                n_decrypted.* += 1;
             } else |_| {}
         }
     } else switch (pkt_type) {
@@ -3654,7 +4019,7 @@ fn processIncomingPacket(
             if (pkt.len >= @sizeOf(lib.wireguard.Noise.HandshakeInitiation)) {
                 const msg: *const lib.wireguard.Noise.HandshakeInitiation = @ptrCast(@alignCast(pkt.ptr));
                 const source = lib.protocol.Messages.Endpoint.initV4(sender_addr, sender_port);
-                if (wg_dev.handleInitiationFromEndpoint(msg, source)) |hs_result| {
+                if (wg_dev.handleInitiationFromEndpointAt(msg, source, batch_now_ns)) |hs_result| {
                     _ = swim.confirmAuthenticatedEndpoint(hs_result.identity_key, source);
                     const resp_bytes = std.mem.asBytes(&hs_result.response);
                     _ = udp_sock.sendTo(resp_bytes, sender_addr, sender_port) catch 0;
@@ -3671,7 +4036,7 @@ fn processIncomingPacket(
             if (pkt.len >= @sizeOf(lib.wireguard.Noise.HandshakeResponse)) {
                 const msg: *const lib.wireguard.Noise.HandshakeResponse = @ptrCast(@alignCast(pkt.ptr));
                 const source = lib.protocol.Messages.Endpoint.initV4(sender_addr, sender_port);
-                if (wg_dev.handleResponseFromEndpoint(msg, source)) |result| {
+                if (wg_dev.handleResponseFromEndpointAt(msg, source, batch_now_ns)) |result| {
                     _ = swim.confirmAuthenticatedEndpoint(result.identity_key, source);
                     writeFormatted(stdout, "  WG handshake: completed with peer\n", .{}) catch {};
                 } else |_| {}
@@ -3682,6 +4047,134 @@ fn processIncomingPacket(
         .stun => swim.feedPacket(pkt, sender_addr, sender_port),
         .swim => swim.feedPacket(pkt, sender_addr, sender_port),
         .unknown => {},
+    }
+}
+
+/// Process a GRO-coalesced UDP datagram on Linux:
+/// - Acquires `wg_dev.lock` shared ONCE per contiguous run of WireGuard Type 4
+///   transport segments via `wg_dev.decryptTransportLocked(..., batch_now_ns)`
+///   (handling `active_tunnel`, `previous_tunnel` handover, and `next_tunnel`
+///   confirmation with zero per-packet clock syscalls).
+/// - Promotes any confirmed `next_tunnel` via `wg_dev.promoteNextTunnel` AFTER
+///   releasing the shared lock (preventing RwLock upgrade deadlocks).
+/// - Flushes `decrypt_storage` to TUN whenever full so GRO bursts >128 segments
+///   NEVER silently drop packets (DP-3).
+/// - Dispatches non-transport segments (handshakes, SWIM, STUN, relay_data) via
+///   `processIncomingPacket`.
+fn processGroDatagram(
+    data: []const u8,
+    segment_size: u16,
+    sender_addr: [4]u8,
+    sender_port: u16,
+    wg_dev: *lib.wireguard.Device.WgDevice,
+    swim: *lib.discovery.Swim.SwimProtocol,
+    udp_sock: *lib.net.Udp.UdpSocket,
+    tun_dev: *const lib.net.Tun.TunDevice,
+    stdout: std.Io.File,
+    decrypt_storage: [][1500]u8,
+    decrypt_lens: []usize,
+    n_decrypted: *usize,
+    service_filter: *const lib.services.Policy.ServiceFilter,
+    batch_now_ns: i128,
+) void {
+    const total_bytes = data.len;
+    if (total_bytes == 0) return;
+    const seg_size: usize = if (segment_size > 0) segment_size else total_bytes;
+
+    const PendingPromotion = struct { slot: usize, index: u32 };
+    var promotions: [lib.wireguard.Device.MAX_PEERS]PendingPromotion = undefined;
+
+    var offset: usize = 0;
+    while (offset < total_bytes) {
+        const remaining = total_bytes - offset;
+        const pkt_len = @min(seg_size, remaining);
+        const first_pkt = data[offset..][0..pkt_len];
+
+        // Fast path: WireGuard Type 4 transport packet batch under ONE shared wg_dev.lock
+        if (first_pkt.len >= 32 and std.mem.readInt(u32, first_pkt[0..4], .little) == 4) {
+            if (n_decrypted.* >= decrypt_storage.len) {
+                flushDecryptedToTun(tun_dev, decrypt_storage, decrypt_lens, n_decrypted);
+            }
+
+            var n_promotions: usize = 0;
+            var need_fallback = false;
+            {
+                wg_dev.lock.lockSharedUncancelable(zio());
+                defer wg_dev.lock.unlockShared(zio());
+
+                while (offset < total_bytes and n_decrypted.* < decrypt_storage.len) {
+                    const rem = total_bytes - offset;
+                    const len = @min(seg_size, rem);
+                    const pkt = data[offset..][0..len];
+
+                    if (pkt.len < 32 or std.mem.readInt(u32, pkt[0..4], .little) != 4) {
+                        need_fallback = true;
+                        break;
+                    }
+
+                    if (wg_dev.decryptTransportLocked(pkt, &decrypt_storage[n_decrypted.*], batch_now_ns)) |res| {
+                        // Track responder `next_tunnel` confirmation before skipping
+                        // 0-byte keepalives so WireGuard §6.2 keepalive packets promote.
+                        if (res.promote_index != 0) {
+                            var seen = false;
+                            for (promotions[0..n_promotions]) |p| {
+                                if (p.slot == res.slot and p.index == res.promote_index) {
+                                    seen = true;
+                                    break;
+                                }
+                            }
+                            if (!seen and n_promotions < promotions.len) {
+                                promotions[n_promotions] = .{ .slot = res.slot, .index = res.promote_index };
+                                n_promotions += 1;
+                            }
+                        }
+
+                        if (res.len > 0) {
+                            const plaintext = decrypt_storage[n_decrypted.*][0..res.len];
+                            if (serviceFilterAllowsPacket(service_filter, swim.membership, res.identity_key, plaintext)) {
+                                decrypt_lens[n_decrypted.*] = res.len;
+                                n_decrypted.* += 1;
+                            }
+                        }
+                    } else |_| {}
+
+                    offset += len;
+                }
+            }
+
+            // Promote any confirmed `next_tunnel`s AFTER releasing the shared lock.
+            for (promotions[0..n_promotions]) |p| {
+                wg_dev.promoteNextTunnel(p.slot, p.index, batch_now_ns);
+            }
+
+            // If the decrypt batch filled mid-GRO datagram, flush outside wg_dev.lock and continue!
+            if (n_decrypted.* >= decrypt_storage.len) {
+                flushDecryptedToTun(tun_dev, decrypt_storage, decrypt_lens, n_decrypted);
+            }
+            if (!need_fallback) continue;
+        }
+
+        // Standard single-packet path (handshakes, SWIM, STUN, relay_data)
+        if (n_decrypted.* >= decrypt_storage.len) {
+            flushDecryptedToTun(tun_dev, decrypt_storage, decrypt_lens, n_decrypted);
+        }
+        const rem = total_bytes - offset;
+        const len = @min(seg_size, rem);
+        processIncomingPacket(
+            data[offset..][0..len],
+            sender_addr,
+            sender_port,
+            wg_dev,
+            swim,
+            udp_sock,
+            stdout,
+            decrypt_storage,
+            decrypt_lens,
+            n_decrypted,
+            service_filter,
+            batch_now_ns,
+        );
+        offset += len;
     }
 }
 
@@ -3707,11 +4200,13 @@ fn windowsEventLoop(
     var udp_recv_buf: [lib.nat.Relay.MAX_RELAY_DATAGRAM]u8 = undefined;
     var decrypt_storage: [64][1500]u8 = undefined;
     var decrypt_lens: [64]usize = undefined;
-    var decrypt_slots: [64]usize = undefined;
     var encrypt_buf: [2048]u8 = undefined; // 16B header + 1500B payload + 16B poly1305 tag
     var last_handshake_check_ns: i128 = 0;
+    var last_rekey_tick_ns: i128 = nowAwakeNs();
 
     while (swim.running.load(.acquire)) {
+        const now_ns = nowAwakeNs();
+
         // ─── 1. Process incoming UDP packets (WG + SWIM multiplexed) ───
         // Drain up to 64 packets per iteration — fully non-blocking
         var udp_count: u32 = 0;
@@ -3730,9 +4225,9 @@ fn windowsEventLoop(
                 stdout,
                 &decrypt_storage,
                 &decrypt_lens,
-                &decrypt_slots,
                 &n_decrypted,
                 service_filter,
+                now_ns,
             );
         }
         for (0..n_decrypted) |i| {
@@ -3744,46 +4239,49 @@ fn windowsEventLoop(
         swim.tickTimersOnly();
 
         // ─── 3. Read Wintun → encrypt → send via UDP ───
-        // Drain outbound TUN packets (up to 64 per iteration)
+        // Drain outbound TUN packets (up to 64 per iteration), routing both IPv4 and IPv6 (P0-3).
         var tun_count: u32 = 0;
         while (tun_count < 64) : (tun_count += 1) {
             const tun_n = tun_dev.read(&tun_buf) catch break;
             if (tun_n == 0) break;
 
             const ip_pkt = tun_buf[0..tun_n];
+            var target_slot: ?usize = null;
+            var identity_key: [32]u8 = undefined;
+            var enc_len_opt: ?usize = null;
+            {
+                wg_dev.lock.lockSharedUncancelable(zio());
+                defer wg_dev.lock.unlockShared(zio());
+                if (wg_dev.lookupByIpPacketLocked(ip_pkt)) |slot| {
+                    target_slot = slot;
+                    if (wg_dev.peers[slot]) |*peer| {
+                        identity_key = peer.identity_key;
+                        enc_len_opt = wg_dev.encryptForPeerLocked(slot, ip_pkt, &encrypt_buf, now_ns) catch null;
+                    }
+                }
+            }
 
-            // Route by destination mesh IP (IPv4 only, dst at offset 16)
-            if (tun_n < 20) continue;
-            const dst_ip: [4]u8 = .{ ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19] };
-
-            if (wg_dev.lookupByMeshIp(dst_ip)) |slot| {
-                // Encrypt and send
-                if (wg_dev.encryptForPeer(slot, ip_pkt, &encrypt_buf)) |enc_len| {
-                    _ = sendWgCiphertextForSlot(swim, wg_dev, udp_sock, slot, encrypt_buf[0..enc_len]);
-                } else |_| {
-                    // No tunnel — attempt handshake if due
-                    if (wg_dev.initiateHandshake(slot)) |init_msg| {
+            if (target_slot) |slot| {
+                if (enc_len_opt) |enc_len| {
+                    _ = sendWgCiphertextToPeer(swim, wg_dev, udp_sock, identity_key, encrypt_buf[0..enc_len], null);
+                } else {
+                    // No tunnel (or expired) — attempt handshake if due
+                    if (wg_dev.initiateHandshakeAt(slot, now_ns)) |init_msg| {
                         const init_bytes = std.mem.asBytes(&init_msg);
-                        _ = sendWgCiphertextForSlot(swim, wg_dev, udp_sock, slot, init_bytes);
+                        _ = sendWgCiphertextToPeer(swim, wg_dev, udp_sock, identity_key, init_bytes, null);
                     } else |_| {} // rate-limited or other error
                 }
             }
         }
 
-        // ─── 4. Periodic handshake initiation for peers without tunnels ───
-        const now_ns = nowAwakeNs();
+        // ─── 4. Periodic 120s rekey / 180s stale-tunnel expiry (1s) & missing tunnels (10s) ───
+        if (now_ns - last_rekey_tick_ns >= WG_MAINTENANCE_INTERVAL_NS) {
+            last_rekey_tick_ns = now_ns;
+            _ = tickWgRekeyAndExpiry(swim, wg_dev, udp_sock, now_ns);
+        }
         if (now_ns - last_handshake_check_ns >= 10 * std.time.ns_per_s) {
             last_handshake_check_ns = now_ns;
-            for (&wg_dev.peers, 0..) |*slot, i| {
-                if (slot.*) |peer| {
-                    if (peer.active_tunnel == null) {
-                        if (wg_dev.initiateHandshake(i)) |init_msg| {
-                            const init_bytes = std.mem.asBytes(&init_msg);
-                            _ = sendWgCiphertextForSlot(swim, wg_dev, udp_sock, i, init_bytes);
-                        } else |_| {}
-                    }
-                }
-            }
+            initiateMissingTunnels(swim, wg_dev, udp_sock, now_ns);
         }
 
         // ─── 5. Poll control socket for status queries ───
@@ -3795,45 +4293,94 @@ fn windowsEventLoop(
     }
 }
 
-/// Discovery-only event loop for seed/rendezvous servers.
-///
-/// This keeps SWIM gossip and the control socket alive without creating a TUN
-/// device or configuring WireGuard. It is useful for local development and for
-/// public seed nodes that only need to help peers discover each other.
+/// Readiness flags returned by `waitForGossipOrControl` so callers only invoke
+/// `control_socket.pollNow()` when a control client is actually waiting (R-2 / DP-1).
+const WaitReady = struct {
+    udp: bool = false,
+    control: bool = false,
+    extra: bool = false,
+};
+
 /// Wait until gossip datagrams, a control connection, or an extra fd (TUN) is
 /// ready. A control command no longer waits out the full gossip poll interval,
 /// and active transfers keep a short tick for pacing and retransmission.
-fn waitForGossipOrControl(swim: *lib.discovery.Swim.SwimProtocol, control_socket: *lib.services.Control.ControlSocket, extra_fd: posix.fd_t) void {
+fn waitForGossipOrControl(swim: *lib.discovery.Swim.SwimProtocol, control_socket: *lib.services.Control.ControlSocket, extra_fd: posix.fd_t) WaitReady {
     const idle_ms: i32 = @min(@as(i32, @intCast(swim.config.gossip_interval_ms)), 200);
     const timeout: i32 = if (control_socket.transfersActive()) 5 else idle_ms;
     var fds = [_]posix.pollfd{
         .{ .fd = swim.socket.fd, .events = posix.POLL.IN, .revents = 0 },
-        .{ .fd = control_socket.listenerFd(), .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = control_socket.getPollFd(), .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = extra_fd, .events = posix.POLL.IN, .revents = 0 },
     };
-    _ = posix.poll(&fds, timeout) catch {};
+    _ = posix.poll(&fds, timeout) catch return .{};
+    return .{
+        .udp = fds[0].revents != 0,
+        .control = fds[1].revents != 0,
+        .extra = fds[2].revents != 0,
+    };
 }
 
 fn gossipOnlyEventLoop(
     swim: *lib.discovery.Swim.SwimProtocol,
     control_socket: *lib.services.Control.ControlSocket,
 ) !void {
+    var last_xfer_tick_ns: i128 = 0;
     while (swim.running.load(.acquire)) {
-        if (comptime @import("builtin").os.tag == .windows) {
+        if (comptime @import("builtin").target.os.tag == .windows) {
             try swim.tick();
+            _ = control_socket.poll();
+            control_socket.tickTransfers();
         } else {
-            waitForGossipOrControl(swim, control_socket, -1);
+            const ready = waitForGossipOrControl(swim, control_socket, -1);
             try swim.tickWithTimeout(0);
+            if (ready.control) {
+                _ = control_socket.pollNow();
+            }
+            const now_ns = nowAwakeNs();
+            if (control_socket.transfersActive() or ready.control or (now_ns - last_xfer_tick_ns >= 200 * std.time.ns_per_ms)) {
+                control_socket.tickTransfers();
+                last_xfer_tick_ns = now_ns;
+            }
         }
-        _ = control_socket.poll();
-        control_socket.tickTransfers();
     }
 }
 
-/// macOS userspace event loop — simplified single-threaded poll loop.
+/// Linux `--kernel` WireGuard event loop: multiplexes SWIM gossip UDP,
+/// control socket (`STATUS`, `PEERS`, `RELOAD`, `STOP`, messaging, transfers),
+/// and `SIGHUP` trust reloads so operational IPC works identically to userspace
+/// and gossip-only modes (P0-14).
+fn kernelEventLoop(
+    swim: *lib.discovery.Swim.SwimProtocol,
+    control_socket: *lib.services.Control.ControlSocket,
+) !void {
+    var last_xfer_tick_ns: i128 = 0;
+    while (swim.running.load(.acquire)) {
+        if (comptime @import("builtin").target.os.tag == .windows) {
+            try swim.tick();
+            _ = control_socket.poll();
+            control_socket.tickTransfers();
+        } else {
+            const ready = waitForGossipOrControl(swim, control_socket, -1);
+            if (ready.control) {
+                _ = control_socket.pollNow();
+                if (!swim.running.load(.acquire)) break;
+            }
+            try swim.tickWithTimeout(0);
+            const now_ns = nowAwakeNs();
+            if (control_socket.transfersActive() or ready.control or (now_ns - last_xfer_tick_ns >= 200 * std.time.ns_per_ms)) {
+                control_socket.tickTransfers();
+                last_xfer_tick_ns = now_ns;
+            }
+        }
+    }
+}
+
+/// macOS / FreeBSD userspace event loop — simplified single-threaded poll loop.
 ///
-/// Similar to windowsEventLoop: alternates between TUN reads and UDP gossip.
-/// No batch I/O or GSO/GRO (not available on macOS utun).
+/// SECURITY/RELIABILITY (P0-1): Drains `udp_sock` and demultiplexes WireGuard +
+/// SWIM packets via `processIncomingPacket` BEFORE calling `swim.tickTimersOnly()`
+/// (never `swim.tickWithTimeout(0)`, which shares `udp_sock` and would silently
+/// discard all WireGuard handshakes and transport packets).
 fn macosEventLoop(
     swim: *lib.discovery.Swim.SwimProtocol,
     wg_dev: *lib.wireguard.Device.WgDevice,
@@ -3847,16 +4394,16 @@ fn macosEventLoop(
     var udp_recv_buf: [lib.nat.Relay.MAX_RELAY_DATAGRAM]u8 = undefined;
     var decrypt_storage: [64][1500]u8 = undefined;
     var decrypt_lens: [64]usize = undefined;
-    var decrypt_slots: [64]usize = undefined;
     var encrypt_buf: [2048]u8 = undefined; // 16B header + 1500B payload + 16B poly1305 tag
     var last_handshake_check_ns: i128 = 0;
+    var last_timer_tick_ns: i128 = 0;
+    var last_rekey_tick_ns: i128 = nowAwakeNs();
 
     while (swim.running.load(.acquire)) {
-        // ─── 1. SWIM protocol tick (gossip, failure detection, NAT) ───
-        waitForGossipOrControl(swim, control_socket, tun_dev.fd);
-        swim.tickWithTimeout(0) catch {};
+        const ready = waitForGossipOrControl(swim, control_socket, tun_dev.fd);
+        const now_ns = nowAwakeNs();
 
-        // ─── 2. Process incoming UDP packets (WG + SWIM multiplexed) ───
+        // ─── 1. Drain incoming UDP packets FIRST (WG + SWIM multiplexed, P0-1) ───
         var udp_count: u32 = 0;
         var n_decrypted: usize = 0;
         while (udp_count < 64) : (udp_count += 1) {
@@ -3873,60 +4420,74 @@ fn macosEventLoop(
                 stdout,
                 &decrypt_storage,
                 &decrypt_lens,
-                &decrypt_slots,
                 &n_decrypted,
                 service_filter,
+                now_ns,
             );
         }
         for (0..n_decrypted) |i| {
             tun_dev.write(decrypt_storage[i][0..decrypt_lens[i]]) catch {};
         }
 
-        // ─── 3. Read utun → encrypt → send via UDP ───
+        // ─── 2. SWIM timers-only tick (does NOT drain udp_sock) ───
+        const timer_due = (now_ns - last_timer_tick_ns >= 50 * std.time.ns_per_ms);
+        if (timer_due or (!ready.udp and !ready.extra and !ready.control)) {
+            swim.tickTimersOnly();
+            last_timer_tick_ns = now_ns;
+        }
+
+        // ─── 3. Read utun/tun → encrypt → send via UDP (IPv4 + IPv6, P0-3) ───
         var tun_count: u32 = 0;
         while (tun_count < 64) : (tun_count += 1) {
             const tun_n = tun_dev.read(&tun_buf) catch break;
             if (tun_n == 0) break;
 
             const ip_pkt = tun_buf[0..tun_n];
+            var target_slot: ?usize = null;
+            var identity_key: [32]u8 = undefined;
+            var enc_len_opt: ?usize = null;
+            {
+                wg_dev.lock.lockSharedUncancelable(zio());
+                defer wg_dev.lock.unlockShared(zio());
+                if (wg_dev.lookupByIpPacketLocked(ip_pkt)) |slot| {
+                    target_slot = slot;
+                    if (wg_dev.peers[slot]) |*peer| {
+                        identity_key = peer.identity_key;
+                        enc_len_opt = wg_dev.encryptForPeerLocked(slot, ip_pkt, &encrypt_buf, now_ns) catch null;
+                    }
+                }
+            }
 
-            // Route by destination mesh IP (IPv4 only, dst at offset 16)
-            if (tun_n < 20) continue;
-            const dst_ip: [4]u8 = .{ ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19] };
-
-            if (wg_dev.lookupByMeshIp(dst_ip)) |slot| {
-                // Encrypt and send
-                if (wg_dev.encryptForPeer(slot, ip_pkt, &encrypt_buf)) |enc_len| {
-                    _ = sendWgCiphertextForSlot(swim, wg_dev, udp_sock, slot, encrypt_buf[0..enc_len]);
-                } else |_| {
-                    // No tunnel — attempt handshake if due
-                    if (wg_dev.initiateHandshake(slot)) |init_msg| {
+            if (target_slot) |slot| {
+                if (enc_len_opt) |enc_len| {
+                    _ = sendWgCiphertextToPeer(swim, wg_dev, udp_sock, identity_key, encrypt_buf[0..enc_len], null);
+                } else {
+                    // No tunnel (or expired) — attempt handshake if due
+                    if (wg_dev.initiateHandshakeAt(slot, now_ns)) |init_msg| {
                         const init_bytes = std.mem.asBytes(&init_msg);
-                        _ = sendWgCiphertextForSlot(swim, wg_dev, udp_sock, slot, init_bytes);
+                        _ = sendWgCiphertextToPeer(swim, wg_dev, udp_sock, identity_key, init_bytes, null);
                     } else |_| {}
                 }
             }
         }
 
-        // ─── 4. Periodic handshake initiation for peers without tunnels ───
-        const now_ns = nowAwakeNs();
+        // ─── 4. Periodic 120s rekey / 180s stale-tunnel expiry (1s) & missing tunnels (10s) ───
+        if (now_ns - last_rekey_tick_ns >= WG_MAINTENANCE_INTERVAL_NS) {
+            last_rekey_tick_ns = now_ns;
+            _ = tickWgRekeyAndExpiry(swim, wg_dev, udp_sock, now_ns);
+        }
         if (now_ns - last_handshake_check_ns >= 10 * std.time.ns_per_s) {
             last_handshake_check_ns = now_ns;
-            for (&wg_dev.peers, 0..) |*slot, i| {
-                if (slot.*) |peer| {
-                    if (peer.active_tunnel == null) {
-                        if (wg_dev.initiateHandshake(i)) |init_msg| {
-                            const init_bytes = std.mem.asBytes(&init_msg);
-                            _ = sendWgCiphertextForSlot(swim, wg_dev, udp_sock, i, init_bytes);
-                        } else |_| {}
-                    }
-                }
-            }
+            initiateMissingTunnels(swim, wg_dev, udp_sock, now_ns);
         }
 
-        // ─── 5. Poll control socket for status queries ───
-        _ = control_socket.poll();
-        control_socket.tickTransfers();
+        // ─── 5. Poll control socket immediately when ready (R-2) & tick transfers ───
+        if (ready.control) {
+            _ = control_socket.pollNow();
+        }
+        if (control_socket.transfersActive() or timer_due or ready.control) {
+            control_socket.tickTransfers();
+        }
     }
 }
 
@@ -4018,23 +4579,28 @@ fn userspaceEventLoop(
 
     // Zero-copy pipeline state (heap allocated — DataPlanePool is ~33MB)
     const Pipeline = lib.net.Pipeline;
-    var data_pool: *Pipeline.DataPlanePool = undefined;
-    var crypto_queue: *Pipeline.CryptoQueue = undefined;
+    const page_alloc = std.heap.page_allocator;
+    var data_pool_opt: ?*Pipeline.DataPlanePool = null;
+    var crypto_queue_opt: ?*Pipeline.CryptoQueue = null;
+    var owned_gso_fd: ?posix.fd_t = null;
 
     if (n_encrypt > 0) {
-        const page_alloc = std.heap.page_allocator;
-        data_pool = page_alloc.create(Pipeline.DataPlanePool) catch {
+        const data_pool = page_alloc.create(Pipeline.DataPlanePool) catch {
             writeFormatted(stdout, "  error: failed to allocate data plane pool\n", .{}) catch {};
             return error.OutOfMemory;
         };
         data_pool.* = .{};
         data_pool.init();
+        data_pool_opt = data_pool;
+        errdefer page_alloc.destroy(data_pool);
 
-        crypto_queue = page_alloc.create(Pipeline.CryptoQueue) catch {
+        const crypto_queue = page_alloc.create(Pipeline.CryptoQueue) catch {
             writeFormatted(stdout, "  error: failed to allocate crypto queue\n", .{}) catch {};
             return error.OutOfMemory;
         };
         crypto_queue.* = Pipeline.CryptoQueue{};
+        crypto_queue_opt = crypto_queue;
+        errdefer page_alloc.destroy(crypto_queue);
 
         // Create dedicated GSO socket for data-plane sends (send-only, no bind).
         // This socket has IP_PMTUDISC_PROBE (required for >MTU GSO sendmsg)
@@ -4045,7 +4611,8 @@ fn userspaceEventLoop(
                 writeFormatted(stdout, "  warning: GSO socket failed, data-plane uses shared socket\n", .{}) catch {};
                 break :blk udp_sock.fd;
             };
-            writeFormatted(stdout, "  GSO send socket: fd={d} (IP_PMTUDISC_PROBE, SO_SNDBUF=256K)\n", .{sock.fd}) catch {};
+            owned_gso_fd = sock.fd;
+            writeFormatted(stdout, "  GSO send socket: fd={d} (IP_PMTUDISC_PROBE, SO_SNDBUF=4M)\n", .{sock.fd}) catch {};
             break :blk sock.fd;
         };
 
@@ -4152,172 +4719,154 @@ fn userspaceEventLoop(
         },
     }
 
-    const MAX_DECRYPTED = 64;
+    const MAX_DECRYPTED = RX_DECRYPT_BATCH;
+    const COALESCE_FLUSH_THRESHOLD = MAX_DECRYPTED - 48; // 80: lets TCP coalescing reach full 64 KiB (~46 segs)
+    const TIMER_TICK_INTERVAL_NS: i128 = 50 * std.time.ns_per_ms;
     var decrypt_storage: [MAX_DECRYPTED][1500]u8 = undefined;
     var decrypt_lens: [MAX_DECRYPTED]usize = undefined;
-    var decrypt_slots: [MAX_DECRYPTED]usize = undefined;
     // Room for every recv and send slot plus the wait's own timeout and wake-up.
-    var cqe_buffer: [lib.net.IoUring.UdpRing.RECV_DEPTH + lib.net.IoUring.UdpRing.SEND_DEPTH + 2]std.os.linux.io_uring_cqe = undefined;
+    var cqe_buffer: [lib.net.IoUring.UdpRing.RECV_DEPTH + lib.net.IoUring.UdpRing.SEND_DEPTH + 4]std.os.linux.io_uring_cqe = undefined;
+    var last_timer_tick_ns: i128 = nowAwakeNs();
+    var last_rekey_tick_ns: i128 = last_timer_tick_ns;
 
     while (swim.running.load(.acquire)) {
+        const transfers_active = control_socket.transfersActive();
+        var control_ready = false;
+        var wait_timed_out = false;
+
         if (use_udp_ring) {
-            // Sleeps in the kernel until a datagram, a control connection or the
-            // same timeouts the poll() path uses (5 ms while transfers need ticks).
-            const wait_ns: u64 = if (control_socket.transfersActive()) 5 * std.time.ns_per_ms else 50 * std.time.ns_per_ms;
-            const n_cqes = udp_ring.waitCompletions(&cqe_buffer, wait_ns, control_socket.listenerFd()) catch 0;
+            const UdpRing = lib.net.IoUring.UdpRing;
+            // Sleeps in the kernel on a single POLL_ADD + timeout + control wake fd
+            // (O_NONBLOCK preserved, zero iou-wrk threads, batched MSG_DONTWAIT drain).
+            const wait_ns: u64 = if (transfers_active) 5 * std.time.ns_per_ms else 50 * std.time.ns_per_ms;
+            var n_cqes = udp_ring.waitCompletions(&cqe_buffer, wait_ns, control_socket.getPollFd()) catch 0;
+            const batch_now_ns = nowAwakeNs();
             var n_decrypted: usize = 0;
+            var drain_batches: usize = 0;
 
-            for (cqe_buffer[0..n_cqes]) |cqe| {
-                if (udp_ring.noteWaitCompletion(cqe)) continue;
-                udp_ring.noteSendCompletion(cqe);
-                const recv = udp_ring.recvCompletion(cqe) orelse {
-                    if (lib.net.IoUring.UdpRing.recvSlotFromUserData(cqe.user_data)) |slot| {
-                        udp_ring.resubmitRecv(slot, udp_sock.fd) catch {};
-                    }
-                    continue;
-                };
+            while (n_cqes > 0) {
+                for (cqe_buffer[0..n_cqes]) |cqe| {
+                    if (UdpRing.isWakeCompletion(cqe)) control_ready = true;
+                    if (UdpRing.isTimeoutExpired(cqe)) wait_timed_out = true;
+                    if (udp_ring.noteWaitCompletion(cqe)) continue;
+                    udp_ring.noteSendCompletion(cqe);
+                    const recv = udp_ring.recvCompletion(cqe) orelse continue;
 
-                const total_bytes = recv.data.len;
-                const seg_size: usize = if (recv.segment_size > 0) recv.segment_size else total_bytes;
-
-                var offset: usize = 0;
-                while (offset < total_bytes) {
-                    const remaining = total_bytes - offset;
-                    const pkt_len = @min(seg_size, remaining);
-                    const pkt = recv.data[offset..][0..pkt_len];
-
-                    processIncomingPacket(
-                        pkt,
+                    processGroDatagram(
+                        recv.data,
+                        recv.segment_size,
                         recv.sender_addr,
                         recv.sender_port,
                         wg_dev,
                         swim,
                         udp_sock,
+                        &tun_dev,
                         stdout,
                         &decrypt_storage,
                         &decrypt_lens,
-                        &decrypt_slots,
                         &n_decrypted,
                         service_filter,
+                        batch_now_ns,
                     );
 
-                    offset += pkt_len;
-                }
-
-                udp_ring.resubmitRecv(recv.slot, udp_sock.fd) catch {};
-
-                // Flush decrypted packets to TUN if buffer is filling up
-                if (n_decrypted >= MAX_DECRYPTED - 44) {
-                    if (n_decrypted > 0) {
-                        if (tun_dev.vnet_hdr) {
-                            writeCoalescedToTun(&tun_dev, &decrypt_storage, &decrypt_lens, n_decrypted);
-                        } else {
-                            for (0..n_decrypted) |d| {
-                                writeFdNoErr(tun_dev.fd, decrypt_storage[d][0..decrypt_lens[d]]);
-                            }
-                        }
-                        n_decrypted = 0;
+                    // Flush decrypted packets to TUN once the widened coalescing window fills
+                    if (n_decrypted >= COALESCE_FLUSH_THRESHOLD) {
+                        flushDecryptedToTun(&tun_dev, &decrypt_storage, &decrypt_lens, &n_decrypted);
                     }
                 }
+
+                drain_batches += 1;
+                if (!udp_ring.hasMoreRecv() or drain_batches >= 16) break;
+                n_cqes = udp_ring.drainRecv(&cqe_buffer) catch break;
             }
 
             // Final flush of remaining decrypted packets
-            if (n_decrypted > 0) {
-                if (tun_dev.vnet_hdr) {
-                    writeCoalescedToTun(&tun_dev, &decrypt_storage, &decrypt_lens, n_decrypted);
-                } else {
-                    for (0..n_decrypted) |d| {
-                        writeFdNoErr(tun_dev.fd, decrypt_storage[d][0..decrypt_lens[d]]);
-                    }
-                }
-            }
+            flushDecryptedToTun(&tun_dev, &decrypt_storage, &decrypt_lens, &n_decrypted);
         } else {
             var fds = [_]posix.pollfd{
                 .{ .fd = udp_sock.fd, .events = posix.POLL.IN, .revents = 0 },
-                .{ .fd = control_socket.listenerFd(), .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = control_socket.getPollFd(), .events = posix.POLL.IN, .revents = 0 },
             };
-            _ = posix.poll(&fds, if (control_socket.transfersActive()) 5 else 50) catch continue;
+            const poll_rc = posix.poll(&fds, if (transfers_active) 5 else 50) catch continue;
+            wait_timed_out = (poll_rc == 0);
+            control_ready = (fds[1].revents != 0);
 
             if (fds[0].revents & posix.POLL.IN != 0) {
+                const batch_now_ns = nowAwakeNs();
                 var n_decrypted: usize = 0;
+                var gro_count: usize = 0;
 
-                // Drain loop: process all pending GRO batches before returning to poll()
-                while (true) {
+                // Drain loop: process pending GRO batches (bounded to prevent timer starvation)
+                while (gro_count < 64) : (gro_count += 1) {
                     const total_bytes = gro_rx.recvGRO(udp_sock.fd);
                     if (total_bytes == 0) break; // EAGAIN — socket drained
 
                     const sender = gro_rx.getSender();
-                    const seg_size: usize = if (gro_rx.segment_size > 0) gro_rx.segment_size else total_bytes;
+                    processGroDatagram(
+                        gro_rx.buf[0..total_bytes],
+                        gro_rx.segment_size,
+                        sender.addr,
+                        sender.port,
+                        wg_dev,
+                        swim,
+                        udp_sock,
+                        &tun_dev,
+                        stdout,
+                        &decrypt_storage,
+                        &decrypt_lens,
+                        &n_decrypted,
+                        service_filter,
+                        batch_now_ns,
+                    );
 
-                    var offset: usize = 0;
-                    while (offset < total_bytes) {
-                        const remaining = total_bytes - offset;
-                        const pkt_len = @min(seg_size, remaining);
-                        const pkt = gro_rx.buf[offset..][0..pkt_len];
-
-                        processIncomingPacket(
-                            pkt,
-                            sender.addr,
-                            sender.port,
-                            wg_dev,
-                            swim,
-                            udp_sock,
-                            stdout,
-                            &decrypt_storage,
-                            &decrypt_lens,
-                            &decrypt_slots,
-                            &n_decrypted,
-                            service_filter,
-                        );
-
-                        offset += pkt_len;
-                    }
-
-                    // Flush decrypted packets to TUN if buffer is filling up
-                    if (n_decrypted >= MAX_DECRYPTED - 44) {
-                        if (n_decrypted > 0) {
-                            if (tun_dev.vnet_hdr) {
-                                writeCoalescedToTun(&tun_dev, &decrypt_storage, &decrypt_lens, n_decrypted);
-                            } else {
-                                for (0..n_decrypted) |d| {
-                                    writeFdNoErr(tun_dev.fd, decrypt_storage[d][0..decrypt_lens[d]]);
-                                }
-                            }
-                            n_decrypted = 0;
-                        }
+                    // Flush decrypted packets to TUN once the widened coalescing window fills
+                    if (n_decrypted >= COALESCE_FLUSH_THRESHOLD) {
+                        flushDecryptedToTun(&tun_dev, &decrypt_storage, &decrypt_lens, &n_decrypted);
                     }
                 }
 
                 // Final flush of remaining decrypted packets
-                if (n_decrypted > 0) {
-                    if (tun_dev.vnet_hdr) {
-                        writeCoalescedToTun(&tun_dev, &decrypt_storage, &decrypt_lens, n_decrypted);
-                    } else {
-                        for (0..n_decrypted) |d| {
-                            writeFdNoErr(tun_dev.fd, decrypt_storage[d][0..decrypt_lens[d]]);
-                        }
-                    }
-                }
+                flushDecryptedToTun(&tun_dev, &decrypt_storage, &decrypt_lens, &n_decrypted);
             }
         }
 
-        swim.tickTimersOnly();
+        // Throttle SWIM timer ticks to 50 ms (or idle wait timeout) instead of running every batch.
+        const now_ns = nowAwakeNs();
+        const timer_due = wait_timed_out or (now_ns - last_timer_tick_ns >= TIMER_TICK_INTERVAL_NS);
+        if (timer_due) {
+            swim.tickTimersOnly();
+            last_timer_tick_ns = now_ns;
+            if (now_ns - last_rekey_tick_ns >= WG_MAINTENANCE_INTERVAL_NS) {
+                _ = tickWgRekeyAndExpiry(swim, wg_dev, udp_sock, now_ns);
+                last_rekey_tick_ns = now_ns;
+            }
+        }
 
-        // Poll control socket for external queries (non-blocking)
-        _ = control_socket.poll();
-        control_socket.tickTransfers();
+        // Only accept() on the control socket when its descriptor actually became readable.
+        // Call pollNow() to bypass empty-poll throttling since readiness was already confirmed (R-2).
+        if (control_ready) {
+            _ = control_socket.pollNow();
+        }
+        if (transfers_active or timer_due or control_ready) {
+            control_socket.tickTransfers();
+        }
     }
 
     // Send leave announcement safely from the main thread
     swim.broadcastLeave();
 
     // Signal encrypt workers to stop, then wait for all threads
-    if (n_encrypt > 0) {
-        crypto_queue.close();
+    if (crypto_queue_opt) |cq| {
+        cq.close();
     }
     for (0..spawned) |w| {
         threads[w].join();
     }
+
+    // Cleanly release pipeline heap allocations and dedicated GSO socket after workers exit
+    if (owned_gso_fd) |fd| _ = std.c.close(fd);
+    if (crypto_queue_opt) |cq| page_alloc.destroy(cq);
+    if (data_pool_opt) |dp| page_alloc.destroy(dp);
 
     // Close extra TUN fds (skip tun_fds[0] — primary, closed by caller)
     for (1..opened_workers) |w| {
@@ -4393,7 +4942,7 @@ fn cmdDown(allocator: std.mem.Allocator) !void {
         std.process.exit(1);
     } else |err| switch (err) {
         error.ControlSocketUnavailable => {
-            if (comptime @import("builtin").os.tag != .linux) {
+            if (comptime @import("builtin").target.os.tag != .linux) {
                 try stderr.writeStreamingAll(zio(), "meshguard is not running (control socket unavailable).\n");
                 std.process.exit(1);
             }
@@ -4426,7 +4975,7 @@ fn cmdStatus(allocator: std.mem.Allocator) !void {
         return;
     } else |err| switch (err) {
         error.ControlSocketUnavailable => {
-            if (comptime @import("builtin").os.tag != .linux) {
+            if (comptime @import("builtin").target.os.tag != .linux) {
                 try stderr.writeStreamingAll(zio(), "meshguard is not running (control socket unavailable).\n");
                 std.process.exit(1);
             }
@@ -4582,6 +5131,11 @@ fn cmdStatus(allocator: std.mem.Allocator) !void {
                 peer.allowed_ip[0], peer.allowed_ip[1], peer.allowed_ip[2], peer.allowed_ip[3],
                 peer.allowed_cidr,
             });
+        }
+        if (peer.allowed_cidr6 != 0) {
+            var peer_ip6_buf: [64]u8 = undefined;
+            const peer_ip6_str = lib.wireguard.Ip.formatIpv6(peer.allowed_ip6, &peer_ip6_buf);
+            try writeFormatted(stdout, "    mesh ipv6: {s}/{d}\n", .{ peer_ip6_str, peer.allowed_cidr6 });
         }
 
         // Endpoint
@@ -5027,8 +5581,9 @@ fn cmdServiceShow(allocator: std.mem.Allocator, config_dir: []const u8, target: 
             const n = readAll(file, &pk_buf) catch 0;
             if (n > 0) {
                 const trimmed = std.mem.trim(u8, pk_buf[0..n], " \t\r\n");
-                _ = std.base64.standard.Decoder.decode(&peer_pk, trimmed) catch {};
-                found_peer = true;
+                if (decodeBase64Exact(32, trimmed, &peer_pk)) |_| {
+                    found_peer = true;
+                } else |_| {}
             }
         } else |_| {}
 
@@ -5567,6 +6122,686 @@ test "expectedChecksumFor reads sha256sum manifests" {
     try std.testing.expect(expectedChecksumFor(manifest, "meshguard-macos-arm64") == null);
 }
 
+test "P0-4 decodeBase64Exact rejects unpadded 44-char and oversized inputs without overflow" {
+    var out: [32]u8 = @splat(0xCC);
+    const valid_key: [32]u8 = @splat(0x42);
+    var valid_b64: [44]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&valid_b64, &valid_key);
+    try decodeBase64Exact(32, &valid_b64, &out);
+    try std.testing.expectEqualSlices(u8, &valid_key, &out);
+
+    // 44 unpadded Base64 chars decode to 33 bytes -> previously overflowed [32]u8 by 1 byte!
+    const unpadded_44: [44]u8 = @splat('A');
+    try std.testing.expectError(error.InvalidLength, decodeBase64Exact(32, &unpadded_44, &out));
+
+    // Oversized 200-char Base64 string -> previously overflowed stack buffer in cmdServiceShow!
+    const oversized: [200]u8 = @splat('A');
+    try std.testing.expectError(error.InvalidLength, decodeBase64Exact(32, &oversized, &out));
+
+    // Malformed Base64 characters with valid 32-byte padded length
+    var invalid_chars: [44]u8 = @splat('!');
+    invalid_chars[43] = '=';
+    try std.testing.expectError(error.InvalidBase64, decodeBase64Exact(32, &invalid_chars, &out));
+}
+
+test "P0-3 lookupPeerSlotByIpLocked routes both IPv4 and IPv6 mesh packets" {
+    const X = std.crypto.dh.X25519;
+    const priv: [32]u8 = @splat(7);
+    var dev = lib.wireguard.Device.WgDevice.init(priv, X.recoverPublicKey(priv));
+    const peer_wg = X.recoverPublicKey(@as([32]u8, @splat(9)));
+    const mesh_ip4 = [4]u8{ 10, 99, 12, 34 };
+    const mesh_ip6 = [16]u8{ 0xfd, 0x99, 0x6d, 0x67, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34 };
+    const ep = @import("protocol/messages.zig").Endpoint.initV4(.{ 198, 51, 100, 1 }, 51821);
+    const slot = try dev.addPeerWithEndpoint(@as([32]u8, @splat(5)), peer_wg, ep, mesh_ip4, mesh_ip6);
+
+    var pkt4: [40]u8 = @splat(0);
+    pkt4[0] = 0x45;
+    pkt4[16..20].* = mesh_ip4;
+    try std.testing.expectEqual(@as(?usize, slot), lookupPeerSlotByIpLocked(&dev, &pkt4));
+
+    var pkt6: [60]u8 = @splat(0);
+    pkt6[0] = 0x60;
+    pkt6[24..40].* = mesh_ip6;
+    try std.testing.expectEqual(@as(?usize, slot), lookupPeerSlotByIpLocked(&dev, &pkt6));
+
+    // Truncated IPv6 packet (<40B) and unknown destination return null cleanly
+    try std.testing.expectEqual(@as(?usize, null), lookupPeerSlotByIpLocked(&dev, pkt6[0..39]));
+    pkt6[39] = 0x99;
+    try std.testing.expectEqual(@as(?usize, null), lookupPeerSlotByIpLocked(&dev, &pkt6));
+}
+
+test "DP-2 ServiceFilter.isAllowAll and hasOrgPolicies match allow-all, empty global, and active policies" {
+    var sf = lib.services.Policy.ServiceFilter{};
+    try std.testing.expect(sf.isAllowAll());
+    try std.testing.expect(!sf.hasOrgPolicies());
+
+    // Empty global policy (e.g. comment-only global.policy) still qualifies as allow-all.
+    sf.global = lib.services.Policy.Policy{};
+    try std.testing.expect(sf.isAllowAll());
+
+    sf.default_action = .deny;
+    try std.testing.expect(!sf.isAllowAll());
+
+    sf.default_action = .allow;
+    sf.peer_count = 1;
+    try std.testing.expect(!sf.isAllowAll());
+    try std.testing.expect(!sf.hasOrgPolicies());
+
+    sf.peer_count = 0;
+    sf.org_count = 1;
+    try std.testing.expect(!sf.isAllowAll());
+    try std.testing.expect(sf.hasOrgPolicies());
+}
+
+test "P0-5 tickWgRekeyAndExpiry transmits 120s rekey initiation and retires 180s stale tunnels" {
+    const prev_io = runtime_io;
+    runtime_io = std.Io.Threaded.global_single_threaded.io();
+    defer runtime_io = prev_io;
+
+    const X = std.crypto.dh.X25519;
+    const Tunnel = lib.wireguard.Tunnel;
+    const Endpoint = @import("protocol/messages.zig").Endpoint;
+
+    var alice_sock = try lib.net.Udp.UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer alice_sock.close();
+    var bob_sock = try lib.net.Udp.UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer bob_sock.close();
+
+    const alice_priv: [32]u8 = @splat(0x11);
+    const alice_pub = X.recoverPublicKey(alice_priv);
+    const bob_priv: [32]u8 = @splat(0x22);
+    const bob_pub = X.recoverPublicKey(bob_priv);
+    const alice_id: [32]u8 = @splat(0xA1);
+    const bob_id: [32]u8 = @splat(0xB2);
+
+    var alice_dev = lib.wireguard.Device.WgDevice.init(alice_priv, alice_pub);
+    defer alice_dev.deinit();
+    var bob_dev = lib.wireguard.Device.WgDevice.init(bob_priv, bob_pub);
+    defer bob_dev.deinit();
+
+    const alice_ip = [4]u8{ 10, 99, 0, 1 };
+    const bob_ip = [4]u8{ 10, 99, 0, 2 };
+    const alice_ep = Endpoint.initV4(.{ 127, 0, 0, 1 }, alice_sock.port);
+    const bob_ep = Endpoint.initV4(.{ 127, 0, 0, 1 }, bob_sock.port);
+
+    const alice_slot = try alice_dev.addPeerWithEndpoint(bob_id, bob_pub, bob_ep, bob_ip, @splat(0));
+    _ = try bob_dev.addPeerWithEndpoint(alice_id, alice_pub, alice_ep, alice_ip, @splat(0));
+
+    var membership = lib.discovery.Membership.MembershipTable.init(std.testing.allocator, 5000);
+    defer membership.deinit();
+    var swim = lib.discovery.Swim.SwimProtocol.init(&membership, alice_sock, .{}, alice_id, alice_pub, alice_ip, alice_sock.port, null);
+    defer swim.deinit();
+
+    // Establish initial tunnel at t0.
+    const t0: i128 = 1_000_000 * std.time.ns_per_s;
+    const init0 = try alice_dev.initiateHandshakeAt(alice_slot, t0);
+    const resp0 = try bob_dev.handleInitiationFromEndpointAt(&init0, alice_ep, t0);
+    _ = try alice_dev.handleResponseFromEndpointAt(&resp0.response, bob_ep, t0);
+
+    // Before 120s: tickWgRekeyAndExpiry emits nothing.
+    try std.testing.expectEqual(@as(usize, 0), tickWgRekeyAndExpiry(&swim, &alice_dev, &alice_sock, t0 + Tunnel.REKEY_AFTER_TIME_NS - 1));
+
+    // At 120s: tickWgRekeyAndExpiry generates and transmits a 148-byte WireGuard Type 1 initiation.
+    const t_rekey = t0 + Tunnel.REKEY_AFTER_TIME_NS;
+    try std.testing.expectEqual(@as(usize, 1), tickWgRekeyAndExpiry(&swim, &alice_dev, &alice_sock, t_rekey));
+
+    // Bob receives the 148-byte rekey initiation over loopback UDP.
+    var recv_buf: [256]u8 = undefined;
+    var received: ?[]const u8 = null;
+    var tries: usize = 0;
+    while (tries < 50) : (tries += 1) {
+        if (try bob_sock.recvFrom(&recv_buf)) |pkt| {
+            received = pkt.data;
+            break;
+        }
+        std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
+    }
+    try std.testing.expect(received != null);
+    try std.testing.expectEqual(@as(usize, @sizeOf(lib.wireguard.Noise.HandshakeInitiation)), received.?.len);
+
+    // Complete the rekey handshake so Alice rotates old active_tunnel -> previous_tunnel.
+    var rekey_init: lib.wireguard.Noise.HandshakeInitiation = undefined;
+    @memcpy(std.mem.asBytes(&rekey_init), received.?);
+    const resp1 = try bob_dev.handleInitiationFromEndpointAt(&rekey_init, alice_ep, t_rekey);
+    _ = try alice_dev.handleResponseFromEndpointAt(&resp1.response, bob_ep, t_rekey);
+    try std.testing.expect(alice_dev.peers[alice_slot].?.previous_tunnel != null);
+
+    // At 180s (REJECT_AFTER_TIME): tickWgRekeyAndExpiry expires and zeroes previous_tunnel.
+    const t_expire = t0 + Tunnel.REJECT_AFTER_TIME_NS;
+    try std.testing.expectEqual(@as(usize, 0), tickWgRekeyAndExpiry(&swim, &alice_dev, &alice_sock, t_expire));
+    try std.testing.expect(alice_dev.peers[alice_slot].?.previous_tunnel == null);
+}
+
+test "DP-2 & P0-5 processGroDatagram promotes next_tunnel on keepalive and decrypts previous_tunnel handover" {
+    if (comptime @import("builtin").target.os.tag != .linux) return;
+    const prev_io = runtime_io;
+    runtime_io = std.Io.Threaded.global_single_threaded.io();
+    defer runtime_io = prev_io;
+
+    const X = std.crypto.dh.X25519;
+    const Tunnel = lib.wireguard.Tunnel;
+    const Endpoint = @import("protocol/messages.zig").Endpoint;
+
+    var dummy_sock = try lib.net.Udp.UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer dummy_sock.close();
+
+    const alice_priv: [32]u8 = @splat(0x33);
+    const alice_pub = X.recoverPublicKey(alice_priv);
+    const bob_priv: [32]u8 = @splat(0x44);
+    const bob_pub = X.recoverPublicKey(bob_priv);
+    const alice_id: [32]u8 = @splat(0xC3);
+    const bob_id: [32]u8 = @splat(0xD4);
+    const alice_ip = [4]u8{ 10, 99, 1, 1 };
+    const bob_ip = [4]u8{ 10, 99, 1, 2 };
+    const ep = Endpoint.initV4(.{ 127, 0, 0, 1 }, dummy_sock.port);
+
+    var alice_dev = lib.wireguard.Device.WgDevice.init(alice_priv, alice_pub);
+    defer alice_dev.deinit();
+    var bob_dev = lib.wireguard.Device.WgDevice.init(bob_priv, bob_pub);
+    defer bob_dev.deinit();
+
+    const alice_slot = try alice_dev.addPeerWithEndpoint(bob_id, bob_pub, ep, bob_ip, @splat(0));
+    const bob_slot = try bob_dev.addPeerWithEndpoint(alice_id, alice_pub, ep, alice_ip, @splat(0));
+
+    // Initial handshake at t0.
+    const t0: i128 = 2_000_000 * std.time.ns_per_s;
+    const init0 = try alice_dev.initiateHandshakeAt(alice_slot, t0);
+    const resp0 = try bob_dev.handleInitiationFromEndpointAt(&init0, ep, t0);
+    _ = try alice_dev.handleResponseFromEndpointAt(&resp0.response, ep, t0);
+
+    // Capture an in-flight old-key packet before Alice switches to the rekeyed session.
+    var old_ip: [48]u8 = @splat(0);
+    old_ip[0] = 0x45;
+    std.mem.writeInt(u16, old_ip[2..4], 48, .big);
+    old_ip[12..16].* = alice_ip;
+    old_ip[16..20].* = bob_ip;
+    old_ip[20] = 0xAA;
+    var old_ct: [128]u8 = undefined;
+    const old_ct_len = try alice_dev.encryptForPeerWithTime(alice_slot, &old_ip, &old_ct, t0 + Tunnel.REKEY_AFTER_TIME_NS);
+
+    // Live 120s rekey: Bob stages responder keys in `next_tunnel` (awaiting RX confirmation).
+    const t_rekey = t0 + Tunnel.REKEY_AFTER_TIME_NS;
+    const init1 = try alice_dev.initiateHandshakeAt(alice_slot, t_rekey);
+    const resp1 = try bob_dev.handleInitiationFromEndpointAt(&init1, ep, t_rekey);
+    _ = try alice_dev.handleResponseFromEndpointAt(&resp1.response, ep, t_rekey);
+
+    const new_bob_idx = bob_dev.peers[bob_slot].?.next_tunnel.?.keys.sending_index;
+    const old_bob_idx = bob_dev.peers[bob_slot].?.active_tunnel.?.keys.sending_index;
+    try std.testing.expect(bob_dev.peers[bob_slot].?.next_tunnel != null);
+    try std.testing.expect(bob_dev.peers[bob_slot].?.next_tunnel_promote_on_rx);
+
+    // Segment 1: new-key IPv4 packet (same 80B ciphertext size as old_ct for GRO coalescing).
+    var new_ip: [48]u8 = @splat(0);
+    new_ip[0] = 0x45;
+    std.mem.writeInt(u16, new_ip[2..4], 48, .big);
+    new_ip[12..16].* = alice_ip;
+    new_ip[16..20].* = bob_ip;
+    new_ip[20] = 0xBB;
+    var new_ct: [128]u8 = undefined;
+    const new_ct_len = try alice_dev.encryptForPeerWithTime(alice_slot, &new_ip, &new_ct, t_rekey);
+    try std.testing.expectEqual(old_ct_len, new_ct_len);
+
+    // Segment 2: 0-byte WireGuard §6.2 keepalive on the new key (32B ciphertext, trailing short GRO seg).
+    var ka_ct: [64]u8 = undefined;
+    const ka_ct_len = try alice_dev.encryptForPeerWithTime(alice_slot, &.{}, &ka_ct, t_rekey);
+    try std.testing.expectEqual(@as(usize, 32), ka_ct_len);
+
+    // Coalesce [new_ct, old_ct, ka_ct] into one GRO buffer (segment_size = new_ct_len).
+    var gro_buf: [256]u8 = undefined;
+    @memcpy(gro_buf[0..new_ct_len], new_ct[0..new_ct_len]);
+    @memcpy(gro_buf[new_ct_len .. new_ct_len + old_ct_len], old_ct[0..old_ct_len]);
+    @memcpy(gro_buf[new_ct_len + old_ct_len .. new_ct_len + old_ct_len + ka_ct_len], ka_ct[0..ka_ct_len]);
+    const gro_total = new_ct_len + old_ct_len + ka_ct_len;
+
+    var membership = lib.discovery.Membership.MembershipTable.init(std.testing.allocator, 5000);
+    defer membership.deinit();
+    var swim = lib.discovery.Swim.SwimProtocol.init(&membership, dummy_sock, .{}, bob_id, bob_pub, bob_ip, dummy_sock.port, null);
+    defer swim.deinit();
+    const dummy_tun = lib.net.Tun.TunDevice{ .fd = -1, .name = @splat(0), .name_len = 0, .vnet_hdr = false };
+    var decrypt_storage: [8][1500]u8 = undefined;
+    var decrypt_lens: [8]usize = undefined;
+    var n_decrypted: usize = 0;
+    const sf = lib.services.Policy.ServiceFilter{};
+
+    processGroDatagram(
+        gro_buf[0..gro_total],
+        @intCast(new_ct_len),
+        .{ 127, 0, 0, 1 },
+        dummy_sock.port,
+        &bob_dev,
+        &swim,
+        &dummy_sock,
+        &dummy_tun,
+        std.Io.File.stdout(),
+        &decrypt_storage,
+        &decrypt_lens,
+        &n_decrypted,
+        &sf,
+        t_rekey,
+    );
+
+    // Both IPv4 packets (new + in-flight old) decrypted; 0-byte keepalive did NOT consume a TUN slot.
+    try std.testing.expectEqual(@as(usize, 2), n_decrypted);
+    try std.testing.expectEqual(@as(usize, 48), decrypt_lens[0]);
+    try std.testing.expectEqual(@as(u8, 0xBB), decrypt_storage[0][20]);
+    try std.testing.expectEqual(@as(usize, 48), decrypt_lens[1]);
+    try std.testing.expectEqual(@as(u8, 0xAA), decrypt_storage[1][20]);
+
+    // Post-unlock promoteNextTunnel promoted next_tunnel -> active_tunnel and rotated old active -> previous_tunnel!
+    const bob_peer = bob_dev.peers[bob_slot].?;
+    try std.testing.expect(bob_peer.next_tunnel == null);
+    try std.testing.expectEqual(new_bob_idx, bob_peer.active_tunnel.?.keys.sending_index);
+    try std.testing.expectEqual(old_bob_idx, bob_peer.previous_tunnel.?.keys.sending_index);
+
+    // Verify a standalone 0-byte keepalive also triggers next_tunnel promotion on a fresh rekey!
+    const t_rekey2 = t_rekey + Tunnel.REKEY_AFTER_TIME_NS;
+    const init2 = try alice_dev.initiateHandshakeAt(alice_slot, t_rekey2);
+    const resp2 = try bob_dev.handleInitiationFromEndpointAt(&init2, ep, t_rekey2);
+    _ = try alice_dev.handleResponseFromEndpointAt(&resp2.response, ep, t_rekey2);
+    const new_bob_idx2 = bob_dev.peers[bob_slot].?.next_tunnel.?.keys.sending_index;
+
+    var ka2_ct: [64]u8 = undefined;
+    const ka2_len = try alice_dev.encryptForPeerWithTime(alice_slot, &.{}, &ka2_ct, t_rekey2);
+    n_decrypted = 0;
+    processGroDatagram(
+        ka2_ct[0..ka2_len],
+        0,
+        .{ 127, 0, 0, 1 },
+        dummy_sock.port,
+        &bob_dev,
+        &swim,
+        &dummy_sock,
+        &dummy_tun,
+        std.Io.File.stdout(),
+        &decrypt_storage,
+        &decrypt_lens,
+        &n_decrypted,
+        &sf,
+        t_rekey2,
+    );
+    try std.testing.expectEqual(@as(usize, 0), n_decrypted);
+    try std.testing.expect(bob_dev.peers[bob_slot].?.next_tunnel == null);
+    try std.testing.expectEqual(new_bob_idx2, bob_dev.peers[bob_slot].?.active_tunnel.?.keys.sending_index);
+}
+
+test "DP-3 prepareCoalescedHeader preserves final TCP PSH flag and updates IP/GSO headers" {
+    if (comptime @import("builtin").target.os.tag != .linux) return;
+    const Offload = lib.net.Offload;
+
+    var first: [140]u8 = @splat(0);
+    var last: [140]u8 = @splat(0);
+    first[0] = 0x45;
+    std.mem.writeInt(u16, first[2..4], 140, .big);
+    first[6] = 0x40;
+    first[8] = 64;
+    first[9] = 6; // TCP
+    first[12..16].* = .{ 10, 99, 0, 1 };
+    first[16..20].* = .{ 10, 99, 0, 2 };
+    first[32] = 0x50;
+    first[33] = 0x10; // ACK only
+
+    last = first;
+    last[33] = 0x18; // ACK | PSH on final segment
+
+    var vhdr_bytes: [Offload.VNET_HDR_LEN]u8 = undefined;
+    var hdr_buf: [120]u8 = undefined;
+    const hdr_len = prepareCoalescedHeader(&first, &last, 20, 20, 240, 100, &vhdr_bytes, &hdr_buf);
+    try std.testing.expectEqual(@as(usize, 40), hdr_len);
+    // Final segment PSH flag MUST be preserved on coalesced header
+    try std.testing.expectEqual(@as(u8, 0x18), hdr_buf[33]);
+    // Updated IPv4 total_len and valid header checksum
+    try std.testing.expectEqual(@as(u16, 240), std.mem.readInt(u16, hdr_buf[2..4], .big));
+    try std.testing.expectEqual(@as(u16, 0xFFFF), Offload.inetChecksum(hdr_buf[0..20], 0));
+    // Verify virtio_net_hdr metadata
+    const vhdr: *const Offload.VirtioNetHdr = @ptrCast(@alignCast(&vhdr_bytes));
+    try std.testing.expectEqual(Offload.GSO_TCPV4, vhdr.gso_type);
+    try std.testing.expectEqual(@as(u16, 100), vhdr.gso_size);
+    try std.testing.expectEqual(@as(u16, 40), vhdr.hdr_len);
+    try std.testing.expectEqual(Offload.F_NEEDS_CSUM, vhdr.flags);
+}
+
+test {
+    // Ensure LAN discovery tests execute as part of `zig build test` on all platforms.
+    _ = lib.discovery.Lan;
+}
+
+test "P0-9 TrustReload reloads revocations, services policies, rejects bad policy, and clears deleted node.cert" {
+    const prev_io = runtime_io;
+    runtime_io = std.Io.Threaded.global_single_threaded.io();
+    defer runtime_io = prev_io;
+
+    const allocator = std.testing.allocator;
+    const Org = lib.identity.Org;
+    const Trust = lib.identity.Trust;
+    const ServicePolicy = lib.services.Policy;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(zio(), ".", allocator);
+    defer allocator.free(tmp_path);
+
+    const log_path = try std.fs.path.join(allocator, &.{ tmp_path, "reload.log" });
+    defer allocator.free(log_path);
+    const log_file = try std.Io.Dir.createFileAbsolute(zio(), log_path, .{});
+    defer log_file.close(zio());
+
+    var sock = try lib.net.Udp.UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer sock.close();
+
+    const DeadCounter = struct {
+        dead_count: usize = 0,
+        last_dead: [32]u8 = @splat(0),
+
+        fn onJoin(_: *anyopaque, _: *const lib.discovery.Membership.Peer) void {}
+        fn onDead(raw: *anyopaque, pubkey: [32]u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.dead_count += 1;
+            self.last_dead = pubkey;
+        }
+        fn onPunched(_: *anyopaque, _: *const lib.discovery.Membership.Peer, _: @import("protocol/messages.zig").Endpoint) void {}
+    };
+    var dead_counter = DeadCounter{};
+
+    const our_kp = lib.identity.Keys.generate();
+    const victim_kp = lib.identity.Keys.generate();
+    const org_kp = Org.generateOrgKeyPair();
+    const org_pk = org_kp.public_key.toBytes();
+    const our_pk = our_kp.public_key.toBytes();
+    const victim_pk = victim_kp.public_key.toBytes();
+
+    var membership = lib.discovery.Membership.MembershipTable.init(allocator, 15000);
+    defer membership.deinit();
+    var swim = lib.discovery.Swim.SwimProtocol.init(
+        &membership,
+        sock,
+        .{},
+        our_pk,
+        @splat(0x22),
+        .{ 10, 99, 0, 1 },
+        51830,
+        .{
+            .ctx = @ptrCast(&dead_counter),
+            .onPeerJoin = DeadCounter.onJoin,
+            .onPeerDead = DeadCounter.onDead,
+            .onPeerPunched = DeadCounter.onPunched,
+        },
+    );
+    defer swim.deinit();
+
+    // 1. Seed trusted_orgs/acme.org, node.cert, and services/global.policy (allow tcp 22, deny all).
+    var org_b64: [44]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&org_b64, &org_pk);
+    try Trust.addTrustedOrg(allocator, tmp_path, &org_b64, "acme");
+
+    const our_cert = try Org.issueCertificate(org_kp, our_pk, "self-node", 0);
+    const cert_path = try std.fs.path.join(allocator, &.{ tmp_path, "node.cert" });
+    defer allocator.free(cert_path);
+    try Org.saveCertificate(allocator, cert_path, &our_cert);
+
+    try tmp_dir.dir.createDirPath(zio(), "services");
+    try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "services/global.policy", .data = "allow tcp 22\ndeny all\n" });
+
+    var sf = ServicePolicy.ServiceFilter{};
+    var reloader = TrustReload{
+        .allocator = allocator,
+        .config_dir = tmp_path,
+        .stdout = log_file,
+        .service_filter = &sf,
+    };
+
+    try reloader.reload(&swim);
+    try std.testing.expect(swim.enforce_trust);
+    try std.testing.expectEqual(@as(usize, 1), swim.trusted_orgs.items.len);
+    try std.testing.expect(swim.our_org_cert != null);
+    try std.testing.expect(!sf.isAllowAll());
+    try std.testing.expect(sf.check(victim_pk, org_pk, .tcp, 22));
+    try std.testing.expect(!sf.check(victim_pk, org_pk, .tcp, 8080));
+
+    // 2. Add an org-certified alive peer, verify reload without revocation keeps it alive,
+    //    then drop a revocation in revoked/, delete node.cert, and switch services/global.policy
+    //    to allow tcp 443 only.
+    const victim_cert = try Org.issueCertificate(org_kp, victim_pk, "victim", 0);
+    var victim_cert_wire: [lib.protocol.Messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
+    victim_cert.serialize(&victim_cert_wire);
+    try membership.upsert(.{
+        .pubkey = victim_pk,
+        .name = "",
+        .state = .alive,
+        .gossip_endpoint = @import("protocol/messages.zig").Endpoint.initV4(.{ 127, 0, 0, 1 }, 51822),
+        .wg_pubkey = @splat(0x33),
+        .mesh_ip = .{ 10, 99, 0, 2 },
+        .mesh_ip6 = lib.wireguard.Ip.deriveIpv6FromPubkeyBytes(victim_pk),
+        .wg_port = 51830,
+        .lamport = 1,
+        .last_seen_ns = 1,
+        .suspected_at_ns = null,
+        .last_rtt_ns = null,
+        .handshake_complete = true,
+        .org_pubkey = org_pk,
+        .cert_expires_at = 0,
+    });
+    try reloader.reload(&swim);
+    try std.testing.expectEqual(@as(usize, 0), dead_counter.dead_count);
+    try std.testing.expectEqual(lib.discovery.Membership.PeerState.alive, membership.peers.get(victim_pk).?.state);
+
+    const rev = try Org.issueOrgRevoke(org_kp, victim_pk, 2, 100);
+    const rev_path = try Org.saveOrgRevoke(allocator, tmp_path, rev);
+    defer allocator.free(rev_path);
+    try std.Io.Dir.cwd().deleteFile(zio(), cert_path);
+    try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "services/global.policy", .data = "allow tcp 443\ndeny all\n" });
+
+    try reloader.reload(&swim);
+    // Deleted node.cert MUST clear our_org_cert.
+    try std.testing.expect(swim.our_org_cert == null);
+    // Revocation MUST be loaded, retained, and immediately evict the revoked peer.
+    try std.testing.expectEqual(@as(usize, 1), swim.org_revokes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), dead_counter.dead_count);
+    try std.testing.expectEqualSlices(u8, &victim_pk, &dead_counter.last_dead);
+    try std.testing.expectEqual(lib.discovery.Membership.PeerState.dead, membership.peers.get(victim_pk).?.state);
+    // Updated service policy MUST take effect.
+    try std.testing.expect(!sf.check(victim_pk, org_pk, .tcp, 22));
+    try std.testing.expect(sf.check(victim_pk, org_pk, .tcp, 443));
+
+    // 3. Removing the .revoke file and reloading MUST clear stale revocations via replaceRevocations.
+    try std.Io.Dir.cwd().deleteFile(zio(), rev_path);
+    try reloader.reload(&swim);
+    try std.testing.expectEqual(@as(usize, 0), swim.org_revokes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), swim.revoked_nodes.items.len);
+
+    // 4. Corrupt services/global.policy -> reload MUST keep existing good policy intact!
+    try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "services/global.policy", .data = "bogus_action tcp 9999\n" });
+    try reloader.reload(&swim);
+    try std.testing.expect(!sf.check(victim_pk, org_pk, .tcp, 22));
+    try std.testing.expect(sf.check(victim_pk, org_pk, .tcp, 443));
+}
+
+test "P0-10 & P0-14 loadStartupTrust and loadServiceFilterForUp enforce fail-closed defaults and kernel guard" {
+    const prev_io = runtime_io;
+    runtime_io = std.Io.Threaded.global_single_threaded.io();
+    defer runtime_io = prev_io;
+
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(zio(), ".", allocator);
+    defer allocator.free(tmp_path);
+
+    // 1. Empty trust dirs on non-relay without --open MUST refuse to start (fail-closed).
+    try std.testing.expectError(error.EmptyTrustList, loadStartupTrust(allocator, tmp_path, false, false, null));
+
+    // 2. Empty trust dirs on --relay without --open is allowed (starts closed).
+    var relay_trust = try loadStartupTrust(allocator, tmp_path, false, true, null);
+    defer relay_trust.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), relay_trust.authorized_peers.len);
+    try std.testing.expectEqual(@as(usize, 0), relay_trust.trusted_orgs.len);
+
+    // 3. Explicit --open is allowed on empty trust dirs.
+    var open_trust = try loadStartupTrust(allocator, tmp_path, true, false, null);
+    defer open_trust.deinit(allocator);
+
+    // 4. Kernel mode with empty services/ succeeds; with active services/ policy fails fast.
+    var diag = lib.services.Policy.LoadDiagnostics{};
+    const empty_sf = try loadServiceFilterForUp(tmp_path, true, false, &diag);
+    try std.testing.expect(empty_sf.isAllowAll());
+
+    try tmp_dir.dir.createDirPath(zio(), "services");
+    try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "services/global.policy", .data = "allow tcp 22\ndeny all\n" });
+    try std.testing.expectError(error.KernelModeServicePolicyUnsupported, loadServiceFilterForUp(tmp_path, true, false, &diag));
+    // Userspace mode (use_kernel_wg = false) accepts the same policy.
+    const user_sf = try loadServiceFilterForUp(tmp_path, false, false, &diag);
+    try std.testing.expect(!user_sf.isAllowAll());
+
+    // 5. Real filesystem error on trusted_orgs/ (regular file where dir expected) MUST NOT be swallowed.
+    try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "trusted_orgs", .data = "not a directory" });
+    var trust_diag = StartupTrustDiag{};
+    try std.testing.expectError(error.NotDir, loadStartupTrust(allocator, tmp_path, false, true, &trust_diag));
+    try std.testing.expectEqualStrings("trusted_orgs/", trust_diag.source);
+}
+
+test "P0-14 kernelEventLoop serves STATUS, RELOAD, and STOP over Unix control socket" {
+    if (comptime @import("builtin").target.os.tag != .linux) return;
+    const prev_io = runtime_io;
+    runtime_io = std.Io.Threaded.global_single_threaded.io();
+    defer runtime_io = prev_io;
+
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(zio(), ".", allocator);
+    defer allocator.free(tmp_path);
+
+    // Keep the Unix socket path under /tmp so it stays well within sockaddr_un.sun_path (108 bytes).
+    var rand_bytes: [8]u8 = undefined;
+    zio().random(&rand_bytes);
+    const sock_path = try std.fmt.allocPrint(allocator, "/tmp/mg-kloop-{x}.sock", .{std.fmt.bytesToHex(rand_bytes, .lower)});
+    defer allocator.free(sock_path);
+    defer std.Io.Dir.cwd().deleteFile(zio(), sock_path) catch {};
+
+    const log_path = try std.fs.path.join(allocator, &.{ tmp_path, "kernel-ctrl.log" });
+    defer allocator.free(log_path);
+    const log_file = try std.Io.Dir.createFileAbsolute(zio(), log_path, .{});
+    defer log_file.close(zio());
+
+    var udp_sock = try lib.net.Udp.UdpSocket.bindAddr(.{ 127, 0, 0, 1 }, 0);
+    defer udp_sock.close();
+
+    var membership = lib.discovery.Membership.MembershipTable.init(allocator, 15000);
+    defer membership.deinit();
+
+    var control = try lib.services.Control.ControlSocket.init(
+        allocator,
+        &membership,
+        @splat(0x41),
+        .{ 10, 99, 0, 9 },
+        @splat(0x42),
+        sock_path,
+    );
+    defer control.deinit(allocator);
+
+    var swim = lib.discovery.Swim.SwimProtocol.init(
+        &membership,
+        udp_sock,
+        .{},
+        @splat(0x41),
+        @splat(0x43),
+        .{ 10, 99, 0, 9 },
+        51830,
+        null,
+    );
+    defer swim.deinit();
+    // Start with a non-null org cert; there is no node.cert in tmp_path, so RELOAD must clear it.
+    swim.setOrgCert(@splat(0xAB));
+    control.setStopFlag(&swim.running);
+
+    const HookCtx = struct {
+        reloader: TrustReload,
+        reloads_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+        fn run(raw: *anyopaque, s: *lib.discovery.Swim.SwimProtocol) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            TrustReload.run(@ptrCast(&self.reloader), s);
+            _ = self.reloads_done.fetchAdd(1, .release);
+        }
+    };
+    var hook_ctx = HookCtx{
+        .reloader = .{
+            .allocator = allocator,
+            .config_dir = tmp_path,
+            .stdout = log_file,
+        },
+    };
+    swim.reload_hook = .{ .ctx = @ptrCast(&hook_ctx), .run = HookCtx.run };
+    control.reload_flag = &swim.reload_requested;
+    try control.listen();
+
+    const sendUnixLine = struct {
+        fn send(path: []const u8, cmd: []const u8, out: []u8) !usize {
+            const fd = std.c.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+            if (fd < 0) return error.SocketCreateFailed;
+            defer _ = std.c.close(fd);
+
+            var addr = std.mem.zeroes(posix.sockaddr.un);
+            addr.family = posix.AF.UNIX;
+            @memcpy(addr.path[0..path.len], path);
+            const addr_len: posix.socklen_t = @intCast(@offsetOf(posix.sockaddr.un, "path") + path.len + 1);
+            if (std.c.connect(fd, @ptrCast(&addr), addr_len) != 0) return error.ConnectFailed;
+
+            var written: usize = 0;
+            while (written < cmd.len) {
+                const rc = std.c.write(fd, cmd[written..].ptr, cmd.len - written);
+                if (rc <= 0) return error.WriteFailed;
+                written += @intCast(rc);
+            }
+
+            var used: usize = 0;
+            while (used < out.len) {
+                const rc = std.c.read(fd, out[used..].ptr, out.len - used);
+                if (rc <= 0) break;
+                used += @intCast(rc);
+                if (std.mem.indexOfScalar(u8, out[0..used], '\n')) |nl_idx| return nl_idx + 1;
+            }
+            return used;
+        }
+    }.send;
+
+    const loop_thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *lib.discovery.Swim.SwimProtocol, c: *lib.services.Control.ControlSocket) void {
+            kernelEventLoop(s, c) catch {};
+        }
+    }.run, .{ &swim, &control });
+    var joined = false;
+    defer if (!joined) {
+        swim.stop();
+        loop_thread.join();
+    };
+
+    var resp_buf: [2048]u8 = undefined;
+    const status_len = try sendUnixLine(sock_path, "STATUS\n", &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..status_len], "\"running\":true") != null);
+
+    const reload_len = try sendUnixLine(sock_path, "RELOAD\n", &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..reload_len], "\"reloading\":true") != null);
+
+    var reloaded = false;
+    for (0..50) |_| {
+        if (hook_ctx.reloads_done.load(.acquire) >= 1) {
+            reloaded = true;
+            break;
+        }
+        std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(10 * std.time.ns_per_ms), .awake) catch {};
+    }
+    try std.testing.expect(reloaded);
+
+    const stop_len = try sendUnixLine(sock_path, "STOP\n", &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..stop_len], "\"ok\":true") != null);
+
+    loop_thread.join();
+    joined = true;
+
+    // Checked race-free after kernelEventLoop exited: deleted node.cert cleared our_org_cert.
+    try std.testing.expect(swim.our_org_cert == null);
+}
+
 // ─── Agent & E2EE Messaging Commands ───
 
 const parsePubkey = lib.services.Control.parsePubkey;
@@ -5722,7 +6957,7 @@ fn executeShellCommand(
     out_buf: []u8,
     err_buf: []u8,
 ) ShellResult {
-    const is_win = comptime @import("builtin").os.tag == .windows;
+    const is_win = comptime @import("builtin").target.os.tag == .windows;
     const argv: []const []const u8 = if (is_win)
         &.{ "cmd.exe", "/c", command }
     else

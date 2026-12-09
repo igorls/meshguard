@@ -10,7 +10,7 @@ pub const Config = struct {
 
     pub fn getEnvVarOwned(allocator: std.mem.Allocator, key: []const u8) !?[]u8 {
         const builtin = @import("builtin");
-        if (comptime builtin.os.tag == .windows) {
+        if (comptime builtin.target.os.tag == .windows) {
             return std.process.Environ.getAlloc(.{ .block = .global }, allocator, key) catch |err| switch (err) {
                 error.EnvironmentVariableMissing => null,
                 else => |other| return other,
@@ -93,7 +93,7 @@ pub const Config = struct {
         }
 
         const builtin = @import("builtin");
-        if (comptime builtin.os.tag == .windows) {
+        if (comptime builtin.target.os.tag == .windows) {
             // Windows: %APPDATA%\meshguard (e.g. C:\Users\user\AppData\Roaming\meshguard)
             if (try getEnvVarOwned(allocator, "APPDATA")) |appdata| {
                 defer allocator.free(appdata);

@@ -4,12 +4,12 @@
 //! so they can be used both by the CLI binary and by embedders.
 
 const builtin = @import("builtin");
-const is_linux = builtin.os.tag == .linux;
-const is_windows = builtin.os.tag == .windows;
-const is_macos = builtin.os.tag == .macos;
-const is_ios = builtin.os.tag == .ios;
+const is_linux = builtin.target.os.tag == .linux;
+const is_windows = builtin.target.os.tag == .windows;
+const is_macos = builtin.target.os.tag == .macos;
+const is_ios = builtin.target.os.tag == .ios;
 const is_darwin = is_macos or is_ios;
-const is_freebsd = builtin.os.tag == .freebsd;
+const is_freebsd = builtin.target.os.tag == .freebsd;
 
 pub const identity = struct {
     pub const Keys = @import("identity/keys.zig");
@@ -117,7 +117,14 @@ test {
         _ = wireguard.RtNetlink;
         _ = wireguard.NlSocket;
         _ = net.IoUring;
+        _ = net.BatchUdp;
+        _ = net.Offload;
     }
+    if (is_windows) {
+        _ = net.WinCfg;
+    }
+    // Pure FreeBSD ioctl constant, struct layout, and 4-byte AF framing tests run on all OSes.
+    _ = @import("net/fbsdtun.zig");
     _ = services.Policy;
     _ = services.Control;
     _ = protocol.AppChannel;

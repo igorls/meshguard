@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
     // resolved target's os.tag.
     const resolved_os = if (target.query.os_tag) |os| os else target.result.os.tag;
     const resolved_abi = if (target.query.abi) |abi| abi else target.result.abi;
-    // 32-bit ARM Android is .androideabi; the other Android targets are .android.
+    // Android targets use the .android ABI on Linux (64-bit arm64-v8a / x86_64).
     const is_android = resolved_os == .linux and resolved_abi.isAndroid();
     const is_ios = resolved_os == .ios;
     const is_windows = resolved_os == .windows;
@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
     // ─── Crypto backend selection (meshguard#102) ───
     // libsodium is an OPTIONAL accelerator (AVX2 ChaCha20-Poly1305 on Linux),
     // not a required dependency. std.crypto is the portable fallback.
-    //   auto   → libsodium on Linux desktop (non-Android), std.crypto elsewhere
+    //   auto   → libsodium on native Linux desktop when installed, std.crypto elsewhere
     //   std    → std.crypto everywhere (no libsodium link)
     //   sodium → force libsodium (link must be available for the target)
     const CryptoBackend = enum { auto, std, sodium };
@@ -59,13 +59,12 @@ pub fn build(b: *std.Build) void {
     }
     const crypto_backend = crypto_backend_opt orelse .auto;
 
-    // libsodium is only auto-selected on Linux desktop (non-Android), where the
-    // vendored/system .so provides the AVX2 assembly. Everywhere else → std.crypto.
-    const auto_libsodium = (resolved_os == .linux and !is_android);
+    // libsodium is only auto-selected on native Linux desktop (non-Android) when
+    // libsodium is actually available for linking. Everywhere else → std.crypto.
     const use_libsodium = if (no_sodium) false else switch (crypto_backend) {
         .std => false,
         .sodium => true,
-        .auto => auto_libsodium,
+        .auto => (resolved_os == .linux and !is_android and hasSystemLibsodium(b, target)),
     };
 
     // Exposed to source via @import("build_options") so tunnel.zig / main.zig
@@ -283,5 +282,79 @@ pub fn build(b: *std.Build) void {
         if (ffi_tests_step) |step| {
             test_step.dependOn(step);
         }
+
+        const exe_test_mod = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        exe_test_mod.addImport("build_options", build_options_mod);
+        if (use_libsodium) {
+            exe_test_mod.linkSystemLibrary("sodium", .{});
+        }
+        if (is_windows) {
+            exe_test_mod.linkSystemLibrary("ws2_32", .{});
+        }
+        const exe_tests = b.addTest(.{
+            .root_module = exe_test_mod,
+        });
+        const run_exe_tests = b.addRunArtifact(exe_tests);
+        test_step.dependOn(&run_exe_tests.step);
     }
+}
+
+/// Probes whether libsodium development libraries (`libsodium.so` / `libsodium.a`
+/// or `pkg-config --exists libsodium`) are available on a native Linux host so
+/// `-Dcrypto-backend=auto` falls back cleanly to `std.crypto` when absent.
+fn hasSystemLibsodium(b: *std.Build, target: std.Build.ResolvedTarget) bool {
+    if (b.graph.host.result.os.tag != .linux or !target.query.isNative()) return false;
+    b.graph.poisonCache();
+    const io = b.graph.io;
+
+    for (b.graph.search_prefixes.items) |prefix| {
+        for ([_][]const u8{ "lib", "lib64" }) |subdir| {
+            for ([_][]const u8{ "libsodium.so", "libsodium.a" }) |name| {
+                const candidate = b.pathJoin(&.{ prefix, subdir, name });
+                if (std.Io.Dir.accessAbsolute(io, candidate, .{})) |_| return true else |_| {}
+            }
+        }
+    }
+
+    const base_dirs = [_][]const u8{
+        "/usr/local/lib",
+        "/usr/lib64",
+        "/lib64",
+        "/usr/lib",
+        "/lib",
+    };
+    for (base_dirs) |dir| {
+        for ([_][]const u8{ "libsodium.so", "libsodium.a" }) |name| {
+            const candidate = b.pathJoin(&.{ dir, name });
+            if (std.Io.Dir.accessAbsolute(io, candidate, .{})) |_| return true else |_| {}
+        }
+    }
+
+    const multiarch_dir: ?[]const u8 = switch (target.result.cpu.arch) {
+        .x86_64 => "x86_64-linux-gnu",
+        .aarch64 => "aarch64-linux-gnu",
+        .arm => "arm-linux-gnueabihf",
+        .riscv64 => "riscv64-linux-gnu",
+        else => null,
+    };
+    if (multiarch_dir) |arch_dir| {
+        for ([_][]const u8{ "/usr/lib", "/lib" }) |root| {
+            for ([_][]const u8{ "libsodium.so", "libsodium.a" }) |name| {
+                const candidate = b.pathJoin(&.{ root, arch_dir, name });
+                if (std.Io.Dir.accessAbsolute(io, candidate, .{})) |_| return true else |_| {}
+            }
+        }
+    }
+
+    var exit_code: u8 = 0;
+    if (b.runAllowFail(&.{ "pkg-config", "--exists", "libsodium" }, &exit_code, .ignore)) |_| {
+        return true;
+    } else |_| {}
+
+    return false;
 }

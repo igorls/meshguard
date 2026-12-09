@@ -10,7 +10,7 @@
 #                                       (32-bit ARMv7-A with NEON, hard-float)
 #   meshguard-ffi-freebsd-amd64.tar.gz  shared and static library, header
 #   meshguard-ffi-android.zip           jniLibs/<abi>/libmeshguard-ffi.so, header
-#                                       (arm64-v8a, armeabi-v7a and x86_64)
+#                                       (arm64-v8a and x86_64)
 #
 # Android needs only the NDK sysroot (Bionic headers and libc stubs). Set
 # ANDROID_NDK_HOME or ANDROID_NDK_ROOT to the NDK. MESHGUARD_LIBRARY_PLATFORMS
@@ -20,17 +20,18 @@ if [[ $# -gt 1 ]]; then
   echo 'Usage: scripts/build-libraries.sh [output-directory]' >&2
   exit 1
 fi
-if [[ "$(zig version)" != 0.17.0 ]]; then
-  echo 'Library packaging requires Zig 0.17.0.' >&2
+if [[ "$(zig version)" != 0.18.0-dev.1708+99ab0934a ]]; then
+  echo 'Library packaging requires Zig 0.18.0-dev.1708+99ab0934a.' >&2
   exit 1
 fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "${1:-$root/zig-out/libraries}"
 output="$(cd "${1:-$root/zig-out/libraries}" && pwd)"
 platforms="${MESHGUARD_LIBRARY_PLATFORMS:-linux freebsd android}"
-# Oldest supported runtimes: glibc 2.28, FreeBSD 14.0 and Android 7.0 (API 24).
+# Oldest supported runtimes: glibc 2.28, FreeBSD 14.0 and Android 9.0 (API 28,
+# required by Zig 0.18 std.Io.Threaded's fexecve@LIBC_P reference).
 glibc=2.28
-android_api=24
+android_api=28
 cd "$root"
 
 wants() { [[ " $platforms " == *" $1 "* ]]; }
@@ -83,6 +84,8 @@ if wants android; then
   rm -rf "$package"
   mkdir -p "$package/include"
   # <Android ABI> <Zig target> <NDK sysroot triple>
+  # Zig 0.18 removed 32-bit Android targets (arm-linux-androideabi / x86-linux-android)
+  # because 32-bit Bionic is permanently stuck on 32-bit time_t.
   while read -r abi target triple; do
     libc="$output/build/libc-$abi.conf"
     mkdir -p "$output/build"
@@ -100,7 +103,6 @@ EOF
     cp "$output/build/android-$abi/lib/libmeshguard-ffi.so" "$package/jniLibs/$abi/"
   done <<'ABIS'
 arm64-v8a aarch64-linux-android aarch64-linux-android
-armeabi-v7a arm-linux-androideabi arm-linux-androideabi
 x86_64 x86_64-linux-android x86_64-linux-android
 ABIS
   cp include/meshguard.h "$package/include/"

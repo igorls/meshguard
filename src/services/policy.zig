@@ -11,6 +11,7 @@
 //!   # comments and blank lines are ignored
 
 const std = @import("std");
+const Keys = @import("../identity/keys.zig");
 
 /// Fixed size of every path buffer built from the config directory.
 const PATH_BUF_LEN: usize = 512;
@@ -355,6 +356,27 @@ pub const ServiceFilter = struct {
     org_policies: [MAX_ORG_POLICIES]OrgPolicy = undefined,
     org_count: u8 = 0,
 
+    /// O(1) fast-path predicate: true when the filter allows all traffic
+    /// unconditionally (default is `.allow`, no peer or org policies, and the
+    /// global policy is absent or has zero rules).
+    ///
+    /// Hot-path callers (RX/TX packet loops) can check this to skip both
+    /// membership org-pubkey lookups and IP/L4 header classification.
+    pub inline fn isAllowAll(self: *const ServiceFilter) bool {
+        if (self.default_action != .allow) return false;
+        if (self.peer_count != 0 or self.org_count != 0) return false;
+        if (self.global) |g| {
+            if (g.count != 0) return false;
+        }
+        return true;
+    }
+
+    /// O(1) predicate: true when at least one org-level policy is active and
+    /// callers need to resolve the peer's org pubkey before calling `allowPacket`.
+    pub inline fn hasOrgPolicies(self: *const ServiceFilter) bool {
+        return self.org_count != 0;
+    }
+
     /// Check if a packet should be allowed through.
     ///
     /// Evaluation chain:
@@ -369,6 +391,8 @@ pub const ServiceFilter = struct {
         proto: Proto,
         dst_port: u16,
     ) bool {
+        if (self.isAllowAll()) return true;
+
         // 1. Peer-specific
         for (self.peer_policies[0..self.peer_count]) |pp| {
             if (std.mem.eql(u8, &pp.pubkey, &peer_pubkey)) {
@@ -416,6 +440,7 @@ pub const ServiceFilter = struct {
         peer_org_pubkey: ?[32]u8,
         ip_packet: []const u8,
     ) bool {
+        if (self.isAllowAll()) return true;
         return switch (classifyPacket(ip_packet)) {
             .transport => |ti| self.check(peer_pubkey, peer_org_pubkey, ti.proto, ti.dst_port),
             .pass => true,
@@ -504,17 +529,15 @@ pub const ServiceFilter = struct {
             // Extract name (strip .policy extension)
             const name = entry.name[0 .. entry.name.len - 7];
 
-            // A 44-char base64 name is a pubkey; anything else is an alias
-            // resolved by resolveAliases.
-            if (name.len == 44) {
-                var pubkey: [32]u8 = undefined;
-                std.base64.standard.Decoder.decode(&pubkey, name) catch continue;
+            // A base64-encoded 32-byte key filename is a pubkey; anything else
+            // is an alias resolved by resolveAliases.
+            if (Keys.decodeBase64Exact(32, name)) |pubkey| {
                 self.peer_policies[self.peer_count] = .{
                     .pubkey = pubkey,
                     .policy = policy,
                 };
                 self.peer_count += 1;
-            }
+            } else |_| {}
         }
     }
 
@@ -542,15 +565,13 @@ pub const ServiceFilter = struct {
             // mapped to pubkeys via trusted_orgs/<name>.org in resolveOrgNames.
             const org_name = entry.name[0 .. entry.name.len - 7];
 
-            if (org_name.len == 44) {
-                var org_pubkey: [32]u8 = undefined;
-                std.base64.standard.Decoder.decode(&org_pubkey, org_name) catch continue;
+            if (Keys.decodeBase64Exact(32, org_name)) |org_pubkey| {
                 self.org_policies[self.org_count] = .{
                     .org_pubkey = org_pubkey,
                     .policy = policy,
                 };
                 self.org_count += 1;
-            }
+            } else |_| {}
         }
     }
 
@@ -571,11 +592,8 @@ pub const ServiceFilter = struct {
 
             const name = entry.name[0 .. entry.name.len - 7];
 
-            // Skip base64 names (already loaded)
-            if (name.len == 44) {
-                var tmp: [32]u8 = undefined;
-                if ((std.base64.standard.Decoder.decode(&tmp, name) catch null) != null) continue;
-            }
+            // Skip base64 pubkey names (already loaded by loadPeerPolicies)
+            if (Keys.decodeBase64Exact(32, name)) |_| continue else |_| {}
 
             // This is an alias — look up pubkey from authorized_keys/<name>.pub
             var ak_path_buf: [PATH_BUF_LEN]u8 = undefined;
@@ -583,8 +601,7 @@ pub const ServiceFilter = struct {
             const ak_content = (readSmallFile(ak_path) catch continue) orelse continue;
             const trimmed = std.mem.trim(u8, ak_content.slice(), " \t\r\n");
 
-            var pubkey: [32]u8 = undefined;
-            _ = std.base64.standard.Decoder.decode(&pubkey, trimmed) catch continue;
+            const pubkey = Keys.decodeBase64Exact(32, trimmed) catch continue;
 
             // Read and parse the policy file
             var file_path_buf: [PATH_BUF_LEN]u8 = undefined;
@@ -615,11 +632,8 @@ pub const ServiceFilter = struct {
 
             const org_name = entry.name[0 .. entry.name.len - 7];
 
-            // Skip base64 names (already loaded)
-            if (org_name.len == 44) {
-                var tmp: [32]u8 = undefined;
-                if ((std.base64.standard.Decoder.decode(&tmp, org_name) catch null) != null) continue;
-            }
+            // Skip base64 org pubkey names (already loaded by loadOrgPolicies)
+            if (Keys.decodeBase64Exact(32, org_name)) |_| continue else |_| {}
 
             // Look up org pubkey from trusted_orgs/<name>.org
             var to_path_buf: [PATH_BUF_LEN]u8 = undefined;
@@ -627,8 +641,7 @@ pub const ServiceFilter = struct {
             const to_content = (readSmallFile(to_path) catch continue) orelse continue;
             const trimmed = std.mem.trim(u8, to_content.slice(), " \t\r\n");
 
-            var org_pubkey: [32]u8 = undefined;
-            _ = std.base64.standard.Decoder.decode(&org_pubkey, trimmed) catch continue;
+            const org_pubkey = Keys.decodeBase64Exact(32, trimmed) catch continue;
 
             var file_path_buf: [PATH_BUF_LEN]u8 = undefined;
             const file_path = std.fmt.bufPrint(&file_path_buf, "{s}/{s}", .{ org_policy_dir, entry.name }) catch continue;
@@ -1375,4 +1388,158 @@ test "loadFromDir: oversized config path is an error, not allow-all" {
     try std.testing.expectError(error.PathTooLong, ServiceFilter.loadFromDir(&long_dir, &diag));
     try std.testing.expectEqual(PATH_BUF_LEN, diag.path().len);
     try std.testing.expect(std.mem.startsWith(u8, &long_dir, diag.path()));
+}
+
+test "ServiceFilter base64 loaders safely reject oversized, unpadded-44, and malformed inputs" {
+    var cfg = try TestConfig.init();
+    defer cfg.deinit();
+
+    try cfg.mkdir("services/peer");
+    try cfg.mkdir("services/org");
+    try cfg.mkdir("authorized_keys");
+    try cfg.mkdir("trusted_orgs");
+
+    const unpadded_44: [44]u8 = @splat('A');
+    const double_pad_44 = @as([42]u8, @splat('A')) ++ "==".*;
+    const oversized_200: [200]u8 = @splat('A');
+    const oversized_3000: [3000]u8 = @splat('A');
+    const bad_chars = [_]u8{'!'} ++ @as([42]u8, @splat('A')) ++ [_]u8{'='};
+
+    // (1) Exact-length unpadded 44-char and double-padded 44-char policy filenames
+    //     (previously overflowed pubkey: [32]u8 by 1 byte in loadPeerPolicies/loadOrgPolicies
+    //      and resolveAliases/resolveOrgNames).
+    const peer_unpadded_path = "services/peer/".* ++ unpadded_44 ++ ".policy".*;
+    const peer_shortpad_path = "services/peer/".* ++ double_pad_44 ++ ".policy".*;
+    const org_unpadded_path = "services/org/".* ++ unpadded_44 ++ ".policy".*;
+    const org_shortpad_path = "services/org/".* ++ double_pad_44 ++ ".policy".*;
+    try cfg.write(&peer_unpadded_path, "deny all\n");
+    try cfg.write(&peer_shortpad_path, "deny all\n");
+    try cfg.write(&org_unpadded_path, "deny all\n");
+    try cfg.write(&org_shortpad_path, "deny all\n");
+
+    // (2) Alias-based peer policies backed by adversarial authorized_keys/*.pub files:
+    //     oversized (200 and 3000 chars — previously up to 2250B stack overflow in resolveAliases),
+    //     exact-length unpadded 44 chars, double-padded 44 chars, and malformed base64.
+    try cfg.write("services/peer/evil-200.policy", "deny tcp 22\n");
+    try cfg.write("authorized_keys/evil-200.pub", &oversized_200);
+    try cfg.write("services/peer/evil-3000.policy", "deny tcp 22\n");
+    try cfg.write("authorized_keys/evil-3000.pub", &oversized_3000);
+    try cfg.write("services/peer/evil-unpadded.policy", "deny tcp 22\n");
+    try cfg.write("authorized_keys/evil-unpadded.pub", &unpadded_44);
+    try cfg.write("services/peer/evil-shortpad.policy", "deny tcp 22\n");
+    try cfg.write("authorized_keys/evil-shortpad.pub", &double_pad_44);
+    try cfg.write("services/peer/evil-badchars.policy", "deny tcp 22\n");
+    try cfg.write("authorized_keys/evil-badchars.pub", &bad_chars);
+
+    // (3) Name-based org policies backed by adversarial trusted_orgs/*.org files
+    try cfg.write("services/org/evil-200.policy", "deny tcp 80\n");
+    try cfg.write("trusted_orgs/evil-200.org", &oversized_200);
+    try cfg.write("services/org/evil-3000.policy", "deny tcp 80\n");
+    try cfg.write("trusted_orgs/evil-3000.org", &oversized_3000);
+    try cfg.write("services/org/evil-unpadded.policy", "deny tcp 80\n");
+    try cfg.write("trusted_orgs/evil-unpadded.org", &unpadded_44);
+    try cfg.write("services/org/evil-shortpad.policy", "deny tcp 80\n");
+    try cfg.write("trusted_orgs/evil-shortpad.org", &double_pad_44);
+    try cfg.write("services/org/evil-badchars.policy", "deny tcp 80\n");
+    try cfg.write("trusted_orgs/evil-badchars.org", &bad_chars);
+
+    // (4) One valid alias peer and one valid named org to verify legitimate loading still works
+    const good_peer_pk: [32]u8 = @splat(0x55);
+    var good_peer_b64: [44]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&good_peer_b64, &good_peer_pk);
+    try cfg.write("services/peer/good-peer.policy", "deny tcp 22\n");
+    try cfg.write("authorized_keys/good-peer.pub", &good_peer_b64);
+
+    const good_org_pk: [32]u8 = @splat(0x77);
+    var good_org_b64: [44]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&good_org_b64, &good_org_pk);
+    try cfg.write("services/org/good-org.policy", "deny tcp 80\n");
+    try cfg.write("trusted_orgs/good-org.org", &good_org_b64);
+
+    var filter = try ServiceFilter.loadFromDir(cfg.root, null);
+    // None of the unpadded/shortpad filenames were loaded as raw base64 pubkeys
+    try std.testing.expectEqual(@as(u8, 0), filter.peer_count);
+    try std.testing.expectEqual(@as(u8, 0), filter.org_count);
+
+    filter.resolveAliases(cfg.root);
+    filter.resolveOrgNames(cfg.root);
+
+    // Only the valid alias peer and valid named org were resolved
+    try std.testing.expectEqual(@as(u8, 1), filter.peer_count);
+    try std.testing.expectEqual(@as(u8, 1), filter.org_count);
+    try std.testing.expect(!filter.check(good_peer_pk, null, .tcp, 22));
+    try std.testing.expect(filter.check(good_peer_pk, null, .tcp, 443));
+    try std.testing.expect(!filter.check(@splat(0x11), good_org_pk, .tcp, 80));
+    try std.testing.expect(filter.check(@splat(0x11), good_org_pk, .tcp, 443));
+}
+
+test "ServiceFilter.isAllowAll fast-path and active-rule semantics" {
+    const pk: [32]u8 = @splat(0x42);
+    const org_pk: [32]u8 = @splat(0x99);
+    const tcp22 = testIpv4Tcp(0, 22);
+    const tcp443 = testIpv4Tcp(0, 443);
+    const truncated = [_]u8{ 0x45, 0x00 }; // unclassified packet
+    var icmp = std.mem.zeroes([20]u8);
+    icmp[0] = 0x45;
+    icmp[9] = 1;
+
+    // 1. Default unconfigured filter is allow-all
+    const default_filter = ServiceFilter{};
+    try std.testing.expect(default_filter.isAllowAll());
+    try std.testing.expect(!default_filter.hasOrgPolicies());
+    try std.testing.expect(default_filter.check(pk, null, .tcp, 22));
+    try std.testing.expect(default_filter.allowPacket(pk, null, &tcp22));
+    try std.testing.expect(default_filter.allowPacket(pk, null, &truncated));
+
+    // 2. Empty global policy (comments/blank lines only) is still allow-all
+    var empty_global = ServiceFilter{};
+    empty_global.global = try parsePolicy("# only comments\n\n");
+    try std.testing.expect(empty_global.isAllowAll());
+    try std.testing.expect(empty_global.allowPacket(pk, null, &tcp22));
+
+    // 3. Default deny disables allow-all fast-path; ICMP still passes, TCP & unclassified denied
+    const deny_default = ServiceFilter{ .default_action = .deny };
+    try std.testing.expect(!deny_default.isAllowAll());
+    try std.testing.expect(!deny_default.check(pk, null, .tcp, 22));
+    try std.testing.expect(!deny_default.allowPacket(pk, null, &tcp22));
+    try std.testing.expect(!deny_default.allowPacket(pk, null, &truncated));
+    try std.testing.expect(deny_default.allowPacket(pk, null, &icmp));
+
+    // 4. Active global rule disables allow-all fast-path and enforces rule
+    var global_deny = ServiceFilter{};
+    global_deny.global = try parsePolicy("deny tcp 22\n");
+    try std.testing.expect(!global_deny.isAllowAll());
+    try std.testing.expect(!global_deny.allowPacket(pk, null, &tcp22));
+    try std.testing.expect(global_deny.allowPacket(pk, null, &tcp443));
+
+    // 5. Active global allow-only rule also returns isAllowAll() == false (O(1) conservative)
+    var global_allow = ServiceFilter{};
+    global_allow.global = try parsePolicy("allow tcp 22\n");
+    try std.testing.expect(!global_allow.isAllowAll());
+    try std.testing.expect(global_allow.allowPacket(pk, null, &tcp22));
+
+    // 6. Active peer policy disables allow-all fast-path and enforces per-peer rule
+    var peer_filter = ServiceFilter{};
+    peer_filter.peer_policies[0] = .{
+        .pubkey = pk,
+        .policy = try parsePolicy("deny tcp 22\n"),
+    };
+    peer_filter.peer_count = 1;
+    try std.testing.expect(!peer_filter.isAllowAll());
+    try std.testing.expect(!peer_filter.hasOrgPolicies());
+    try std.testing.expect(!peer_filter.allowPacket(pk, null, &tcp22));
+    try std.testing.expect(peer_filter.allowPacket(@splat(0x43), null, &tcp22));
+
+    // 7. Active org policy disables allow-all fast-path and flips hasOrgPolicies()
+    var org_filter = ServiceFilter{};
+    org_filter.org_policies[0] = .{
+        .org_pubkey = org_pk,
+        .policy = try parsePolicy("deny tcp 22\n"),
+    };
+    org_filter.org_count = 1;
+    try std.testing.expect(!org_filter.isAllowAll());
+    try std.testing.expect(org_filter.hasOrgPolicies());
+    try std.testing.expect(!org_filter.allowPacket(pk, org_pk, &tcp22));
+    try std.testing.expect(org_filter.allowPacket(pk, null, &tcp22));
+    try std.testing.expect(org_filter.allowPacket(pk, org_pk, &tcp443));
 }

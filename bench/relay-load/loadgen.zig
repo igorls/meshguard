@@ -107,7 +107,7 @@ const Metrics = struct {
     pings_sent: u64 = 0,
     acks_received: u64 = 0,
     statuses_received: u64 = 0,
-    latencies_us: std.ArrayListUnmanaged(u32) = .empty,
+    latencies_us: std.ArrayList(u32) = .empty,
     storm_reproven_ms: ?u64 = null,
 };
 
@@ -403,7 +403,7 @@ const Generator = struct {
                 }
                 continue;
             }
-            if (d.len >= 50 and d[0] == 0x03) {
+            if (d.len >= 51 and d[0] == @backingInt(Messages.MessageType.ack) and d[1] == Messages.WIRE_PROTOCOL_VERSION) {
                 if (self.measuring) self.m.acks_received += 1;
                 continue;
             }
@@ -411,10 +411,10 @@ const Generator = struct {
                 if (self.measuring) self.m.statuses_received += 1;
                 continue;
             }
-            if (d.len >= 50 and d[0] == 0x01) {
+            if (d.len >= 51 and d[0] == @backingInt(Messages.MessageType.ping) and d[1] == Messages.WIRE_PROTOCOL_VERSION) {
                 // Answer relay pings like a mobile context.
                 var ack: [512]u8 = undefined;
-                const seq = std.mem.readInt(u64, d[33..41], .little);
+                const seq = std.mem.readInt(u64, d[34..42], .little);
                 const len = Codec.encodeAck(&ack, .{ .sender_pubkey = c.identity, .seq = seq, .gossip = &.{}, .wg_binding = c.binding }) catch continue;
                 self.send(c, ack[0..len]);
                 continue;
