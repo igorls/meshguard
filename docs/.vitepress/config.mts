@@ -2,25 +2,36 @@ import { defineConfig } from 'vitepress'
 
 export default defineConfig({
   title: 'meshguard',
-  description: 'Decentralized, serverless WireGuard mesh VPN daemon',
+  description: 'Decentralized, serverless WireGuard mesh VPN daemon written in Zig',
   base: '/meshguard/',
   appearance: 'dark',
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/meshguard/favicon.svg' }],
-    ['meta', { name: 'theme-color', content: '#00ff88' }],
+    ['meta', { name: 'theme-color', content: '#0B0F14', media: '(prefers-color-scheme: dark)' }],
+    ['meta', { name: 'theme-color', content: '#F4F6F8', media: '(prefers-color-scheme: light)' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
-    ['link', { rel: 'stylesheet', href: 'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap' }],
+    [
+      'link',
+      {
+        rel: 'stylesheet',
+        href: 'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Schibsted+Grotesk:wght@400;500;600;700;800&display=swap',
+      },
+    ],
   ],
   themeConfig: {
-    logo: undefined,
+    logo: {
+      light: '/logo-light.svg',
+      dark: '/logo-dark.svg',
+      alt: 'meshguard emblem',
+    },
     siteTitle: 'meshguard',
 
     nav: [
       { text: 'Guide', link: '/guide/getting-started' },
       { text: 'Concepts', link: '/concepts/architecture' },
       { text: 'Reference', link: '/reference/cli' },
-      { text: 'GitHub', link: 'https://github.com/igorls/meshguard' },
+      { text: 'v0.10.0', link: 'https://github.com/igorls/meshguard/releases/tag/v0.10.0' },
     ],
 
     sidebar: [
@@ -57,9 +68,12 @@ export default defineConfig({
         items: [
           { text: 'CLI Commands', link: '/reference/cli' },
           { text: 'Module Map', link: '/reference/modules' },
+          { text: 'Application Channels', link: '/reference/app-channels' },
+          { text: 'Application Transfers', link: '/reference/app-transfers' },
+          { text: 'Relay Forwarding', link: '/reference/relay-forwarding' },
+          { text: 'Mobile FFI Relay Routing', link: '/reference/mobile-app-relay' },
           { text: 'Browser WASM Core', link: '/reference/wasm-core' },
           { text: 'Browser Relay', link: '/reference/browser-relay' },
-          { text: 'Relay Forwarding', link: '/reference/relay-forwarding' },
         ],
       },
     ],
