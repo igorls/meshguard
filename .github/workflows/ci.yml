@@ -67,6 +67,27 @@ jobs:
           zig build relay-loadgen -Doptimize=ReleaseSafe
           python3 bench/relay-load/run.py --clients 300 --rate 1 --duration 5 --warmup 30 --spoofers 2 --max-loss 0.01
 
+  tun-e2e:
+    name: Linux netns TUN E2E (IPv4 + IPv6)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsodium-dev iproute2 iputils-ping
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.18.0-dev.1708+99ab0934a
+
+      - name: Build (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Run Linux netns TUN IPv4 + IPv6 E2E test
+        run: sudo python3 scripts/test-tun-e2e.py --binary zig-out/bin/meshguard -v
+
   test-windows:
     name: Test (windows)
     runs-on: windows-latest
