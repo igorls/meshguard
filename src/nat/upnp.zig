@@ -18,6 +18,8 @@ const is_windows = builtin.target.os.tag == .windows;
 const is_macos = builtin.target.os.tag == .macos;
 const is_ios = builtin.target.os.tag == .ios;
 const is_darwin = is_macos or is_ios;
+const is_freebsd = builtin.target.os.tag == .freebsd;
+const is_bsd = is_darwin or is_freebsd;
 const linux = if (is_linux) std.os.linux else struct {};
 const SocketHandle = udp.SocketHandle;
 const win = udp.win;
@@ -136,13 +138,25 @@ pub fn locationHostIs(location: []const u8, responder: [4]u8) bool {
     return std.mem.eql(u8, &host_ip, &responder);
 }
 
+/// Wait up to `timeout_ms` for `fd` to become readable across all supported
+/// platforms (Linux, macOS/iOS, FreeBSD/POSIX via poll(2); Windows via WSAPoll).
+fn waitReadable(fd: SocketHandle, timeout_ms: i32) bool {
+    if (comptime is_windows) {
+        const POLLIN: i16 = 0x0100 | 0x0200; // POLLRDNORM | POLLRDBAND (Winsock)
+        var fds = [1]win.pollfd{.{ .fd = fd, .events = POLLIN, .revents = 0 }};
+        const rc = win.WSAPoll(&fds, 1, timeout_ms);
+        return rc > 0 and (fds[0].revents & POLLIN) != 0;
+    } else {
+        var fds = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        const ready = posix.poll(&fds, timeout_ms) catch return false;
+        return ready > 0 and (fds[0].revents & posix.POLL.IN) != 0;
+    }
+}
+
 fn ipv4Sockaddr(ip: [4]u8, port: u16) udp.SockAddrIn {
-    return .{
-        .family = if (comptime is_windows) ws2.AF.INET else posix.AF.INET,
-        .port = std.mem.nativeToBig(u16, port),
-        .addr = std.mem.nativeToBig(u32, @as(u32, @bitCast(ip))),
-        .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-    };
+    // Delegate to udp.makeSockaddrIn so IPv4 octets stay in network byte order
+    // without double byte-swapping on little-endian CPUs.
+    return udp.makeSockaddrIn(ip, port);
 }
 
 // ─── Constants ───
@@ -296,11 +310,12 @@ fn ssdpDiscover(gateway_ip: *[4]u8, location_buf: *[512]u8) ?[]const u8 {
     }
 
     // Set TTL for multicast (4 hops is enough for most LANs)
-    const ttl: u32 = 4;
     if (comptime is_linux) {
+        const ttl: u32 = 4;
         posix.setsockopt(fd, posix.IPPROTO.IP, linux.IP.MULTICAST_TTL, std.mem.asBytes(&ttl)) catch {};
-    } else if (comptime is_darwin) {
-        // Darwin IP_MULTICAST_TTL = 10
+    } else if (comptime is_bsd) {
+        // BSD/Darwin IP_MULTICAST_TTL = 10 (expects u_char / u8 per ip(4)).
+        const ttl: u8 = 4;
         posix.setsockopt(fd, posix.IPPROTO.IP, 10, std.mem.asBytes(&ttl)) catch {};
     }
 
@@ -329,18 +344,7 @@ fn ssdpDiscover(gateway_ip: *[4]u8, location_buf: *[512]u8) ?[]const u8 {
         const slice = pollSliceMs(deadline, nowMs());
         if (slice == 0) break;
 
-        if (comptime is_linux or is_darwin) {
-            const POLLIN: i16 = 0x0001;
-            var fds = [1]posix.pollfd{.{ .fd = fd, .events = POLLIN, .revents = 0 }};
-            _ = posix.poll(&fds, slice) catch 0;
-            if ((fds[0].revents & POLLIN) == 0) continue;
-        } else if (comptime is_windows) {
-            const POLLIN: i16 = 0x0100 | 0x0200; // POLLRDNORM | POLLRDBAND (Winsock)
-            var fds = [1]win.pollfd{.{ .fd = fd, .events = POLLIN, .revents = 0 }};
-            const rc = win.WSAPoll(&fds, 1, slice);
-            if (rc <= 0) continue;
-            if ((fds[0].revents & POLLIN) == 0) continue;
-        }
+        if (!waitReadable(fd, slice)) continue;
 
         var recv_buf: [2048]u8 = undefined;
         var src_addr: udp.SockAddrIn = undefined;
@@ -502,18 +506,7 @@ fn httpRequest(
     var total: usize = 0;
     var attempts: u32 = 0;
     while (total < out.len and attempts < 20) : (attempts += 1) {
-        if (comptime is_linux or is_darwin) {
-            const POLLIN: i16 = 0x0001;
-            var fds = [1]posix.pollfd{.{ .fd = fd, .events = POLLIN, .revents = 0 }};
-            _ = posix.poll(&fds, 2000) catch break;
-            if ((fds[0].revents & POLLIN) == 0) break;
-        } else if (comptime is_windows) {
-            const POLLIN: i16 = 0x0100 | 0x0200; // POLLRDNORM | POLLRDBAND (Winsock)
-            var fds = [1]win.pollfd{.{ .fd = fd, .events = POLLIN, .revents = 0 }};
-            const rc = win.WSAPoll(&fds, 1, 2000);
-            if (rc <= 0) break;
-            if ((fds[0].revents & POLLIN) == 0) break;
-        }
+        if (!waitReadable(fd, 2000)) break;
 
         const rc = if (comptime is_windows)
             win.recv(fd, out[total..].ptr, @intCast(out.len - total), 0)
@@ -942,4 +935,129 @@ test "pollSliceMs never outlives the deadline and never exceeds one slice" {
         total += slice;
     }
     try std.testing.expectEqual(@as(i64, 5000), total);
+}
+
+test "ipv4Sockaddr preserves exact IPv4 network byte order" {
+    const cases = [_]struct {
+        ip: [4]u8,
+        port: u16,
+        expected_u32: u32,
+    }{
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 8080, .expected_u32 = 0x7f000001 },
+        .{ .ip = .{ 192, 168, 1, 1 }, .port = 5000, .expected_u32 = 0xc0a80101 },
+        .{ .ip = SSDP_ADDR, .port = SSDP_PORT, .expected_u32 = 0xeffffffa },
+        .{ .ip = .{ 203, 0, 113, 42 }, .port = 80, .expected_u32 = 0xcb00712a },
+        .{ .ip = .{ 0, 0, 0, 0 }, .port = 0, .expected_u32 = 0x00000000 },
+    };
+
+    for (cases) |tc| {
+        const sa = ipv4Sockaddr(tc.ip, tc.port);
+        // Wire bytes inside sockaddr_in.addr must match ip[0..4] verbatim
+        // (regression guard against P0-13 double byte-swap on little-endian CPUs).
+        const wire_bytes: [4]u8 = @bitCast(sa.addr);
+        try std.testing.expectEqual(tc.ip, wire_bytes);
+        try std.testing.expectEqual(tc.expected_u32, std.mem.bigToNative(u32, sa.addr));
+        try std.testing.expectEqual(tc.port, std.mem.bigToNative(u16, sa.port));
+    }
+}
+
+test "getLocalIp resolves loopback without byte-reversing target IP" {
+    const local = getLocalIp(.{ 127, 0, 0, 1 });
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, local);
+}
+
+test "waitReadable and ipv4Sockaddr loopback datagram round-trip" {
+    const fd = if (comptime is_linux)
+        try linuxSocket(linux.AF.INET, @intCast(linux.SOCK.DGRAM | linux.SOCK.CLOEXEC), 0)
+    else if (comptime is_windows)
+        try linuxSocket(ws2.AF.INET, ws2.SOCK.DGRAM, 0)
+    else
+        try linuxSocket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    defer closeSocket(fd);
+
+    const bind_addr = ipv4Sockaddr(.{ 127, 0, 0, 1 }, 0);
+    if (comptime is_windows) {
+        try std.testing.expectEqual(@as(c_int, 0), win.bind(fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr))));
+    } else {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.bind(fd, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr))));
+    }
+
+    var local_addr: udp.SockAddrIn = undefined;
+    var addr_len: udp.socklen_t = @sizeOf(udp.SockAddrIn);
+    if (comptime is_windows) {
+        try std.testing.expectEqual(@as(c_int, 0), win.getsockname(fd, @ptrCast(&local_addr), &addr_len));
+    } else {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(fd, @ptrCast(&local_addr), &addr_len));
+    }
+    const local_port = std.mem.bigToNative(u16, local_addr.port);
+    try std.testing.expect(local_port != 0);
+
+    // Idle socket must time out cleanly rather than reporting readable.
+    try std.testing.expect(!waitReadable(fd, 5));
+
+    // Send a datagram to 127.0.0.1:<local_port> using ipv4Sockaddr and verify
+    // waitReadable wakes up and delivers the exact payload from 127.0.0.1.
+    const dest_addr = ipv4Sockaddr(.{ 127, 0, 0, 1 }, local_port);
+    const msg = "upnp-poll-probe";
+    if (comptime is_windows) {
+        try std.testing.expectEqual(@as(c_int, msg.len), win.sendto(fd, msg.ptr, @intCast(msg.len), 0, @ptrCast(&dest_addr), @sizeOf(@TypeOf(dest_addr))));
+    } else {
+        try std.testing.expectEqual(@as(isize, msg.len), std.c.sendto(fd, msg.ptr, msg.len, 0, @ptrCast(&dest_addr), @sizeOf(@TypeOf(dest_addr))));
+    }
+
+    try std.testing.expect(waitReadable(fd, 500));
+
+    var recv_buf: [64]u8 = undefined;
+    var src_addr: udp.SockAddrIn = undefined;
+    var src_len: udp.socklen_t = @sizeOf(udp.SockAddrIn);
+    const n = if (comptime is_windows)
+        win.recvfrom(fd, &recv_buf, @intCast(recv_buf.len), 0, @ptrCast(&src_addr), &src_len)
+    else
+        std.c.recvfrom(fd, &recv_buf, recv_buf.len, 0, @ptrCast(&src_addr), &src_len);
+    try std.testing.expectEqual(@as(@TypeOf(n), msg.len), n);
+    try std.testing.expectEqualStrings(msg, recv_buf[0..msg.len]);
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, @as([4]u8, @bitCast(src_addr.addr)));
+}
+
+test "SSDP response and multi-service IGD XML parsing" {
+    const ssdp_resp =
+        "HTTP/1.1 200 OK\r\n" ++
+        "CACHE-CONTROL: max-age=1800\r\n" ++
+        "EXT:\r\n" ++
+        "Location: http://192.168.1.1:49152/gatedesc.xml\r\n" ++
+        "SERVER: Linux/5.15 UPnP/1.1 MiniUPnPd/2.3\r\n" ++
+        "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n" ++
+        "USN: uuid:12345678-1234-1234-1234-123456789abc::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+
+    var loc_buf: [512]u8 = undefined;
+    const loc = parseHeader(ssdp_resp, "LOCATION:", &loc_buf) orelse unreachable;
+    try std.testing.expectEqualStrings("http://192.168.1.1:49152/gatedesc.xml", loc);
+    try std.testing.expect(locationHostIs(loc, .{ 192, 168, 1, 1 }));
+    try std.testing.expect(!locationHostIs(loc, .{ 1, 1, 168, 192 }));
+
+    var host_buf: [64]u8 = undefined;
+    var path_buf: [256]u8 = undefined;
+    var port: u16 = 80;
+    const parts = parseUrl(loc, &host_buf, &path_buf, &port) orelse unreachable;
+    try std.testing.expectEqualStrings("192.168.1.1", parts.host);
+    try std.testing.expectEqualStrings("/gatedesc.xml", parts.path);
+    try std.testing.expectEqual(@as(u16, 49152), port);
+
+    const igd_xml =
+        "<?xml version=\"1.0\"?>" ++
+        "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">" ++
+        "<device><serviceList>" ++
+        "<service>" ++
+        "<serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType>" ++
+        "<controlURL>/ctl/CmnIfCfg</controlURL>" ++
+        "</service>" ++
+        "<service>" ++
+        "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>" ++
+        "<controlURL>/ctl/IPConn</controlURL>" ++
+        "</service>" ++
+        "</serviceList></device></root>";
+
+    var ctrl_buf: [256]u8 = undefined;
+    const ctrl = findControlUrl(igd_xml, &ctrl_buf) orelse unreachable;
+    try std.testing.expectEqualStrings("/ctl/IPConn", ctrl);
 }
