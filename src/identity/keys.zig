@@ -16,6 +16,58 @@ fn ioInstance() std.Io {
 pub const PublicKey = Ed25519.PublicKey;
 pub const SecretKey = Ed25519.SecretKey;
 
+pub const Base64DecodeError = std.base64.Error || error{InvalidLength};
+
+/// Decode standard Base64 `src` into an exact `[N]u8` array.
+///
+/// SECURITY: `std.base64.standard.Decoder.decode` does not bounds-check
+/// `dest.len` in its tail loop (`std/base64.zig:270-284`). Checking only
+/// `src.len == 44` (or `88`) still overflows `[32]u8` by 1 byte on 44 unpadded
+/// chars (33 decoded bytes) and overflows `[64]u8` by 1-2 bytes on 88 unpadded
+/// or single-padded chars (65-66 decoded bytes), while double-padded 44-char
+/// inputs decode only 31 bytes and leave the last byte uninitialized. Always
+/// verify `calcSizeForSlice(src) == N` before decoding.
+pub fn decodeBase64Exact(comptime N: usize, src: []const u8) Base64DecodeError![N]u8 {
+    const decoder = std.base64.standard.Decoder;
+    const decoded_len = try decoder.calcSizeForSlice(src);
+    if (decoded_len != N) return error.InvalidLength;
+
+    var out: [N]u8 = undefined;
+    errdefer std.crypto.secureZero(u8, &out);
+    try decoder.decode(&out, src);
+    return out;
+}
+
+/// Decode standard Base64 `src` into `dest`, verifying the decoded size fits
+/// in `dest` before invoking `std.base64.standard.Decoder.decode`.
+/// Returns the populated slice `dest[0..decoded_len]`.
+pub fn decodeBase64Bounded(dest: []u8, src: []const u8) Base64DecodeError![]u8 {
+    const decoder = std.base64.standard.Decoder;
+    const decoded_len = try decoder.calcSizeForSlice(src);
+    if (decoded_len > dest.len) return error.InvalidLength;
+
+    try decoder.decode(dest[0..decoded_len], src);
+    return dest[0..decoded_len];
+}
+
+/// Read a small key file into `buf` and trim trailing whitespace.
+/// Rejects files larger than `buf.len` rather than silently truncating them.
+fn readKeyFileTrimmed(file: std.Io.File, zio: std.Io, buf: []u8) ![]const u8 {
+    var reader = file.reader(zio, &.{});
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = reader.interface.readSliceShort(buf[total..]) catch return error.InvalidKeyFile;
+        if (n == 0) break;
+        total += n;
+    }
+    if (total == buf.len) {
+        var probe: [1]u8 = undefined;
+        const extra = reader.interface.readSliceShort(&probe) catch return error.InvalidKeyFile;
+        if (extra != 0) return error.InvalidKeyFile;
+    }
+    return std.mem.trimEnd(u8, buf[0..total], "\n\r ");
+}
+
 pub const KeyPair = struct {
     public_key: PublicKey,
     secret_key: SecretKey,
@@ -68,7 +120,10 @@ pub fn save(allocator: std.mem.Allocator, config_dir: []const u8, kp: KeyPair) !
     defer allocator.free(sk_path);
 
     var sk_buf: [88]u8 = undefined;
-    const sk_b64 = std.base64.standard.Encoder.encode(&sk_buf, &kp.secret_key.toBytes());
+    defer std.crypto.secureZero(u8, &sk_buf);
+    var sk_raw_bytes = kp.secret_key.toBytes();
+    defer std.crypto.secureZero(u8, &sk_raw_bytes);
+    const sk_b64 = std.base64.standard.Encoder.encode(&sk_buf, &sk_raw_bytes);
 
     // Owner-only (0o600) from creation, and tightened again in case the file
     // already existed with a wider mode.
@@ -103,20 +158,15 @@ pub fn load(allocator: std.mem.Allocator, config_dir: []const u8) !KeyPair {
     defer sk_file.close(zio);
     warnIfSecretFileExposed(sk_file, zio, sk_path);
 
-    var sk_raw: [89]u8 = undefined; // 88 b64 chars + possible newline
-    var sk_reader = sk_file.reader(zio, &.{});
-    var sk_read: usize = 0;
-    while (sk_read < sk_raw.len) {
-        const n = sk_reader.interface.readSliceShort(sk_raw[sk_read..]) catch break;
-        if (n == 0) break;
-        sk_read += n;
-    }
-    const sk_b64 = std.mem.trimEnd(u8, sk_raw[0..sk_read], "\n\r ");
-    // The decoder does not bound its output: check the exact length first.
-    if (sk_b64.len != 88) return error.InvalidKeyFile;
+    var sk_raw: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &sk_raw);
+    const sk_b64 = try readKeyFileTrimmed(sk_file, zio, &sk_raw);
 
-    var sk_bytes: [64]u8 = undefined;
-    try std.base64.standard.Decoder.decode(&sk_bytes, sk_b64);
+    var sk_bytes = decodeBase64Exact(64, sk_b64) catch |err| switch (err) {
+        error.InvalidLength => return error.InvalidKeyFile,
+        else => return err,
+    };
+    defer std.crypto.secureZero(u8, &sk_bytes);
 
     const secret_key = try SecretKey.fromBytes(sk_bytes);
 
@@ -127,19 +177,13 @@ pub fn load(allocator: std.mem.Allocator, config_dir: []const u8) !KeyPair {
     const pk_file = try std.Io.Dir.cwd().openFile(zio, pk_path, .{});
     defer pk_file.close(zio);
 
-    var pk_raw: [45]u8 = undefined; // 44 b64 chars + possible newline
-    var pk_reader = pk_file.reader(zio, &.{});
-    var pk_read: usize = 0;
-    while (pk_read < pk_raw.len) {
-        const n = pk_reader.interface.readSliceShort(pk_raw[pk_read..]) catch break;
-        if (n == 0) break;
-        pk_read += n;
-    }
-    const pk_b64 = std.mem.trimEnd(u8, pk_raw[0..pk_read], "\n\r ");
-    if (pk_b64.len != 44) return error.InvalidKeyFile;
+    var pk_raw: [256]u8 = undefined;
+    const pk_b64 = try readKeyFileTrimmed(pk_file, zio, &pk_raw);
 
-    var pk_bytes: [32]u8 = undefined;
-    try std.base64.standard.Decoder.decode(&pk_bytes, pk_b64);
+    const pk_bytes = decodeBase64Exact(32, pk_b64) catch |err| switch (err) {
+        error.InvalidLength => return error.InvalidKeyFile,
+        else => return err,
+    };
 
     const public_key = try PublicKey.fromBytes(pk_bytes);
 
@@ -208,4 +252,115 @@ test "mesh IP formatting" {
     const ip = [4]u8{ 10, 99, 42, 200 };
     const result = formatMeshIp(ip, &buf);
     try std.testing.expectEqualStrings("10.99.42.200", result);
+}
+
+test "decodeBase64Exact and decodeBase64Bounded reject overflow and malformed inputs" {
+    // Valid 32-byte and 64-byte round-trips
+    const kp = generate();
+    var pk_b64: [44]u8 = undefined;
+    var sk_b64: [88]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&pk_b64, &kp.public_key.toBytes());
+    _ = std.base64.standard.Encoder.encode(&sk_b64, &kp.secret_key.toBytes());
+
+    const dec_pk = try decodeBase64Exact(32, &pk_b64);
+    try std.testing.expectEqualSlices(u8, &kp.public_key.toBytes(), &dec_pk);
+    const dec_sk = try decodeBase64Exact(64, &sk_b64);
+    try std.testing.expectEqualSlices(u8, &kp.secret_key.toBytes(), &dec_sk);
+
+    var bounded_buf: [32]u8 = undefined;
+    const dec_bounded = try decodeBase64Bounded(&bounded_buf, &pk_b64);
+    try std.testing.expectEqualSlices(u8, &kp.public_key.toBytes(), dec_bounded);
+
+    // (a) Oversized Base64 inputs (200 chars -> 150 decoded bytes)
+    const oversized: [200]u8 = @splat('A');
+    try std.testing.expectError(error.InvalidLength, decodeBase64Exact(32, &oversized));
+    try std.testing.expectError(error.InvalidLength, decodeBase64Exact(64, &oversized));
+    try std.testing.expectError(error.InvalidLength, decodeBase64Bounded(&bounded_buf, &oversized));
+
+    // (b) Exact-length unpadded / under-padded strings that previously overflowed the stack
+    // 44 unpadded chars decode to 33 bytes into [32]u8 (1-byte overflow)
+    const unpadded_44: [44]u8 = @splat('A');
+    try std.testing.expectError(error.InvalidLength, decodeBase64Exact(32, &unpadded_44));
+    try std.testing.expectError(error.InvalidLength, decodeBase64Bounded(&bounded_buf, &unpadded_44));
+
+    // 88 unpadded chars decode to 66 bytes into [64]u8 (2-byte overflow)
+    const unpadded_88: [88]u8 = @splat('A');
+    try std.testing.expectError(error.InvalidLength, decodeBase64Exact(64, &unpadded_88));
+
+    // 88 single-padded chars decode to 65 bytes into [64]u8 (1-byte overflow)
+    const single_pad_88 = @as([87]u8, @splat('A')) ++ [_]u8{'='};
+    try std.testing.expectError(error.InvalidLength, decodeBase64Exact(64, &single_pad_88));
+
+    // 44 double-padded chars decode to 31 bytes (would leave tail byte uninitialized)
+    const double_pad_44 = @as([42]u8, @splat('A')) ++ "==".*;
+    try std.testing.expectError(error.InvalidLength, decodeBase64Exact(32, &double_pad_44));
+
+    // (c) Malformed Base64 characters and bad padding
+    const bad_char_32 = [_]u8{'!'} ++ @as([42]u8, @splat('A')) ++ [_]u8{'='};
+    const bad_char_64 = [_]u8{'$'} ++ @as([85]u8, @splat('A')) ++ "==".*;
+    const mid_pad_32 = @as([40]u8, @splat('A')) ++ "=AA=".*;
+    const non_canon_32 = @as([42]u8, @splat('A')) ++ "B=".*;
+    try std.testing.expectError(error.InvalidCharacter, decodeBase64Exact(32, &bad_char_32));
+    try std.testing.expectError(error.InvalidCharacter, decodeBase64Exact(64, &bad_char_64));
+    try std.testing.expectError(error.InvalidPadding, decodeBase64Exact(32, &mid_pad_32));
+    try std.testing.expectError(error.InvalidPadding, decodeBase64Exact(32, &non_canon_32));
+    try std.testing.expectError(error.InvalidPadding, decodeBase64Exact(32, "AAA"));
+}
+
+test "load rejects adversarial identity.key and identity.pub files" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const zio = ioInstance();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(zio, ".", allocator);
+    defer allocator.free(tmp_path);
+
+    // Valid save + load round-trip first
+    const kp = generate();
+    try save(allocator, tmp_path, kp);
+    const loaded = try load(allocator, tmp_path);
+    try std.testing.expectEqualSlices(u8, &kp.public_key.toBytes(), &loaded.public_key.toBytes());
+    try std.testing.expectEqualSlices(u8, &kp.secret_key.toBytes(), &loaded.secret_key.toBytes());
+
+    var valid_sk_b64: [88]u8 = undefined;
+    var valid_pk_b64: [44]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&valid_sk_b64, &kp.secret_key.toBytes());
+    _ = std.base64.standard.Encoder.encode(&valid_pk_b64, &kp.public_key.toBytes());
+
+    // Adversarial identity.key payloads: unpadded 88, single-padded 88, oversized 200, >256, malformed
+    const unpadded_88: [88]u8 = @splat('A');
+    const single_pad_88 = @as([87]u8, @splat('A')) ++ [_]u8{'='};
+    const oversized_200: [200]u8 = @splat('A');
+    const oversized_300: [300]u8 = @splat('A');
+    const bad_sk_chars = [_]u8{'!'} ++ @as([85]u8, @splat('A')) ++ "==".*;
+    const bad_sks = [_][]const u8{
+        &unpadded_88,
+        &single_pad_88,
+        &oversized_200,
+        &oversized_300,
+        &bad_sk_chars,
+    };
+    for (bad_sks) |bad_sk| {
+        try tmp_dir.dir.writeFile(zio, .{ .sub_path = "identity.key", .data = bad_sk });
+        try tmp_dir.dir.writeFile(zio, .{ .sub_path = "identity.pub", .data = &valid_pk_b64 });
+        try std.testing.expect(std.meta.isError(load(allocator, tmp_path)));
+    }
+
+    // Restore valid identity.key and test adversarial identity.pub payloads
+    try tmp_dir.dir.writeFile(zio, .{ .sub_path = "identity.key", .data = &valid_sk_b64 });
+    const unpadded_44: [44]u8 = @splat('A');
+    const double_pad_44 = @as([42]u8, @splat('A')) ++ "==".*;
+    const bad_pk_chars = [_]u8{'!'} ++ @as([42]u8, @splat('A')) ++ [_]u8{'='};
+    const bad_pks = [_][]const u8{
+        &unpadded_44,
+        &double_pad_44,
+        &oversized_200,
+        &oversized_300,
+        &bad_pk_chars,
+    };
+    for (bad_pks) |bad_pk| {
+        try tmp_dir.dir.writeFile(zio, .{ .sub_path = "identity.pub", .data = bad_pk });
+        try std.testing.expect(std.meta.isError(load(allocator, tmp_path)));
+    }
 }

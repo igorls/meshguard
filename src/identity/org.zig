@@ -10,6 +10,7 @@
 const std = @import("std");
 const Ed25519 = std.crypto.sign.Ed25519;
 const Blake3 = std.crypto.hash.Blake3;
+const Keys = @import("keys.zig");
 const messages = @import("../protocol/messages.zig");
 const codec = @import("../protocol/codec.zig");
 
@@ -257,7 +258,10 @@ pub fn saveOrgKeyPair(allocator: std.mem.Allocator, config_dir: []const u8, kp: 
     defer allocator.free(sk_path);
 
     var sk_buf: [88]u8 = undefined;
-    const sk_b64 = std.base64.standard.Encoder.encode(&sk_buf, &kp.secret_key.toBytes());
+    defer std.crypto.secureZero(u8, &sk_buf);
+    var sk_raw_bytes = kp.secret_key.toBytes();
+    defer std.crypto.secureZero(u8, &sk_raw_bytes);
+    const sk_b64 = std.base64.standard.Encoder.encode(&sk_buf, &sk_raw_bytes);
 
     const sk_file = try std.Io.Dir.createFileAbsolute(zio(), sk_path, .{});
     defer sk_file.close(zio());
@@ -288,14 +292,19 @@ pub fn loadOrgKeyPair(allocator: std.mem.Allocator, config_dir: []const u8) !Org
     const sk_file = try std.Io.Dir.openFileAbsolute(zio(), sk_path, .{});
     defer sk_file.close(zio());
 
-    var sk_raw: [89]u8 = undefined;
+    var sk_raw: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &sk_raw);
     const sk_read = try readFileBytes(sk_file, &sk_raw);
+    if (sk_read == sk_raw.len) {
+        var probe: [1]u8 = undefined;
+        if ((try readFileBytes(sk_file, &probe)) != 0) return error.InvalidKeyFile;
+    }
     const sk_b64 = std.mem.trimEnd(u8, sk_raw[0..sk_read], "\n\r ");
-    // The decoder does not bound its output: check the exact lengths first.
-    if (sk_b64.len != 88) return error.InvalidKeyFile;
-
-    var sk_bytes: [64]u8 = undefined;
-    try std.base64.standard.Decoder.decode(&sk_bytes, sk_b64);
+    var sk_bytes = Keys.decodeBase64Exact(64, sk_b64) catch |err| switch (err) {
+        error.InvalidLength => return error.InvalidKeyFile,
+        else => return err,
+    };
+    defer std.crypto.secureZero(u8, &sk_bytes);
 
     const pk_path = try std.fs.path.join(allocator, &.{ config_dir, "org", "org.pub" });
     defer allocator.free(pk_path);
@@ -303,13 +312,17 @@ pub fn loadOrgKeyPair(allocator: std.mem.Allocator, config_dir: []const u8) !Org
     const pk_file = try std.Io.Dir.openFileAbsolute(zio(), pk_path, .{});
     defer pk_file.close(zio());
 
-    var pk_raw: [45]u8 = undefined;
+    var pk_raw: [256]u8 = undefined;
     const pk_read = try readFileBytes(pk_file, &pk_raw);
+    if (pk_read == pk_raw.len) {
+        var probe: [1]u8 = undefined;
+        if ((try readFileBytes(pk_file, &probe)) != 0) return error.InvalidKeyFile;
+    }
     const pk_b64 = std.mem.trimEnd(u8, pk_raw[0..pk_read], "\n\r ");
-    if (pk_b64.len != 44) return error.InvalidKeyFile;
-
-    var pk_bytes: [32]u8 = undefined;
-    try std.base64.standard.Decoder.decode(&pk_bytes, pk_b64);
+    const pk_bytes = Keys.decodeBase64Exact(32, pk_b64) catch |err| switch (err) {
+        error.InvalidLength => return error.InvalidKeyFile,
+        else => return err,
+    };
 
     return .{
         .secret_key = try Ed25519.SecretKey.fromBytes(sk_bytes),
@@ -585,8 +598,8 @@ pub fn loadOrgRevocations(allocator: std.mem.Allocator, config_dir: []const u8) 
     const revoke_dir = try std.fs.path.join(allocator, &.{ config_dir, "revoked" });
     defer allocator.free(revoke_dir);
 
-    var temp: [MAX_ORG_REVOKES]messages.OrgCertRevoke = undefined;
-    var count: usize = 0;
+    var revokes: std.ArrayList(messages.OrgCertRevoke) = .empty;
+    errdefer revokes.deinit(allocator);
 
     const dir = std.Io.Dir.openDirAbsolute(zio(), revoke_dir, .{ .iterate = true }) catch |err| {
         if (err == error.FileNotFound) return try allocator.alloc(messages.OrgCertRevoke, 0);
@@ -597,17 +610,14 @@ pub fn loadOrgRevocations(allocator: std.mem.Allocator, config_dir: []const u8) 
     var iter = dir.iterate();
     while (try iter.next(zio())) |entry| {
         if (!std.mem.endsWith(u8, entry.name, ".revoke")) continue;
-        if (count >= temp.len) break;
 
         const path = try std.fs.path.join(allocator, &.{ revoke_dir, entry.name });
         defer allocator.free(path);
-        temp[count] = loadOrgRevoke(allocator, path) catch continue;
-        count += 1;
+        const rev = loadOrgRevoke(allocator, path) catch continue;
+        try revokes.append(allocator, rev);
     }
 
-    const result = try allocator.alloc(messages.OrgCertRevoke, count);
-    @memcpy(result, temp[0..count]);
-    return result;
+    return try revokes.toOwnedSlice(allocator);
 }
 
 // ─── Tests ───
@@ -854,17 +864,14 @@ test "certificate verdicts match the shared fixtures" {
     };
     const parsed = try std.json.parseFromSlice(Fixture, std.testing.allocator, @embedFile("testdata/passes.json"), .{});
     defer parsed.deinit();
-    var trusted: [32]u8 = undefined;
-    try std.base64.standard.Decoder.decode(&trusted, parsed.value.trusted_orgs[0]);
+    const trusted = try Keys.decodeBase64Exact(32, parsed.value.trusted_orgs[0]);
 
     for (parsed.value.cases) |case| {
         var raw: [NodeCertificate.WIRE_SIZE]u8 = std.mem.zeroes([NodeCertificate.WIRE_SIZE]u8);
         const bytes = try std.fmt.hexToBytes(&raw, case.pass);
         try std.testing.expect(bytes.len == V1_CERT_WIRE_SIZE or bytes.len == NodeCertificate.WIRE_SIZE);
-        var node: [32]u8 = undefined;
-        var wg: [32]u8 = undefined;
-        try std.base64.standard.Decoder.decode(&node, case.public_key);
-        try std.base64.standard.Decoder.decode(&wg, case.wg_public_key);
+        const node = try Keys.decodeBase64Exact(32, case.public_key);
+        const wg = try Keys.decodeBase64Exact(32, case.wg_public_key);
 
         const cert = NodeCertificate.deserialize(&raw);
         // Same order of checks as gateway/pass.mjs verifyPass.
@@ -885,4 +892,84 @@ test "certificate verdicts match the shared fixtures" {
             return err;
         };
     }
+}
+
+test "loadOrgKeyPair rejects unpadded, oversized, and malformed base64 key files" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(zio(), ".", allocator);
+    defer allocator.free(tmp_path);
+
+    // Valid save + load round-trip first
+    const kp = generateOrgKeyPair();
+    try saveOrgKeyPair(allocator, tmp_path, kp);
+    const loaded = try loadOrgKeyPair(allocator, tmp_path);
+    try std.testing.expectEqualSlices(u8, &kp.public_key.toBytes(), &loaded.public_key.toBytes());
+    try std.testing.expectEqualSlices(u8, &kp.secret_key.toBytes(), &loaded.secret_key.toBytes());
+
+    var valid_sk_b64: [88]u8 = undefined;
+    var valid_pk_b64: [44]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&valid_sk_b64, &kp.secret_key.toBytes());
+    _ = std.base64.standard.Encoder.encode(&valid_pk_b64, &kp.public_key.toBytes());
+
+    // Adversarial org.key files (unpadded 88, single-padded 88, oversized 200, >256, malformed)
+    const unpadded_88: [88]u8 = @splat('A');
+    const single_pad_88 = @as([87]u8, @splat('A')) ++ [_]u8{'='};
+    const oversized_200: [200]u8 = @splat('A');
+    const oversized_300: [300]u8 = @splat('A');
+    const bad_sk_chars = [_]u8{'!'} ++ @as([85]u8, @splat('A')) ++ "==".*;
+    const bad_sks = [_][]const u8{
+        &unpadded_88,
+        &single_pad_88,
+        &oversized_200,
+        &oversized_300,
+        &bad_sk_chars,
+    };
+    for (bad_sks) |bad_sk| {
+        try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "org/org.key", .data = bad_sk });
+        try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "org/org.pub", .data = &valid_pk_b64 });
+        try std.testing.expect(std.meta.isError(loadOrgKeyPair(allocator, tmp_path)));
+    }
+
+    // Restore valid org.key and test adversarial org.pub files
+    try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "org/org.key", .data = &valid_sk_b64 });
+    const unpadded_44: [44]u8 = @splat('A');
+    const double_pad_44 = @as([42]u8, @splat('A')) ++ "==".*;
+    const bad_pk_chars = [_]u8{'!'} ++ @as([42]u8, @splat('A')) ++ [_]u8{'='};
+    const bad_pks = [_][]const u8{
+        &unpadded_44,
+        &double_pad_44,
+        &oversized_200,
+        &oversized_300,
+        &bad_pk_chars,
+    };
+    for (bad_pks) |bad_pk| {
+        try tmp_dir.dir.writeFile(zio(), .{ .sub_path = "org/org.pub", .data = bad_pk });
+        try std.testing.expect(std.meta.isError(loadOrgKeyPair(allocator, tmp_path)));
+    }
+}
+
+test "loadOrgRevocations loads more than MAX_ORG_REVOKES without silent truncation" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(zio(), ".", allocator);
+    defer allocator.free(tmp_path);
+
+    const org_kp = generateOrgKeyPair();
+    const total: usize = MAX_ORG_REVOKES + 6;
+    for (0..total) |i| {
+        var node_pk: [32]u8 = @splat(0);
+        std.mem.writeInt(u64, node_pk[0..8], @as(u64, @intCast(i + 1)), .big);
+        const rev = try issueOrgRevoke(org_kp, node_pk, 1, @as(u64, @intCast(i + 1)));
+        const saved = try saveOrgRevoke(allocator, tmp_path, rev);
+        allocator.free(saved);
+    }
+
+    const loaded = try loadOrgRevocations(allocator, tmp_path);
+    defer allocator.free(loaded);
+    try std.testing.expectEqual(total, loaded.len);
 }
