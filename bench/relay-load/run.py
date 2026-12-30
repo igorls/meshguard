@@ -65,6 +65,8 @@ def main():
                         help="extra flag for meshguard up, e.g. --relay-flag=--client-pps=100")
     parser.add_argument("--reprove-mode", choices=["periodic", "event"], default=None,
                         help="client re-proof strategy forwarded to relay-loadgen (default: periodic)")
+    parser.add_argument("--org-certs", choices=["none", "v2", "delegated"], default="none",
+                        help="authenticate clients with real org certificates instead of --open (default: none)")
     parser.add_argument("--max-loss", type=float, default=None,
                         help="exit non-zero when honest loss exceeds this fraction or any spoofed frame arrives")
     args, passthrough = parser.parse_known_args()
@@ -75,13 +77,22 @@ def main():
         env["MESHGUARD_CONFIG_DIR"] = str(root / "config")
         subprocess.run([args.binary, "keygen"], env=env, check=True, capture_output=True, timeout=30)
         relay_key = base64.b64decode((root / "config" / "identity.pub").read_text().strip())
+        org_key_b64 = None
+        if args.org_certs != "none":
+            org_env = dict(env)
+            org_env["MESHGUARD_CONFIG_DIR"] = str(root / "org-ca")
+            subprocess.run([args.binary, "org-keygen"], env=org_env, check=True, capture_output=True, timeout=30)
+            org_pub_b64 = (root / "org-ca" / "org" / "org.pub").read_text().strip()
+            org_key_b64 = (root / "org-ca" / "org" / "org.key").read_text().strip()
+            subprocess.run([args.binary, "trust", org_pub_b64, "--org"], env=env, check=True, capture_output=True, timeout=30)
         port = free_udp_port()
         control = root / "control.sock"
         relay_flags = []
         for flag in args.relay_flag:
             relay_flags.extend(flag.split("=", 1))
         max_clients = max(1024, int(args.clients * 1.25))
-        command = [args.binary, "up", "--gossip-only", "--open", "--relay", "--announce", "127.0.0.1",
+        trust_flags = [] if args.org_certs != "none" else ["--open"]
+        command = [args.binary, "up", "--gossip-only", *trust_flags, "--relay", "--announce", "127.0.0.1",
                    "--gossip-port", str(port), "--control-path", str(control),
                    "--max-clients", str(max_clients), *relay_flags]
         with open(root / "relay.log", "w") as log:
@@ -101,6 +112,8 @@ def main():
                 ]
                 if args.reprove_mode is not None:
                     loadgen_args.extend(["--reprove-mode", args.reprove_mode])
+                if org_key_b64 is not None:
+                    loadgen_args.extend(["--org-key", org_key_b64, "--org-cert-mode", args.org_certs])
                 loadgen_args.extend(passthrough)
                 result = subprocess.run(
                     loadgen_args,

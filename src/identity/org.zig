@@ -8,6 +8,7 @@
 //!   org_pubkey → Blake3[0..3].hex() → "*.a1b2c3.mesh"
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Ed25519 = std.crypto.sign.Ed25519;
 const Blake3 = std.crypto.hash.Blake3;
 const Keys = @import("keys.zig");
@@ -346,8 +347,32 @@ pub fn signCertificate(cert: *NodeCertificate, org_secret: Ed25519.SecretKey) !v
     cert.signature = sig.toBytes();
 }
 
+/// Compute a 32-byte Blake3 digest over the full serialized wire certificate.
+pub fn certDigest(cert_wire: *const [NodeCertificate.WIRE_SIZE]u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    Blake3.hash(cert_wire, &digest, .{});
+    return digest;
+}
+
+/// Test-only counter incremented every time `verifyCertificate` is invoked.
+/// Compiled out completely in non-test builds.
+var test_verify_certificate_calls: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+pub fn testVerifyCertificateCalls() u64 {
+    if (!builtin.is_test) @compileError("testVerifyCertificateCalls is test-only");
+    return test_verify_certificate_calls.load(.monotonic);
+}
+
+pub fn resetTestVerifyCertificateCalls() void {
+    if (!builtin.is_test) @compileError("resetTestVerifyCertificateCalls is test-only");
+    test_verify_certificate_calls.store(0, .monotonic);
+}
+
 /// Verify a node certificate's signature against the embedded org public key.
 pub fn verifyCertificate(cert: *const NodeCertificate) bool {
+    if (comptime builtin.is_test) {
+        _ = test_verify_certificate_calls.fetchAdd(1, .monotonic);
+    }
     if (cert.version == CERT_VERSION_V1) {
         const payload = cert.signedPayloadV1();
         const org_pk = Ed25519.PublicKey.fromBytes(cert.org_pubkey) catch return false;

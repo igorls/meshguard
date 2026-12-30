@@ -374,6 +374,8 @@ pub const Claim = struct {
     cert_issuer_pubkey: ?[32]u8 = null,
     /// Wall-clock expiry of the certificate that admitted it (0 = none).
     cert_expires_at: i64 = 0,
+    /// Blake3 digest of the last verified wire certificate for this claim.
+    cert_digest: ?[32]u8 = null,
     trust_epoch: u64,
     last_seen_ns: i128,
     prev: u32 = NONE,
@@ -1108,6 +1110,16 @@ pub const RelayCore = struct {
         return claim_.key_source;
     }
 
+    /// True when `identity` already holds a certificate-backed claim whose
+    /// verified wire certificate digest matches `digest`. Callers must still
+    /// enforce current org trust, revocation, and expiry checks.
+    pub fn hasVerifiedCertDigest(self: *const RelayCore, identity: [32]u8, digest: [32]u8) bool {
+        const claim_ = self.claimOf(identity) orelse return false;
+        if (claim_.key_source != .certificate) return false;
+        const cached = claim_.cert_digest orelse return false;
+        return std.mem.eql(u8, &cached, &digest);
+    }
+
     /// Admission sources changed (trust reload, revocation): every claim is
     /// re-checked on its next frame.
     pub fn bumpTrustEpoch(self: *RelayCore) void {
@@ -1123,6 +1135,10 @@ pub const RelayCore = struct {
         /// A certificate the sender presented; verified here before its bound
         /// WireGuard key is used.
         org_cert: ?*const [messages.ORG_CERT_WIRE_SIZE]u8 = null,
+        /// True when the caller already verified `org_cert`'s Ed25519
+        /// signature(s) for this exact packet. Trust, revocation, identity,
+        /// and expiry checks still run unconditionally in `vouchedKey`.
+        org_cert_verified: bool = false,
         /// A key learned another way (gossip); used only when derived from
         /// the identity, or with `legacy_wg_binding`.
         known_wg: ?[32]u8 = null,
@@ -1155,8 +1171,12 @@ pub const RelayCore = struct {
                 c.cert_expires_at = vouched.cert_expires_at;
                 c.cert_org_pubkey = vouched.cert_org_pubkey;
                 c.cert_issuer_pubkey = vouched.cert_issuer_pubkey;
-            } else if (vouched.cert_expires_at != 0) {
-                c.cert_expires_at = vouched.cert_expires_at;
+                c.cert_digest = vouched.cert_digest;
+            } else {
+                c.cert_digest = null;
+                if (vouched.cert_expires_at != 0) {
+                    c.cert_expires_at = vouched.cert_expires_at;
+                }
             }
             // The caller just admitted this identity (a renewed pass, a
             // reload that still trusts it), so the cached decision is fresh.
@@ -1181,6 +1201,7 @@ pub const RelayCore = struct {
             .cert_org_pubkey = vouched.cert_org_pubkey,
             .cert_issuer_pubkey = vouched.cert_issuer_pubkey,
             .cert_expires_at = vouched.cert_expires_at,
+            .cert_digest = vouched.cert_digest,
             .trust_epoch = self.trust_epoch,
             .last_seen_ns = now_ns,
             .in_use = true,
@@ -1200,6 +1221,7 @@ pub const RelayCore = struct {
         cert_expires_at: i64 = 0,
         cert_org_pubkey: ?[32]u8 = null,
         cert_issuer_pubkey: ?[32]u8 = null,
+        cert_digest: ?[32]u8 = null,
     };
 
     fn vouchedKey(self: *const RelayCore, input: ClaimInput, current: ?*const Claim) ?Vouched {
@@ -1213,28 +1235,35 @@ pub const RelayCore = struct {
                 const incoming_issuer: ?[32]u8 = if (cert.isDelegated()) cert.issuer_pubkey else null;
                 const not_revoked = !self.admission.orgRevokes(self.admission.ctx, cert.org_pubkey, input.identity) and
                     (if (incoming_issuer) |issuer| !self.admission.orgRevokes(self.admission.ctx, cert.org_pubkey, issuer) else true);
-                const seen = if (current) |c| blk: {
-                    const same_org = if (c.cert_org_pubkey) |opk| std.mem.eql(u8, &opk, &cert.org_pubkey) else false;
-                    const same_issuer = if (c.cert_issuer_pubkey) |ci|
-                        if (incoming_issuer) |ii| std.mem.eql(u8, &ci, &ii) else false
-                    else
-                        incoming_issuer == null;
-                    break :blk c.key_source == .certificate and
-                        std.mem.eql(u8, &c.wg, &wg) and
-                        std.mem.eql(u8, &cert.node_pubkey, &input.identity) and
-                        c.cert_expires_at == cert.expires_at and
-                        same_org and
-                        same_issuer;
-                } else false;
-                const valid = not_revoked and cert.isValidAt(wallSeconds(), self.config.cert_skew_s);
-                if (valid and (seen or (std.mem.eql(u8, &cert.node_pubkey, &input.identity) and Org.verifyCertificate(&cert)))) {
-                    return .{
-                        .wg = wg,
-                        .source = .certificate,
-                        .cert_expires_at = cert.expires_at,
-                        .cert_org_pubkey = cert.org_pubkey,
-                        .cert_issuer_pubkey = incoming_issuer,
-                    };
+                const valid = not_revoked and
+                    std.mem.eql(u8, &cert.node_pubkey, &input.identity) and
+                    cert.isValidAt(wallSeconds(), self.config.cert_skew_s);
+                if (valid) {
+                    const digest = Org.certDigest(cert_wire);
+                    const seen = if (current) |c| blk: {
+                        const same_digest = if (c.cert_digest) |d| std.mem.eql(u8, &d, &digest) else false;
+                        const same_org = if (c.cert_org_pubkey) |opk| std.mem.eql(u8, &opk, &cert.org_pubkey) else false;
+                        const same_issuer = if (c.cert_issuer_pubkey) |ci|
+                            if (incoming_issuer) |ii| std.mem.eql(u8, &ci, &ii) else false
+                        else
+                            incoming_issuer == null;
+                        break :blk c.key_source == .certificate and
+                            same_digest and
+                            std.mem.eql(u8, &c.wg, &wg) and
+                            c.cert_expires_at == cert.expires_at and
+                            same_org and
+                            same_issuer;
+                    } else false;
+                    if (seen or input.org_cert_verified or Org.verifyCertificate(&cert)) {
+                        return .{
+                            .wg = wg,
+                            .source = .certificate,
+                            .cert_expires_at = cert.expires_at,
+                            .cert_org_pubkey = cert.org_pubkey,
+                            .cert_issuer_pubkey = incoming_issuer,
+                            .cert_digest = digest,
+                        };
+                    }
                 }
             };
         }
@@ -1256,6 +1285,7 @@ pub const RelayCore = struct {
                     .cert_expires_at = c.cert_expires_at,
                     .cert_org_pubkey = c.cert_org_pubkey,
                     .cert_issuer_pubkey = c.cert_issuer_pubkey,
+                    .cert_digest = c.cert_digest,
                 };
             }
         }
@@ -1656,6 +1686,7 @@ pub const RelayCore = struct {
             c.cert_expires_at = 0;
             c.cert_org_pubkey = null;
             c.cert_issuer_pubkey = null;
+            c.cert_digest = null;
             return true;
         }
         if (c.trust_epoch == self.trust_epoch) return true;
@@ -1680,6 +1711,7 @@ pub const RelayCore = struct {
             c.cert_org_pubkey = null;
             c.cert_issuer_pubkey = null;
             c.cert_expires_at = 0;
+            c.cert_digest = null;
             return true;
         }
         if (!self.admission.admits(self.admission.ctx, c.identity)) return false;

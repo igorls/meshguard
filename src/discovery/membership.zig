@@ -91,6 +91,8 @@ pub const Peer = struct {
     org_node_name: [32]u8 = std.mem.zeroes([32]u8),
     /// Certificate expiry (0 = never, null = no cert)
     cert_expires_at: ?i64 = null,
+    /// Blake3 digest of the last verified wire certificate for this peer.
+    cert_digest: ?[32]u8 = null,
 };
 
 /// Hard cap on tracked peers. Without this, unauthenticated SWIM gossip (open
