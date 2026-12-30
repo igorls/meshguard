@@ -78,6 +78,13 @@ const INCARNATION_BUMP_COOLDOWN_NS: i128 = 60 * std.time.ns_per_s;
 
 // Org-scoped vouches kept in memory. Revocations and trust lists grow dynamically.
 const MAX_VOUCHES: usize = 1024;
+// Bounded direct-mapped cache of Blake3 digests of cryptographically verified
+// org wire certificates. Serves as an O(1) fallback for --opaque v1 certs or
+// callers without a RelayCore Claim (v2 opaque clients are also cached on
+// RelayCore.Claim and mesh peers on Membership.Peer). Only populated after
+// trust, revocation, expiry, and Ed25519 verification succeed, so forged cert
+// floods never allocate or pollute it.
+const VERIFIED_CERT_CACHE_SIZE: usize = 1024;
 // A full table is an operator-visible error. The test runner fails any test
 // that logs an error, so tests exercising the full-table paths log a warning.
 const tableFullLog = if (builtin.is_test) log.warn else log.err;
@@ -315,6 +322,10 @@ pub const SwimProtocol = struct {
     vouched_node_keys: [MAX_VOUCHES][32]u8 = std.mem.zeroes([MAX_VOUCHES][32]u8),
     vouched_count: usize = 0,
 
+    // Bounded direct-mapped cache of verified wire-certificate Blake3 digests
+    // (lazily allocated to VERIFIED_CERT_CACHE_SIZE slots on first verified cert).
+    verified_cert_digests: ?[]?[32]u8 = null,
+
     // Node's own org certificate (if any, loaded at init)
     our_org_cert: ?[messages.ORG_CERT_WIRE_SIZE]u8 = null,
 
@@ -396,6 +407,10 @@ pub const SwimProtocol = struct {
         self.trusted_orgs.deinit(allocator);
         self.org_revokes.deinit(allocator);
         self.revoked_nodes.deinit(allocator);
+        if (self.verified_cert_digests) |cache| {
+            allocator.free(cache);
+            self.verified_cert_digests = null;
+        }
     }
 
     /// Set the STUN-discovered public endpoint and NAT type.
@@ -444,15 +459,57 @@ pub const SwimProtocol = struct {
         return wallSeconds() < expires_at +| self.cert_skew_s;
     }
 
-    fn certAuthorizesPeer(self: *const SwimProtocol, pubkey: [32]u8, cert_wire: [messages.ORG_CERT_WIRE_SIZE]u8) bool {
-        const cert = Org.NodeCertificate.deserialize(&cert_wire);
+    fn certMetadataAuthorized(self: *const SwimProtocol, pubkey: [32]u8, cert: *const Org.NodeCertificate) bool {
         if (!std.mem.eql(u8, &cert.node_pubkey, &pubkey)) return false;
-        if (!cert.isValidAt(wallSeconds(), self.cert_skew_s)) return false;
-        if (!Org.verifyCertificate(&cert)) return false;
         if (!self.isOrgAuthorizedPeer(cert.org_pubkey)) return false;
         if (self.orgRevokesNode(cert.org_pubkey, pubkey)) return false;
         if (cert.isDelegated() and self.orgRevokesNode(cert.org_pubkey, cert.issuer_pubkey)) return false;
+        if (!cert.isValidAt(wallSeconds(), self.cert_skew_s)) return false;
         return true;
+    }
+
+    fn verifiedCertSlot(digest: [32]u8) usize {
+        return @as(usize, std.mem.readInt(u16, digest[0..2], .little)) & (VERIFIED_CERT_CACHE_SIZE - 1);
+    }
+
+    fn isVerifiedCertDigestCached(self: *const SwimProtocol, pubkey: [32]u8, digest: [32]u8) bool {
+        if (self.membership.peers.get(pubkey)) |peer| {
+            if (peer.cert_digest) |cached| {
+                if (std.mem.eql(u8, &cached, &digest)) return true;
+            }
+        }
+        if (self.relay_core) |core| {
+            if (core.hasVerifiedCertDigest(pubkey, digest)) return true;
+        }
+        if (self.verified_cert_digests) |cache| {
+            if (cache[verifiedCertSlot(digest)]) |cached| {
+                if (std.mem.eql(u8, &cached, &digest)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn cacheVerifiedCertDigest(self: *SwimProtocol, digest: [32]u8) void {
+        if (self.verified_cert_digests == null) {
+            const cache = self.membership.allocator.alloc(?[32]u8, VERIFIED_CERT_CACHE_SIZE) catch return;
+            @memset(cache, null);
+            self.verified_cert_digests = cache;
+        }
+        self.verified_cert_digests.?[verifiedCertSlot(digest)] = digest;
+    }
+
+    fn certAuthorizesPeer(self: *const SwimProtocol, pubkey: [32]u8, cert_wire: [messages.ORG_CERT_WIRE_SIZE]u8) bool {
+        const cert = Org.NodeCertificate.deserialize(&cert_wire);
+        if (!self.certMetadataAuthorized(pubkey, &cert)) return false;
+        return Org.verifyCertificate(&cert);
+    }
+
+    fn certAuthorizesPeerCachedConst(self: *const SwimProtocol, pubkey: [32]u8, cert_wire: [messages.ORG_CERT_WIRE_SIZE]u8) bool {
+        const cert = Org.NodeCertificate.deserialize(&cert_wire);
+        if (!self.certMetadataAuthorized(pubkey, &cert)) return false;
+        const digest = Org.certDigest(&cert_wire);
+        if (self.isVerifiedCertDigestCached(pubkey, digest)) return true;
+        return Org.verifyCertificate(&cert);
     }
 
     fn peerCertAuthorizesLocked(self: *const SwimProtocol, pubkey: [32]u8, peer: Membership.Peer) bool {
@@ -570,18 +627,78 @@ pub const SwimProtocol = struct {
     }
 
     fn recordPeerCertificate(self: *SwimProtocol, pubkey: [32]u8, cert_wire: [messages.ORG_CERT_WIRE_SIZE]u8) void {
-        if (!self.certAuthorizesPeer(pubkey, cert_wire)) return;
+        _ = self.recordPeerCertificateWithStatus(pubkey, cert_wire, false);
+    }
+
+    fn recordPeerCertificateWithStatus(self: *SwimProtocol, pubkey: [32]u8, cert_wire: [messages.ORG_CERT_WIRE_SIZE]u8, already_verified: bool) bool {
         const cert = Org.NodeCertificate.deserialize(&cert_wire);
+        if (!self.certMetadataAuthorized(pubkey, &cert)) return false;
+        const digest = Org.certDigest(&cert_wire);
         const signed_wg = cert.boundWgPubkey();
         if (self.membership.peers.getPtr(pubkey)) |peer| {
+            if (peer.cert_digest) |cached| {
+                if (std.mem.eql(u8, &cached, &digest)) {
+                    if (signed_wg) |wg| {
+                        self.bindPeerWgKey(pubkey, wg, .certificate);
+                    }
+                    return true;
+                }
+            }
+            if (!already_verified and !self.isVerifiedCertDigestCached(pubkey, digest)) {
+                if (!Org.verifyCertificate(&cert)) return false;
+            }
             peer.org_pubkey = cert.org_pubkey;
             peer.cert_issuer_pubkey = if (cert.isDelegated()) cert.issuer_pubkey else null;
             peer.org_node_name = cert.node_name;
             peer.cert_expires_at = cert.expires_at;
+            peer.cert_digest = digest;
+        } else {
+            if (!already_verified and !self.isVerifiedCertDigestCached(pubkey, digest)) {
+                if (!Org.verifyCertificate(&cert)) return false;
+            }
         }
+        self.cacheVerifiedCertDigest(digest);
         if (signed_wg) |wg| {
             self.bindPeerWgKey(pubkey, wg, .certificate);
         }
+        return true;
+    }
+
+    const IncomingAuth = struct {
+        authorized: bool,
+        cert_verified: bool = false,
+    };
+
+    fn authorizeIncomingPeer(self: *SwimProtocol, pubkey: [32]u8, presented_cert: ?[messages.ORG_CERT_WIRE_SIZE]u8) IncomingAuth {
+        if (!self.enforce_trust) return .{ .authorized = true };
+        if (std.mem.eql(u8, &pubkey, &self.our_pubkey)) return .{ .authorized = true };
+        for (self.authorized_keys.items) |key| {
+            if (std.mem.eql(u8, &key, &pubkey)) return .{ .authorized = true };
+        }
+        if (self.recordedCertAuthorizesPeer(pubkey)) return .{ .authorized = true };
+        if (presented_cert) |cert_wire| {
+            const cert = Org.NodeCertificate.deserialize(&cert_wire);
+            if (self.certMetadataAuthorized(pubkey, &cert)) {
+                const digest = Org.certDigest(&cert_wire);
+                if (self.isVerifiedCertDigestCached(pubkey, digest)) {
+                    return .{ .authorized = true, .cert_verified = true };
+                }
+                if (Org.verifyCertificate(&cert)) {
+                    self.cacheVerifiedCertDigest(digest);
+                    return .{ .authorized = true, .cert_verified = true };
+                }
+            }
+        }
+        for (0..self.vouched_count) |i| {
+            if (std.mem.eql(u8, &self.vouched_node_keys[i], &pubkey)) {
+                if (self.isOrgAuthorizedPeer(self.vouched_org_keys[i]) and
+                    !self.orgRevokesNode(self.vouched_org_keys[i], pubkey))
+                {
+                    return .{ .authorized = true };
+                }
+            }
+        }
+        return .{ .authorized = false };
     }
 
     /// Check if a pubkey is authorized.
@@ -599,7 +716,7 @@ pub const SwimProtocol = struct {
         if (self.recordedCertAuthorizesPeer(pubkey)) return true;
         // Check presented org certificate
         if (presented_cert) |cert_wire| {
-            if (self.certAuthorizesPeer(pubkey, cert_wire)) return true;
+            if (self.certAuthorizesPeerCachedConst(pubkey, cert_wire)) return true;
         }
         // Check if vouched by a trusted org
         for (0..self.vouched_count) |i| {
@@ -798,17 +915,16 @@ pub const SwimProtocol = struct {
         return self.sendPacketCopy(std.mem.asBytes(&response), src);
     }
 
-    fn claimForRelay(self: *SwimProtocol, sender: [32]u8, binding: ?messages.WgBinding, cert: ?*const [messages.ORG_CERT_WIRE_SIZE]u8, lookup_member: bool, now_ns: i128) void {
+    fn claimForRelay(self: *SwimProtocol, sender: [32]u8, binding: ?messages.WgBinding, cert: ?*const [messages.ORG_CERT_WIRE_SIZE]u8, cert_verified: bool, lookup_member: bool, now_ns: i128) void {
         const core = self.relay_core orelse return;
-        // A certificate vouches for a key only when its organization is trusted
-        // here and it is neither revoked nor expired; the core checks its
-        // signature, not our trust.
-        const trusted_cert: ?*const [messages.ORG_CERT_WIRE_SIZE]u8 = if (cert) |c|
-            (if (self.certAuthorizesPeer(sender, c.*)) c else null)
-        else
-            null;
         const known_wg = if (!lookup_member or self.opaque_relay) null else if (self.membership.peers.get(sender)) |p| p.wg_pubkey else null;
-        _ = core.claim(.{ .identity = sender, .wg_binding = binding, .org_cert = trusted_cert, .known_wg = known_wg }, now_ns);
+        _ = core.claim(.{
+            .identity = sender,
+            .wg_binding = binding,
+            .org_cert = cert,
+            .org_cert_verified = cert_verified,
+            .known_wg = known_wg,
+        }, now_ns);
     }
 
     pub fn isKnownRelayParticipant(self: *const SwimProtocol, pubkey: [32]u8) bool {
@@ -1301,19 +1417,23 @@ pub const SwimProtocol = struct {
             .org_alias_announce, .org_cert_revoke, .org_trust_vouch => true,
             else => false,
         };
-        if (!org_control_message and !self.isAuthorizedPeer(sender_pubkey, presented_cert)) return;
+        const auth: IncomingAuth = if (!org_control_message)
+            self.authorizeIncomingPeer(sender_pubkey, presented_cert)
+        else
+            .{ .authorized = true };
+        if (!auth.authorized) return;
 
         if (self.opaque_relay and !self.isMeshEndpoint(sender_endpoint)) switch (decoded) {
-            .ping => |p| return self.answerClientPing(&p, sender_endpoint, now_ns),
-            .ack => |a| return self.claimForRelay(a.sender_pubkey, a.wg_binding, if (a.has_org_cert) &a.org_cert else null, false, now_ns),
+            .ping => |p| return self.answerClientPing(&p, sender_endpoint, auth.cert_verified, now_ns),
+            .ack => |a| return self.claimForRelay(a.sender_pubkey, a.wg_binding, if (a.has_org_cert) &a.org_cert else null, auth.cert_verified, false, now_ns),
             // No probing or rendezvous on behalf of clients: that would reveal other clients.
             .ping_req, .holepunch_request, .holepunch_response => return,
             .org_alias_announce, .org_cert_revoke, .org_trust_vouch => {},
         };
 
         switch (decoded) {
-            .ping => |p| self.handlePing(&p, sender_endpoint, now_ns),
-            .ack => |a| self.handleAck(&a, sender_endpoint, now_ns),
+            .ping => |p| self.handlePing(&p, sender_endpoint, auth.cert_verified, now_ns),
+            .ack => |a| self.handleAck(&a, sender_endpoint, auth.cert_verified, now_ns),
             .ping_req => |r| self.handlePingReq(r, sender_endpoint),
             .holepunch_request => |req| self.handleHolepunchRequest(req, sender_endpoint),
             .holepunch_response => |resp| self.handleHolepunchResponse(resp),
@@ -1608,7 +1728,7 @@ pub const SwimProtocol = struct {
         }
     }
 
-    fn handlePing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint, now_ns: i128) void {
+    fn handlePing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint, incoming_cert_verified: bool, now_ns: i128) void {
         // Only a member pinging from the endpoint we recorded for it gets the
         // full answer (gossip, certificate, binding: many times the ping's
         // size). Senders we do not know yet and spoofed sources get a minimal
@@ -1619,13 +1739,14 @@ pub const SwimProtocol = struct {
         // Register sender FIRST so gossip callbacks see the real network address
         if (!std.mem.eql(u8, &ping.sender_pubkey, &@as([32]u8, @splat(0)))) {
             self.registerOrUpdatePeerEndpointAt(ping.sender_pubkey, sender_endpoint, now_ns);
-            if (ping.has_org_cert) {
-                self.recordPeerCertificate(ping.sender_pubkey, ping.org_cert);
-            }
+            const cert_verified = if (ping.has_org_cert)
+                self.recordPeerCertificateWithStatus(ping.sender_pubkey, ping.org_cert, incoming_cert_verified)
+            else
+                false;
             if (ping.wg_binding) |binding| {
                 self.recordWgBinding(ping.sender_pubkey, binding);
             }
-            self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null, true, now_ns);
+            self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null, cert_verified, true, now_ns);
             self.removeCandidatePeer(ping.sender_pubkey);
             // Authenticated contact: detect + heal a peer restart.
             self.handleSenderIncarnation(ping.sender_pubkey, ping.incarnation, sender_endpoint);
@@ -1659,17 +1780,18 @@ pub const SwimProtocol = struct {
         if (self.replySendAt(buf[0..written], sender_endpoint, now_ns)) self.acks_sent +%= 1;
     }
 
-    fn handleAck(self: *SwimProtocol, ack: *const codec.DecodedAck, sender_endpoint: messages.Endpoint, now_ns: i128) void {
+    fn handleAck(self: *SwimProtocol, ack: *const codec.DecodedAck, sender_endpoint: messages.Endpoint, incoming_cert_verified: bool, now_ns: i128) void {
         // Register sender FIRST so gossip callbacks see the real network address
         if (!std.mem.eql(u8, &ack.sender_pubkey, &@as([32]u8, @splat(0)))) {
             self.registerOrUpdatePeerEndpointAt(ack.sender_pubkey, sender_endpoint, now_ns);
-            if (ack.has_org_cert) {
-                self.recordPeerCertificate(ack.sender_pubkey, ack.org_cert);
-            }
+            const cert_verified = if (ack.has_org_cert)
+                self.recordPeerCertificateWithStatus(ack.sender_pubkey, ack.org_cert, incoming_cert_verified)
+            else
+                false;
             if (ack.wg_binding) |binding| {
                 self.recordWgBinding(ack.sender_pubkey, binding);
             }
-            self.claimForRelay(ack.sender_pubkey, ack.wg_binding, if (ack.has_org_cert) &ack.org_cert else null, true, now_ns);
+            self.claimForRelay(ack.sender_pubkey, ack.wg_binding, if (ack.has_org_cert) &ack.org_cert else null, cert_verified, true, now_ns);
             self.removeCandidatePeer(ack.sender_pubkey);
             // Authenticated contact: detect + heal a peer restart.
             self.handleSenderIncarnation(ack.sender_pubkey, ack.incarnation, sender_endpoint);
@@ -2093,9 +2215,9 @@ pub const SwimProtocol = struct {
 
     /// An opaque relay's answer to a client ping: refresh the client's claim
     /// and describe only ourselves.
-    fn answerClientPing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint, now_ns: i128) void {
+    fn answerClientPing(self: *SwimProtocol, ping: *const codec.DecodedPing, sender_endpoint: messages.Endpoint, cert_verified: bool, now_ns: i128) void {
         if (std.mem.eql(u8, &ping.sender_pubkey, &@as([32]u8, @splat(0)))) return;
-        self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null, false, now_ns);
+        self.claimForRelay(ping.sender_pubkey, ping.wg_binding, if (ping.has_org_cert) &ping.org_cert else null, cert_verified, false, now_ns);
         const own = [1]messages.GossipEntry{.{
             .subject_pubkey = self.our_pubkey,
             .event = .alive,
@@ -5404,6 +5526,326 @@ test "R-5: async relay handshake pool answers UDP initiations promptly via self-
     try std.testing.expectEqual(@as(u64, 1), core.stats.forwarded);
     const got = testReceive(f.bob_socket, &recv_buf, 0x50) orelse return error.NotForwarded;
     try std.testing.expectEqualSlices(u8, frame, got);
+}
+
+test "certAuthorizesPeer rejects untrusted org and revoked node/issuer before Ed25519 verify" {
+    const allocator = std.testing.allocator;
+    var membership = Membership.MembershipTable.init(allocator, 5000);
+    defer membership.deinit();
+
+    var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
+    swim.enableTrust();
+
+    const untrusted_org = Org.generateOrgKeyPair();
+    const trusted_org = Org.generateOrgKeyPair();
+    const issuer_kp = Org.generateOrgKeyPair();
+    swim.addTrustedOrg(trusted_org.public_key.toBytes());
+
+    const node_a = keys.generate().public_key.toBytes();
+    const node_b = keys.generate().public_key.toBytes();
+    const node_c = keys.generate().public_key.toBytes();
+    const wg_key = @as([32]u8, @splat(0x41));
+
+    const untrusted_cert = try issueCertV2Wire(untrusted_org, node_a, wg_key, "untrusted");
+    const revoked_node_cert = try issueCertV2Wire(trusted_org, node_b, wg_key, "revoked-node");
+    const revoked_issuer_cert = try issueDelegatedCertV2Wire(trusted_org, issuer_kp, node_c, wg_key, "revoked-issuer");
+
+    try swim.revoked_nodes.append(allocator, .{
+        .org_pubkey = trusted_org.public_key.toBytes(),
+        .node_pubkey = node_b,
+    });
+    try swim.revoked_nodes.append(allocator, .{
+        .org_pubkey = trusted_org.public_key.toBytes(),
+        .node_pubkey = issuer_kp.public_key.toBytes(),
+    });
+
+    const before = Org.testVerifyCertificateCalls();
+    try std.testing.expect(!swim.certAuthorizesPeer(node_a, untrusted_cert));
+    try std.testing.expect(!swim.certAuthorizesPeer(node_b, revoked_node_cert));
+    try std.testing.expect(!swim.certAuthorizesPeer(node_c, revoked_issuer_cert));
+    try std.testing.expectEqual(before, Org.testVerifyCertificateCalls());
+}
+
+test "repeated org-certified PING and ACK skip Ed25519 verify in mesh and opaque modes" {
+    const allocator = std.testing.allocator;
+    const org_kp = Org.generateOrgKeyPair();
+    const issuer_kp = Org.generateOrgKeyPair();
+
+    const CertKind = enum { v1, v2, delegated_v2 };
+    for ([_]bool{ false, true }) |opaque_mode| {
+        for ([_]CertKind{ .v1, .v2, .delegated_v2 }) |kind| {
+            var membership = Membership.MembershipTable.init(allocator, 5000);
+            defer membership.deinit();
+            const relay = try TestRelay.init();
+            var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), relay.public, .{ 127, 0, 0, 1 }, 51821, null);
+            defer swim.deinit();
+            swim.enableTrust();
+            swim.addTrustedOrg(org_kp.public_key.toBytes());
+            swim.opaque_relay = opaque_mode;
+            swim.forwarding = .authenticated;
+
+            var core = try RelayCore.RelayCore.init(allocator, .{
+                .max_clients = 32,
+                .max_unproven = 8,
+                .max_claims = 32,
+                .max_handshake_sources = 32,
+            }, relay.private, relay.public, swim.relayAdmission(), nowNs());
+            defer core.deinit();
+            swim.relay_core = &core;
+
+            const client = try TestRelayClient.init(0x55);
+            const cert_wire = switch (kind) {
+                .v1 => try issueCertWire(org_kp, client.identity, "node-v1"),
+                .v2 => try issueCertV2Wire(org_kp, client.identity, client.wg_public, "node-v2"),
+                .delegated_v2 => try issueDelegatedCertV2Wire(org_kp, issuer_kp, client.identity, client.wg_public, "node-del"),
+            };
+            const ep = messages.Endpoint.initV4(.{ 127, 0, 0, 1 }, 44100);
+
+            var buf: [1500]u8 = undefined;
+            const ping1_len = try codec.encodePing(&buf, .{
+                .sender_pubkey = client.identity,
+                .seq = 1,
+                .gossip = &.{},
+                .org_cert = cert_wire,
+                .has_org_cert = true,
+                .wg_binding = client.binding,
+            });
+
+            // Initial admission: exactly ONE Org.verifyCertificate call.
+            const before_initial = Org.testVerifyCertificateCalls();
+            swim.handleMessage(buf[0..ping1_len], ep);
+            try std.testing.expectEqual(@as(u64, 1), Org.testVerifyCertificateCalls() - before_initial);
+            try std.testing.expectEqual(@as(u32, 1), core.claimCount());
+            if (!opaque_mode) {
+                const peer = membership.peers.get(client.identity) orelse return error.PeerMissing;
+                try std.testing.expect(peer.cert_digest != null);
+                try std.testing.expectEqualSlices(u8, &Org.certDigest(&cert_wire), &peer.cert_digest.?);
+            }
+
+            // Steady-state repeated PINGs and ACKs: ZERO Org.verifyCertificate calls.
+            const before_steady = Org.testVerifyCertificateCalls();
+            for (2..7) |seq| {
+                const ping_len = try codec.encodePing(&buf, .{
+                    .sender_pubkey = client.identity,
+                    .seq = seq,
+                    .gossip = &.{},
+                    .org_cert = cert_wire,
+                    .has_org_cert = true,
+                    .wg_binding = client.binding,
+                });
+                swim.handleMessage(buf[0..ping_len], ep);
+
+                const ack_len = try codec.encodeAck(&buf, .{
+                    .sender_pubkey = client.identity,
+                    .seq = seq,
+                    .gossip = &.{},
+                    .org_cert = cert_wire,
+                    .has_org_cert = true,
+                    .wg_binding = client.binding,
+                });
+                swim.handleMessage(buf[0..ack_len], ep);
+            }
+            try std.testing.expectEqual(@as(u64, 0), Org.testVerifyCertificateCalls() - before_steady);
+        }
+    }
+}
+
+test "rotating org cert to new bytes or new WG key triggers full Ed25519 verify before updating state" {
+    const allocator = std.testing.allocator;
+    const org_kp = Org.generateOrgKeyPair();
+
+    for ([_]bool{ false, true }) |opaque_mode| {
+        var membership = Membership.MembershipTable.init(allocator, 5000);
+        defer membership.deinit();
+        const relay = try TestRelay.init();
+        var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), relay.public, .{ 127, 0, 0, 1 }, 51821, null);
+        defer swim.deinit();
+        swim.enableTrust();
+        swim.addTrustedOrg(org_kp.public_key.toBytes());
+        swim.opaque_relay = opaque_mode;
+        swim.forwarding = .authenticated;
+
+        var core = try RelayCore.RelayCore.init(allocator, .{
+            .max_clients = 32,
+            .max_unproven = 8,
+            .max_claims = 32,
+            .max_handshake_sources = 32,
+        }, relay.private, relay.public, swim.relayAdmission(), nowNs());
+        defer core.deinit();
+        swim.relay_core = &core;
+
+        const node_kp = keys.generate();
+        const node_pk = node_kp.public_key.toBytes();
+        const wg_a = @as([32]u8, @splat(0x61));
+        const wg_b = @as([32]u8, @splat(0x62));
+        const ep = messages.Endpoint.initV4(.{ 127, 0, 0, 1 }, 44200);
+
+        const cert_v1 = try issueCertV2Wire(org_kp, node_pk, wg_a, "node-a");
+        const cert_same_wg_new_bytes = try issueCertV2Wire(org_kp, node_pk, wg_a, "node-a-renamed");
+        const cert_new_wg = try issueCertV2Wire(org_kp, node_pk, wg_b, "node-b");
+
+        var forged_new_wg = cert_new_wg;
+        forged_new_wg[120] ^= 0xff; // corrupt signature
+
+        var buf: [1500]u8 = undefined;
+        // 1. Initial admission with cert_v1.
+        var len = try codec.encodePing(&buf, .{ .sender_pubkey = node_pk, .seq = 1, .gossip = &.{}, .org_cert = cert_v1, .has_org_cert = true });
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expectEqual(@as(u32, 1), core.claimCount());
+        try std.testing.expect(core.hasVerifiedCertDigest(node_pk, Org.certDigest(&cert_v1)));
+
+        // 2. Forged rotation must run verification and MUST NOT update Membership.Peer or RelayCore.
+        const before_forged = Org.testVerifyCertificateCalls();
+        len = try codec.encodePing(&buf, .{ .sender_pubkey = node_pk, .seq = 2, .gossip = &.{}, .org_cert = forged_new_wg, .has_org_cert = true });
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expect(Org.testVerifyCertificateCalls() > before_forged);
+        try std.testing.expect(core.hasVerifiedCertDigest(node_pk, Org.certDigest(&cert_v1)));
+        if (!opaque_mode) {
+            const peer = membership.peers.get(node_pk).?;
+            try std.testing.expectEqualSlices(u8, &wg_a, &peer.wg_pubkey.?);
+            try std.testing.expectEqualSlices(u8, &Org.certDigest(&cert_v1), &peer.cert_digest.?);
+        }
+
+        // 3. Valid rotation to new bytes (same WG key) triggers full verification and updates digest.
+        const before_bytes = Org.testVerifyCertificateCalls();
+        len = try codec.encodePing(&buf, .{ .sender_pubkey = node_pk, .seq = 3, .gossip = &.{}, .org_cert = cert_same_wg_new_bytes, .has_org_cert = true });
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expectEqual(@as(u64, 1), Org.testVerifyCertificateCalls() - before_bytes);
+        try std.testing.expect(core.hasVerifiedCertDigest(node_pk, Org.certDigest(&cert_same_wg_new_bytes)));
+        if (!opaque_mode) {
+            const peer = membership.peers.get(node_pk).?;
+            try std.testing.expectEqualSlices(u8, &Org.certDigest(&cert_same_wg_new_bytes), &peer.cert_digest.?);
+        }
+
+        // 4. Valid rotation to new WG key triggers full verification and updates both Peer and RelayCore.
+        const before_wg = Org.testVerifyCertificateCalls();
+        len = try codec.encodePing(&buf, .{ .sender_pubkey = node_pk, .seq = 4, .gossip = &.{}, .org_cert = cert_new_wg, .has_org_cert = true });
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expectEqual(@as(u64, 1), Org.testVerifyCertificateCalls() - before_wg);
+        try std.testing.expect(core.hasVerifiedCertDigest(node_pk, Org.certDigest(&cert_new_wg)));
+        if (!opaque_mode) {
+            const peer = membership.peers.get(node_pk).?;
+            try std.testing.expectEqualSlices(u8, &wg_b, &peer.wg_pubkey.?);
+            try std.testing.expectEqualSlices(u8, &Org.certDigest(&cert_new_wg), &peer.cert_digest.?);
+        }
+    }
+}
+
+test "revocation, untrusting org, and expiry immediately reject cached certs with zero Ed25519 calls" {
+    const allocator = std.testing.allocator;
+    const ep = messages.Endpoint.initV4(.{ 127, 0, 0, 1 }, 44300);
+    const now_s = SwimProtocol.wallSeconds();
+
+    for ([_]bool{ false, true }) |opaque_mode| {
+        var membership = Membership.MembershipTable.init(allocator, 5000);
+        defer membership.deinit();
+        const relay = try TestRelay.init();
+        var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), relay.public, .{ 127, 0, 0, 1 }, 51821, null);
+        defer swim.deinit();
+        swim.enableTrust();
+        swim.opaque_relay = opaque_mode;
+        swim.forwarding = .authenticated;
+
+        var core = try RelayCore.RelayCore.init(allocator, .{
+            .max_clients = 32,
+            .max_unproven = 8,
+            .max_claims = 32,
+            .max_handshake_sources = 32,
+        }, relay.private, relay.public, swim.relayAdmission(), nowNs());
+        defer core.deinit();
+        swim.relay_core = &core;
+
+        const org_kp = Org.generateOrgKeyPair();
+        const issuer_kp = Org.generateOrgKeyPair();
+        swim.addTrustedOrg(org_kp.public_key.toBytes());
+
+        // 1. Node revocation rejects immediately with 0 verify calls.
+        const n1 = keys.generate().public_key.toBytes();
+        const c1 = try issueCertV2Wire(org_kp, n1, @as([32]u8, @splat(0x71)), "n1");
+        var buf: [1500]u8 = undefined;
+        var len = try codec.encodePing(&buf, .{ .sender_pubkey = n1, .seq = 1, .gossip = &.{}, .org_cert = c1, .has_org_cert = true });
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expect(swim.isAuthorizedPeer(n1, c1));
+
+        swim.queueOrgCertRevoke(try Org.issueOrgRevoke(org_kp, n1, 2, 1));
+        const before_rev_node = Org.testVerifyCertificateCalls();
+        try std.testing.expect(!swim.isAuthorizedPeer(n1, c1));
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expectEqual(@as(u64, 0), Org.testVerifyCertificateCalls() - before_rev_node);
+
+        // 2. Delegated issuer revocation rejects immediately with 0 verify calls.
+        const n2 = keys.generate().public_key.toBytes();
+        const c2 = try issueDelegatedCertV2Wire(org_kp, issuer_kp, n2, @as([32]u8, @splat(0x72)), "n2");
+        len = try codec.encodePing(&buf, .{ .sender_pubkey = n2, .seq = 1, .gossip = &.{}, .org_cert = c2, .has_org_cert = true });
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expect(swim.isAuthorizedPeer(n2, c2));
+
+        swim.queueOrgCertRevoke(try Org.issueOrgRevoke(org_kp, issuer_kp.public_key.toBytes(), 2, 2));
+        const before_rev_issuer = Org.testVerifyCertificateCalls();
+        try std.testing.expect(!swim.isAuthorizedPeer(n2, c2));
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expectEqual(@as(u64, 0), Org.testVerifyCertificateCalls() - before_rev_issuer);
+
+        // 3. Advancing past certificate expiry rejects immediately with 0 verify calls.
+        const n3 = keys.generate().public_key.toBytes();
+        var exp_cert = try Org.issueCertificateV2(org_kp, n3, @as([32]u8, @splat(0x73)), "n3", now_s - 10);
+        var c3: [messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
+        exp_cert.serialize(&c3);
+        // Valid while cert_skew_s == 300.
+        len = try codec.encodePing(&buf, .{ .sender_pubkey = n3, .seq = 1, .gossip = &.{}, .org_cert = c3, .has_org_cert = true });
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expect(swim.isAuthorizedPeer(n3, c3));
+
+        // Reduce skew to 0 so now_s >= expires_at + skew (cert is now expired).
+        swim.cert_skew_s = 0;
+        core.config.cert_skew_s = 0;
+        const before_exp = Org.testVerifyCertificateCalls();
+        try std.testing.expect(!swim.isAuthorizedPeer(n3, c3));
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expectEqual(@as(u64, 0), Org.testVerifyCertificateCalls() - before_exp);
+        swim.cert_skew_s = Org.DEFAULT_CERT_SKEW_S;
+        core.config.cert_skew_s = Org.DEFAULT_CERT_SKEW_S;
+
+        // 4. Removing trusted org via replaceTrust rejects immediately with 0 verify calls.
+        const n4 = keys.generate().public_key.toBytes();
+        const c4 = try issueCertV2Wire(org_kp, n4, @as([32]u8, @splat(0x74)), "n4");
+        len = try codec.encodePing(&buf, .{ .sender_pubkey = n4, .seq = 1, .gossip = &.{}, .org_cert = c4, .has_org_cert = true });
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expect(swim.isAuthorizedPeer(n4, c4));
+
+        swim.replaceTrust(&.{}, &.{});
+        const before_untrust = Org.testVerifyCertificateCalls();
+        try std.testing.expect(!swim.isAuthorizedPeer(n4, c4));
+        swim.handleMessage(buf[0..len], ep);
+        try std.testing.expectEqual(@as(u64, 0), Org.testVerifyCertificateCalls() - before_untrust);
+    }
+}
+
+test "flood of forged certificates never allocates or grows verified cert cache" {
+    const allocator = std.testing.allocator;
+    var membership = Membership.MembershipTable.init(allocator, 5000);
+    defer membership.deinit();
+
+    var swim = SwimProtocol.init(&membership, inertTestSocket(), .{}, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), .{ 127, 0, 0, 1 }, 51821, null);
+    defer swim.deinit();
+    swim.enableTrust();
+    const org_kp = Org.generateOrgKeyPair();
+    swim.addTrustedOrg(org_kp.public_key.toBytes());
+
+    const ep = messages.Endpoint.initV4(.{ 127, 0, 0, 1 }, 44400);
+    var buf: [1500]u8 = undefined;
+    for (0..64) |i| {
+        var fake_node = @as([32]u8, @splat(0x90));
+        std.mem.writeInt(u32, fake_node[0..4], @intCast(i + 1), .little);
+        var cert = try Org.issueCertificateV2(org_kp, fake_node, @as([32]u8, @splat(0x91)), "forged", 0);
+        cert.signature[0] ^= 0xff;
+        var wire: [messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
+        cert.serialize(&wire);
+        const len = try codec.encodePing(&buf, .{ .sender_pubkey = fake_node, .seq = i + 1, .gossip = &.{}, .org_cert = wire, .has_org_cert = true });
+        swim.handleMessage(buf[0..len], ep);
+    }
+    try std.testing.expect(swim.verified_cert_digests == null);
 }
 
 test {

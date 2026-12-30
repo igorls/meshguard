@@ -25,6 +25,7 @@ const Messages = mg.protocol.Messages;
 const AppStatus = mg.protocol.AppStatus;
 const Noise = mg.wireguard.Noise;
 const Binding = mg.identity.Binding;
+const Org = mg.identity.Org;
 const Udp = mg.net.Udp;
 const Ed25519 = std.crypto.sign.Ed25519;
 const X25519 = std.crypto.dh.X25519;
@@ -39,6 +40,7 @@ const TAG = 16;
 ///   - `periodic`: unconditional timer re-proofs every `--reproof` seconds (default 15s, apples-to-apples baseline).
 ///   - `event`: immediate re-proof on `0x51 handshake_again` (with 1.5s cooldown) + relaxed safety refresh (< PROOF_TTL / 2 = 60s).
 const ReproveMode = enum { periodic, event };
+const OrgCertMode = enum { none, v2, delegated };
 const DEFAULT_EVENT_REPROOF_S: f64 = 55;
 const EVENT_REPROOF_COOLDOWN_NS: i128 = 1_500 * ns_per_ms;
 
@@ -72,6 +74,9 @@ const Options = struct {
     /// Seconds into the measurement when every client moves to a new port.
     storm_at_s: f64 = 0,
     seed: u64 = 1,
+    /// Optional org secret key (64-byte Ed25519 secret key) for signing client certs.
+    org_secret: ?[64]u8 = null,
+    org_cert_mode: OrgCertMode = .none,
 };
 
 const Role = enum(u8) { honest, flooder, spoofer };
@@ -82,6 +87,7 @@ const Client = struct {
     wg_private: [32]u8,
     wg_public: [32]u8,
     binding: Messages.WgBinding,
+    org_cert: ?[Messages.ORG_CERT_WIRE_SIZE]u8 = null,
     addr: [4]u8,
     socket: Udp.UdpSocket,
     proven: bool = false,
@@ -199,9 +205,23 @@ fn parseOptions(args: []const []const u8) !Options {
             o.storm_at_s = try std.fmt.parseFloat(f64, value);
         } else if (std.mem.eql(u8, name, "--seed")) {
             o.seed = try std.fmt.parseInt(u64, value, 10);
+        } else if (std.mem.eql(u8, name, "--org-key")) {
+            var sk: [64]u8 = undefined;
+            _ = try std.base64.standard.Decoder.decode(&sk, value);
+            o.org_secret = sk;
+            if (o.org_cert_mode == .none) o.org_cert_mode = .v2;
+        } else if (std.mem.eql(u8, name, "--org-cert-mode")) {
+            if (std.mem.eql(u8, value, "none")) {
+                o.org_cert_mode = .none;
+            } else if (std.mem.eql(u8, value, "v2")) {
+                o.org_cert_mode = .v2;
+            } else if (std.mem.eql(u8, value, "delegated")) {
+                o.org_cert_mode = .delegated;
+            } else return error.InvalidOption;
         } else return error.UnknownOption;
     }
     if (!have_key) return error.MissingRelayKey;
+    if (o.org_cert_mode != .none and o.org_secret == null) return error.InvalidOption;
     if (o.reprove_mode == .event and !o.reproof_set) {
         o.reproof_s = DEFAULT_EVENT_REPROOF_S;
     }
@@ -272,6 +292,20 @@ const Generator = struct {
             .last_seq = try allocator.alloc(u64, total),
         };
         @memset(g.last_seq, 0);
+        const org_kp: ?Org.OrgKeyPair = if (o.org_secret) |sk_bytes| blk: {
+            const sk = try Ed25519.SecretKey.fromBytes(sk_bytes);
+            const kp = try Ed25519.KeyPair.fromSecretKey(sk);
+            break :blk Org.OrgKeyPair{ .public_key = kp.public_key, .secret_key = kp.secret_key };
+        } else null;
+        const issuer_kp: ?Org.OrgKeyPair = if (org_kp != null and o.org_cert_mode == .delegated) blk: {
+            var iseed: [32]u8 = undefined;
+            var ih = std.crypto.hash.sha2.Sha256.init(.{});
+            ih.update("meshguard-relay-loadgen-issuer");
+            ih.update(std.mem.asBytes(&o.seed));
+            ih.final(&iseed);
+            const ikp = try Ed25519.KeyPair.generateDeterministic(iseed);
+            break :blk Org.OrgKeyPair{ .public_key = ikp.public_key, .secret_key = ikp.secret_key };
+        } else null;
         for (g.clients, 0..) |*c, n| {
             const index: u32 = @intCast(n);
             var seed: [32]u8 = undefined;
@@ -286,12 +320,28 @@ const Generator = struct {
             private[31] &= 127;
             private[31] |= 64;
             const public = X25519.recoverPublicKey(private);
+            var client_cert: ?[Messages.ORG_CERT_WIRE_SIZE]u8 = null;
+            if (org_kp) |okp| {
+                if (o.org_cert_mode != .none) {
+                    var name_buf: [32]u8 = undefined;
+                    const name = std.fmt.bufPrint(&name_buf, "c-{d}", .{index}) catch "client";
+                    const cert = switch (o.org_cert_mode) {
+                        .v2 => try Org.issueCertificateV2(okp, kp.public_key.toBytes(), public, name, 0),
+                        .delegated => try Org.issueDelegatedCertificateV2(okp, issuer_kp.?, kp.public_key.toBytes(), public, name, 0),
+                        .none => unreachable,
+                    };
+                    var wire: [Messages.ORG_CERT_WIRE_SIZE]u8 = undefined;
+                    cert.serialize(&wire);
+                    client_cert = wire;
+                }
+            }
             c.* = .{
                 .role = if (index < o.clients) .honest else if (index < o.clients + o.flooders) .flooder else .spoofer,
                 .identity = kp.public_key.toBytes(),
                 .wg_private = private,
                 .wg_public = public,
                 .binding = try Binding.signWithSeed(seed, public),
+                .org_cert = client_cert,
                 .addr = clientAddr(index),
                 .socket = undefined,
             };
@@ -307,9 +357,16 @@ const Generator = struct {
     }
 
     fn sendPing(self: *Generator, c: *Client) void {
-        var buf: [512]u8 = undefined;
+        var buf: [1024]u8 = undefined;
         c.ping_seq += 1;
-        const len = Codec.encodePing(&buf, .{ .sender_pubkey = c.identity, .seq = c.ping_seq, .gossip = &.{}, .wg_binding = c.binding }) catch return;
+        const len = Codec.encodePing(&buf, .{
+            .sender_pubkey = c.identity,
+            .seq = c.ping_seq,
+            .gossip = &.{},
+            .org_cert = c.org_cert orelse std.mem.zeroes([Messages.ORG_CERT_WIRE_SIZE]u8),
+            .has_org_cert = c.org_cert != null,
+            .wg_binding = c.binding,
+        }) catch return;
         self.send(c, buf[0..len]);
         if (self.measuring) self.m.pings_sent += 1;
     }
@@ -449,9 +506,16 @@ const Generator = struct {
             }
             if (d.len >= 51 and d[0] == @backingInt(Messages.MessageType.ping) and d[1] == Messages.WIRE_PROTOCOL_VERSION) {
                 // Answer relay pings like a mobile context.
-                var ack: [512]u8 = undefined;
+                var ack: [1024]u8 = undefined;
                 const seq = std.mem.readInt(u64, d[34..42], .little);
-                const len = Codec.encodeAck(&ack, .{ .sender_pubkey = c.identity, .seq = seq, .gossip = &.{}, .wg_binding = c.binding }) catch continue;
+                const len = Codec.encodeAck(&ack, .{
+                    .sender_pubkey = c.identity,
+                    .seq = seq,
+                    .gossip = &.{},
+                    .org_cert = c.org_cert orelse std.mem.zeroes([Messages.ORG_CERT_WIRE_SIZE]u8),
+                    .has_org_cert = c.org_cert != null,
+                    .wg_binding = c.binding,
+                }) catch continue;
                 self.send(c, ack[0..len]);
                 continue;
             }
