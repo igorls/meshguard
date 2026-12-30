@@ -39,6 +39,19 @@ Measured with Zig `0.18.0-dev.1708+99ab0934a` on an AMD Ryzen 9 9950X3D (16C/32T
 
 *\*\*Under identical ~52% host load (back-to-back same-session 8 s `-P 1` A/B), `safe-sodium-w8` jumped **+20.1% / +20.3%** (`3.190/2.934 → 3.832/3.529 Gbps`), ping fell **-23.1%** (`0.662 → 0.509 ms`), RX CPU fell **-15%** (`1.47/1.43 → 1.25/1.22 c`), and Peak RSS fell **-40.5%** (`84.4 → 50.2 MiB`). On `fast-std`, `w8` spawns 16 threads/node (32 threads across both peers) and contends more on a 52%-loaded host (`4.680/4.873` W2 vs `4.524/4.551` W4, RX CPU **-16%**, RSS **-79.1%**), while `fast-std-default` (`auto` 4w) immediately hit **5.199 / 4.609 Gbps** (**+11.1%** fwd over W2 `w8`) and `0.338 ms` ping; on an uncontested host `fast-std-w8` hit **5.692 / 5.599 Gbps** and `0.292 ms` ping.*
 
+### Data-Plane Concurrency Under Handshake, 120s Batch Rekey & MAC1-Valid Flood Churn
+
+Measured with `zig build wg-lock-bench -Doptimize=ReleaseFast` (16 active peers, 1,280 B payload, 40,000 TX + 40,000 RX ops/worker concurrently contending with a control thread driving either simultaneous 16-peer 120s `tickRekey` handshakes or a continuous MAC1-valid unknown-peer initiation flood):
+
+| Scenario | Direction | Before (exclusive lock across X25519) | After (unlocked crypto + brief commit) | Delta |
+| --- | --- | ---: | ---: | ---: |
+| **`steady`** (no churn) | TX | 460.1 kpps · p99 2.25 µs · p99.9 39.07 µs | 460.7 kpps · p99 2.18 µs · p99.9 29.45 µs | Baseline match |
+| **`steady`** (no churn) | RX | 239.3 kpps · p99 2.26 µs · p99.9 36.89 µs | 231.7 kpps · p99 2.25 µs · p99.9 35.67 µs | Baseline match |
+| **`batch_rekey_120s`** (16 peers) | TX | 170.4 kpps · p99 47.02 µs · p99.9 316.81 µs (max 2,704 µs) | **384.8 kpps · p99 21.08 µs · p99.9 95.99 µs (max 328 µs)** | **+125.8% kpps · -55.2% p99 · -69.7% p99.9 · -87.9% max** |
+| **`batch_rekey_120s`** (16 peers) | RX | 91.6 kpps · p99 195.78 µs · p99.9 2,468.42 µs (max 3,062 µs) | **202.0 kpps · p99 26.32 µs · p99.9 103.85 µs (max 405 µs)** | **+120.5% kpps · -86.6% p99 · -95.8% p99.9 · -86.8% max** |
+| **`mac1_unknown_flood`** | TX | 0.5 kpps · p95 14,996 µs · p99 39,055 µs (max 174,134 µs) | **470.6 kpps · p95 2.03 µs · p99 2.14 µs (max 123 µs)** | **~941× kpps · -99.99% p99 (steady-state parity)** |
+| **`mac1_unknown_flood`** | RX | 0.4 kpps · p95 17,005 µs · p99 40,024 µs (max 225,595 µs) | **204.5 kpps · p95 2.10 µs · p99 2.25 µs (max 2,173 µs)** | **~511× kpps · -99.99% p99 (steady-state parity)** |
+
 ## Relay Forwarding
 
 Authenticated relay forwarding (`meshguard up --gossip-only --open --relay`) measured with `bench/relay-load` on loopback: AMD Ryzen 9 9950X3D (32 threads, WSL2 Linux `6.18.58.1`), Zig `0.18.0-dev.1708`, 200-byte frames, each client sending to random contacts among 4. The generator and the relay share the host.
