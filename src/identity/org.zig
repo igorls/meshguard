@@ -355,8 +355,9 @@ pub fn certDigest(cert_wire: *const [NodeCertificate.WIRE_SIZE]u8) [32]u8 {
 }
 
 /// Test-only counter incremented every time `verifyCertificate` is invoked.
+/// Uses `usize` so 32-bit targets without 64-bit atomics (e.g. 32-bit ARM) compile.
 /// Compiled out completely in non-test builds.
-var test_verify_certificate_calls: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+var test_verify_certificate_calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 
 pub fn testVerifyCertificateCalls() u64 {
     if (!builtin.is_test) @compileError("testVerifyCertificateCalls is test-only");
