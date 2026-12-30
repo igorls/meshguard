@@ -1976,13 +1976,16 @@ fn maintainPinnedRelayAuthentication(ctx: *MeshguardContext) void {
     if (peer.state != .alive) return;
     const wg_key = contactKey(ctx, pin) orelse vouchedWgKey(pin, peer) orelse return;
     const ep = peer.gossip_endpoint orelse peer.public_endpoint orelse return;
-    ctx.wg_lock.lockUncancelable(zio());
-    defer ctx.wg_lock.unlock(zio());
-    if (ctx.wg_device) |*dev| {
-        const slot = dev.addPeerWithEndpoint(pin, wg_key, ep, peer.mesh_ip, peer.mesh_ip6) catch return;
-        const initiation = dev.initiateHandshake(slot) catch return;
+    const initiation: ?noise.HandshakeInitiation = blk: {
+        ctx.wg_lock.lockSharedUncancelable(zio());
+        defer ctx.wg_lock.unlockShared(zio());
+        const dev = if (ctx.wg_device) |*d| d else break :blk null;
+        const slot = dev.addPeerWithEndpoint(pin, wg_key, ep, peer.mesh_ip, peer.mesh_ip6) catch break :blk null;
+        break :blk dev.initiateHandshake(slot) catch null;
+    };
+    if (initiation) |init_msg| {
         ctx.last_relay_auth_ns = now;
-        if (ctx.socket) |socket| _ = socket.sendToEndpoint(std.mem.asBytes(&initiation), ep) catch return;
+        if (ctx.socket) |socket| _ = socket.sendToEndpoint(std.mem.asBytes(&init_msg), ep) catch return;
     }
 }
 
@@ -1999,50 +2002,53 @@ fn retryPendingTunnelHandshakesAt(ctx: *MeshguardContext, now_ns: i128) void {
     if (ctx.wg_device == null or ctx.socket == null) return;
     const max_attempts: u32 = 18;
 
-    // Fast path: read-only scan under shared lock; skip exclusive lock when idle.
-    const any_due = blk: {
-        ctx.wg_lock.lockSharedUncancelable(zio());
-        defer ctx.wg_lock.unlockShared(zio());
-        const dev = if (ctx.wg_device) |*d| d else break :blk false;
-        for (dev.peers) |maybe_peer| {
-            const peer = maybe_peer orelse continue;
-            if (peer.active_tunnel != null) continue;
-            if (peer.handshake_attempts == 0 or peer.handshake_attempts >= max_attempts) continue;
-            if (ctx.app_relay_key) |pin| {
-                if (std.mem.eql(u8, &pin, &peer.identity_key)) continue;
-            }
-            if (now_ns - peer.last_handshake_ns >= Device.HANDSHAKE_RATE_LIMIT_NS) break :blk true;
-        }
-        break :blk false;
+    const RetryCandidate = struct {
+        slot: usize,
+        identity_key: [32]u8,
+        endpoint: ?messages.Endpoint,
     };
-    if (!any_due) return;
-
     const RetryItem = struct {
         identity_key: [32]u8,
         endpoint: ?messages.Endpoint,
         msg: noise.HandshakeInitiation,
     };
+    var candidates: [Device.MAX_PEERS]RetryCandidate = undefined;
+    var n_candidates: usize = 0;
     var items: [Device.MAX_PEERS]RetryItem = undefined;
     var count: usize = 0;
 
     {
-        ctx.wg_lock.lockUncancelable(zio());
-        defer ctx.wg_lock.unlock(zio());
+        ctx.wg_lock.lockSharedUncancelable(zio());
+        defer ctx.wg_lock.unlockShared(zio());
         const dev = if (ctx.wg_device) |*d| d else return;
-        for (dev.peers, 0..) |maybe_peer, slot| {
-            const peer = maybe_peer orelse continue;
-            if (peer.active_tunnel != null) continue;
-            if (peer.handshake_attempts == 0 or peer.handshake_attempts >= max_attempts) continue;
-            if (ctx.app_relay_key) |pin| {
-                if (std.mem.eql(u8, &pin, &peer.identity_key)) continue;
+
+        // Collect due peers under dev.lock shared, then release dev.lock before
+        // running unlocked-crypto initiateHandshakeAt per candidate.
+        {
+            dev.lock.lockSharedUncancelable(zio());
+            defer dev.lock.unlockShared(zio());
+            for (dev.peers, 0..) |maybe_peer, slot| {
+                const peer = maybe_peer orelse continue;
+                if (peer.active_tunnel != null) continue;
+                if (peer.handshake_attempts == 0 or peer.handshake_attempts >= max_attempts) continue;
+                if (ctx.app_relay_key) |pin| {
+                    if (std.mem.eql(u8, &pin, &peer.identity_key)) continue;
+                }
+                if (now_ns - peer.last_handshake_ns < Device.HANDSHAKE_RATE_LIMIT_NS) continue;
+                candidates[n_candidates] = .{
+                    .slot = slot,
+                    .identity_key = peer.identity_key,
+                    .endpoint = peer.endpoint(),
+                };
+                n_candidates += 1;
             }
-            if (now_ns - peer.last_handshake_ns < Device.HANDSHAKE_RATE_LIMIT_NS) continue;
-            const identity_key = peer.identity_key;
-            const ep = peer.endpoint();
-            const msg = dev.initiateHandshakeAt(slot, now_ns) catch continue;
+        }
+
+        for (candidates[0..n_candidates]) |cand| {
+            const msg = dev.initiateHandshakeAt(cand.slot, now_ns) catch continue;
             items[count] = .{
-                .identity_key = identity_key,
-                .endpoint = ep,
+                .identity_key = cand.identity_key,
+                .endpoint = cand.endpoint,
                 .msg = msg,
             };
             count += 1;
@@ -2183,8 +2189,8 @@ fn reinitiateHandshakeCallback(raw_ctx: *anyopaque, peer: *const Membership.Peer
     const wg_key = peer.wg_pubkey orelse return;
     const ep: messages.Endpoint = if (peer.gossip_endpoint) |e| e else if (peer.public_endpoint) |pe| pe else return;
     const init_msg: ?noise.HandshakeInitiation = blk: {
-        ctx.wg_lock.lockUncancelable(zio());
-        defer ctx.wg_lock.unlock(zio());
+        ctx.wg_lock.lockSharedUncancelable(zio());
+        defer ctx.wg_lock.unlockShared(zio());
         const dev = if (ctx.wg_device) |*d| d else break :blk null;
         if (std.mem.order(u8, &dev.static_public, &wg_key) != .lt) break :blk null; // only the initiator
         break :blk dev.reinitiate(wg_key) catch null;
@@ -2262,6 +2268,26 @@ fn onRelayWgPacketCallback(raw_ctx: *anyopaque, data: []const u8, sender_pubkey:
     handleRelayWgPacket(ctx, data, sender_pubkey, relay_endpoint);
 }
 
+const TestFfiStep = enum {
+    wg_init_crypto,
+    wg_init_membership_scan,
+    wg_init_send_to,
+    wg_resp_crypto,
+    relay_init_crypto,
+    relay_init_membership_lookup,
+    relay_init_send_relay,
+    relay_resp_crypto,
+};
+
+var test_on_ffi_step: if (builtin.is_test) ?*const fn (*MeshguardContext, TestFfiStep) void else void =
+    if (builtin.is_test) null else {};
+
+inline fn notifyTestFfiStep(ctx: *MeshguardContext, step: TestFfiStep) void {
+    if (comptime builtin.is_test) {
+        if (test_on_ffi_step) |cb| cb(ctx, step);
+    }
+}
+
 /// Process incoming WireGuard packets (Type 1/2/4) for tunnel support.
 fn handleWgPacket(ctx: *MeshguardContext, data: []const u8, sender_addr: [4]u8, sender_port: u16) void {
     if (data.len < 4) return;
@@ -2270,96 +2296,123 @@ fn handleWgPacket(ctx: *MeshguardContext, data: []const u8, sender_addr: [4]u8, 
     const pkt_type = Device.PacketType.classify(data);
     switch (pkt_type) {
         .wg_handshake_init => {
-            // Incoming handshake initiation — we are the responder
-            // Need exclusive lock: modifies peer state, index tables
-            ctx.wg_lock.lockUncancelable(zio());
-            defer ctx.wg_lock.unlock(zio());
-
-            var dev = &ctx.wg_device.?;
             if (data.len < @sizeOf(noise.HandshakeInitiation)) return;
             const msg: *const noise.HandshakeInitiation = @ptrCast(@alignCast(data.ptr));
+            const sender_ep = messages.Endpoint.initV4(sender_addr, sender_port);
 
-            // Finding #7 (v2): Attempt handleInitiation first.
-            // Only auto-register if it fails with UnknownPeer.
-            // This avoids the double X25519 multiplication on every packet.
-            const result = dev.handleInitiation(msg, sender_addr) catch |err| blk: {
-                if (err != error.UnknownPeer) return;
+            // Fast path: hold ctx.wg_lock SHARED (never exclusive!) so concurrent
+            // meshguard_tunnel_send and transport decrypt never stall on X25519.
+            // WgDevice synchronizes its own state internally via WgDevice.lock
+            // with unlocked handshake crypto.
+            var need_autoreg = false;
+            var static_prefix: noise.StaticPrefix = undefined;
+            var static_private: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &static_private);
 
-                // Auto-register responder peer from membership table
-                if (noise.verifyMac1(dev.static_public, msg)) {
-                    if (noise.decryptInitiatorStatic(
-                        dev.static_private,
-                        dev.static_public,
-                        msg,
-                    )) |preamble| {
-                        // Look up in membership by X25519 key, registering only
-                        // a peer whose key a contact entry or the peer itself
-                        // vouched for; a key only gossip claimed is nobody's.
+            const first_result: ?Device.InitiationResult = blk: {
+                ctx.wg_lock.lockSharedUncancelable(zio());
+                defer ctx.wg_lock.unlockShared(zio());
+                const dev = if (ctx.wg_device) |*d| d else return;
+                notifyTestFfiStep(ctx, .wg_init_crypto);
+                break :blk dev.handleInitiationFromEndpoint(msg, sender_ep) catch |err| {
+                    if (err != error.UnknownPeer) return;
+                    static_prefix = dev.static_prefix;
+                    static_private = dev.static_private;
+                    need_autoreg = true;
+                    break :blk null;
+                };
+            };
+
+            const result: Device.InitiationResult = if (first_result) |r| r else blk: {
+                if (!need_autoreg) return;
+
+                // Auto-register responder peer from membership table OUTSIDE ctx.wg_lock
+                // (preserving membership.lock -> wg_lock order and avoiding exclusive locks).
+                const AutoRegPeer = struct {
+                    pubkey: [32]u8,
+                    wg_pk: [32]u8,
+                    ep: messages.Endpoint,
+                    mesh_ip: [4]u8,
+                };
+                var matched: ?AutoRegPeer = null;
+
+                if (static_prefix.verifyMac1(msg)) {
+                    if (static_prefix.decryptInitiatorStatic(static_private, msg)) |preamble_val| {
+                        var preamble = preamble_val;
+                        defer std.crypto.secureZero(u8, std.mem.asBytes(&preamble));
+
+                        notifyTestFfiStep(ctx, .wg_init_membership_scan);
+                        ctx.membership.lock.lockSharedUncancelable(zio());
+                        defer ctx.membership.lock.unlockShared(zio());
                         var iter = ctx.membership.peers.iterator();
                         while (iter.next()) |entry| {
                             const m_peer = entry.value_ptr;
                             const wg_pk = autoRegisterWgKey(ctx, m_peer.*) orelse continue;
                             if (!std.mem.eql(u8, &wg_pk, &preamble.initiator_static)) continue;
                             if (m_peer.gossip_endpoint) |ep| {
-                                _ = dev.addPeerWithMeshIp(
-                                    m_peer.pubkey,
-                                    wg_pk,
-                                    ep.addr,
-                                    ep.port,
-                                    m_peer.mesh_ip,
-                                ) catch {};
+                                matched = .{
+                                    .pubkey = m_peer.pubkey,
+                                    .wg_pk = wg_pk,
+                                    .ep = ep,
+                                    .mesh_ip = m_peer.mesh_ip,
+                                };
                             }
                             break;
                         }
                     } else |_| {}
                 }
 
-                // Retry after auto-registration. Use the "admitted" path so the
-                // rate limiter is not charged a second time for this one
-                // legitimate handshake (the first attempt already consumed a
+                // Retry after auto-registration under ctx.wg_lock SHARED.
+                // Use the "admitted" path so the rate limiter is not charged a second time
+                // for this one legitimate handshake (the first attempt already consumed a
                 // token before failing with UnknownPeer).
-                break :blk dev.handleInitiationAdmitted(msg) catch return;
+                ctx.wg_lock.lockSharedUncancelable(zio());
+                defer ctx.wg_lock.unlockShared(zio());
+                const dev = if (ctx.wg_device) |*d| d else return;
+                if (matched) |m| {
+                    _ = dev.addPeerWithMeshIp(
+                        m.pubkey,
+                        m.wg_pk,
+                        m.ep.addr,
+                        m.ep.port,
+                        m.mesh_ip,
+                    ) catch {};
+                }
+                break :blk dev.handleInitiationAdmittedFromEndpoint(msg, sender_ep) catch return;
             };
 
-            // Send handshake response back to the initiator
+            // Send handshake response back to the initiator OUTSIDE ctx.wg_lock.
             const resp_bytes: [*]const u8 = @ptrCast(&result.response);
             const socket = ctx.socket orelse return;
+            notifyTestFfiStep(ctx, .wg_init_send_to);
             _ = socket.sendTo(resp_bytes[0..@sizeOf(noise.HandshakeResponse)], sender_addr, sender_port) catch return;
-
-            // Update the peer's endpoint to the sender's address
-            if (dev.peers[result.slot]) |*peer| {
-                peer.endpoint_addr = sender_addr;
-                peer.endpoint_port = sender_port;
-            }
             recordPacketRecv(ctx);
 
             std.debug.print("  🔑 WG handshake init handled (slot {d}), response sent\n", .{result.slot});
         },
         .wg_handshake_resp => {
-            // Incoming handshake response — we were the initiator
-            // Need exclusive lock: modifies tunnel keys
-            ctx.wg_lock.lockUncancelable(zio());
-            defer ctx.wg_lock.unlock(zio());
-
-            var dev = &ctx.wg_device.?;
             if (data.len < @sizeOf(noise.HandshakeResponse)) return;
             const msg: *const noise.HandshakeResponse = @ptrCast(@alignCast(data.ptr));
+            const sender_ep = messages.Endpoint.initV4(sender_addr, sender_port);
 
-            const slot = dev.handleResponse(msg) catch return;
+            // Hold ctx.wg_lock SHARED (WgDevice.handleResponseFromEndpoint runs crypto
+            // unlocked and binds endpoint atomically under WgDevice.lock exclusive).
+            const auth = blk: {
+                ctx.wg_lock.lockSharedUncancelable(zio());
+                defer ctx.wg_lock.unlockShared(zio());
+                const dev = if (ctx.wg_device) |*d| d else return;
+                notifyTestFfiStep(ctx, .wg_resp_crypto);
+                break :blk dev.handleResponseFromEndpoint(msg, sender_ep) catch return;
+            };
 
-            // Update the peer's endpoint
-            if (dev.peers[slot]) |*peer| {
-                peer.endpoint_addr = sender_addr;
-                peer.endpoint_port = sender_port;
-                if (ctx.app_relay_key) |pin| {
-                    if (std.mem.eql(u8, &pin, &peer.identity_key)) {
-                        ctx.relay_proven = true;
-                    }
+            if (ctx.app_relay_key) |pin| {
+                if (std.mem.eql(u8, &pin, &auth.identity_key)) {
+                    ctx.relay_proven = true;
                 }
             }
             recordPacketRecv(ctx);
 
-            std.debug.print("  🔑 WG handshake complete (slot {d}), tunnel ready\n", .{slot});
+            std.debug.print("  🔑 WG handshake complete (slot {d}), tunnel ready\n", .{auth.slot});
         },
         .wg_transport => {
             // Incoming transport data — decrypt and enqueue to tunnel inbox
@@ -2395,18 +2448,41 @@ fn handleRelayWgPacket(ctx: *MeshguardContext, data: []const u8, sender_pubkey: 
     const pkt_type = Device.PacketType.classify(data);
     switch (pkt_type) {
         .wg_handshake_init => {
-            ctx.wg_lock.lockUncancelable(zio());
-            defer ctx.wg_lock.unlock(zio());
-
-            var dev = &ctx.wg_device.?;
             if (data.len < @sizeOf(noise.HandshakeInitiation)) return;
             const msg: *const noise.HandshakeInitiation = @ptrCast(@alignCast(data.ptr));
 
-            const result = dev.handleInitiation(msg, relay_endpoint.addr) catch |err| blk: {
-                if (err != error.UnknownPeer) return;
+            // Fast path: hold ctx.wg_lock SHARED so transport TX/RX never stall.
+            var need_autoreg = false;
+            const first_result: ?Device.InitiationResult = blk: {
+                ctx.wg_lock.lockSharedUncancelable(zio());
+                defer ctx.wg_lock.unlockShared(zio());
+                const dev = if (ctx.wg_device) |*d| d else return;
+                notifyTestFfiStep(ctx, .relay_init_crypto);
+                break :blk dev.handleInitiation(msg, relay_endpoint.addr) catch |err| {
+                    if (err != error.UnknownPeer) return;
+                    need_autoreg = true;
+                    break :blk null;
+                };
+            };
 
-                if (ctx.membership.peers.get(sender_pubkey)) |m_peer| {
-                    if (autoRegisterWgKey(ctx, m_peer)) |wg_pk| {
+            const result: Device.InitiationResult = if (first_result) |r| r else blk: {
+                if (!need_autoreg) return;
+
+                // Look up peer in membership table OUTSIDE ctx.wg_lock.
+                notifyTestFfiStep(ctx, .relay_init_membership_lookup);
+                const maybe_peer: ?Membership.Peer = mblk: {
+                    ctx.membership.lock.lockSharedUncancelable(zio());
+                    defer ctx.membership.lock.unlockShared(zio());
+                    break :mblk ctx.membership.peers.get(sender_pubkey);
+                };
+
+                const matched_wg_pk: ?[32]u8 = if (maybe_peer) |m_peer| autoRegisterWgKey(ctx, m_peer) else null;
+
+                ctx.wg_lock.lockSharedUncancelable(zio());
+                defer ctx.wg_lock.unlockShared(zio());
+                const dev = if (ctx.wg_device) |*d| d else return;
+                if (maybe_peer) |m_peer| {
+                    if (matched_wg_pk) |wg_pk| {
                         const ep = m_peer.gossip_endpoint orelse m_peer.public_endpoint orelse relay_endpoint;
                         _ = dev.addPeerWithEndpoint(
                             m_peer.pubkey,
@@ -2421,20 +2497,24 @@ fn handleRelayWgPacket(ctx: *MeshguardContext, data: []const u8, sender_pubkey: 
                 break :blk dev.handleInitiationAdmitted(msg) catch return;
             };
 
+            // Send handshake response via relay OUTSIDE ctx.wg_lock.
             const resp_bytes: [*]const u8 = @ptrCast(&result.response);
+            notifyTestFfiStep(ctx, .relay_init_send_relay);
             _ = sendRelayFrame(ctx, sender_pubkey, resp_bytes[0..@sizeOf(noise.HandshakeResponse)], relay_endpoint);
             recordPacketRecv(ctx);
 
             std.debug.print("  🔑 WG handshake init handled via relay (slot {d})\n", .{result.slot});
         },
         .wg_handshake_resp => {
-            ctx.wg_lock.lockUncancelable(zio());
-            defer ctx.wg_lock.unlock(zio());
-
-            var dev = &ctx.wg_device.?;
             if (data.len < @sizeOf(noise.HandshakeResponse)) return;
             const msg: *const noise.HandshakeResponse = @ptrCast(@alignCast(data.ptr));
-            const slot = dev.handleResponse(msg) catch return;
+            const slot = blk: {
+                ctx.wg_lock.lockSharedUncancelable(zio());
+                defer ctx.wg_lock.unlockShared(zio());
+                const dev = if (ctx.wg_device) |*d| d else return;
+                notifyTestFfiStep(ctx, .relay_resp_crypto);
+                break :blk dev.handleResponse(msg) catch return;
+            };
             recordPacketRecv(ctx);
 
             std.debug.print("  🔑 WG handshake complete via relay (slot {d}), tunnel ready\n", .{slot});
@@ -2525,11 +2605,12 @@ export fn meshguard_tunnel_open(
     const pk = Ed25519.PublicKey.fromBytes(target_key) catch return -3;
     const mesh_ip = ip_mod.deriveFromPubkey(pk);
 
-    // Exclusive lock: adding peer + initiating handshake modifies device state.
-    // Released BEFORE sendWgCiphertextToPeer so membership.lock is never acquired under wg_lock.
+    // Shared ctx.wg_lock: WgDevice internally synchronizes addPeerWithMeshIp and
+    // initiateHandshake (running X25519 crypto unlocked). Released BEFORE
+    // sendWgCiphertextToPeer so membership.lock is never acquired under wg_lock.
     const init_msg: noise.HandshakeInitiation = blk: {
-        c.wg_lock.lockUncancelable(zio());
-        defer c.wg_lock.unlock(zio());
+        c.wg_lock.lockSharedUncancelable(zio());
+        defer c.wg_lock.unlockShared(zio());
 
         var dev = &c.wg_device.?;
         const slot = dev.addPeerWithMeshIp(target_key, peer_x25519, ep.addr, ep.port, mesh_ip) catch return -6;
@@ -2576,25 +2657,9 @@ export fn meshguard_tunnel_send(
     var target_key: [32]u8 = undefined;
     @memcpy(&target_key, pk_ptr[0..32]);
 
-    // Shared lock for encrypt (keys are read-only, nonce is atomic)
-    // NOTE: Do NOT defer unlock — we manually unlock before I/O and rekey lock upgrade
-    c.wg_lock.lockSharedUncancelable(zio());
-
-    var dev = &c.wg_device.?;
-
-    // Find peer by identity key
-    const slot = dev.findByIdentity(target_key) orelse {
-        c.wg_lock.unlockShared(zio());
-        return -4;
-    };
-    const peer = if (dev.peers[slot]) |*p| p else {
-        c.wg_lock.unlockShared(zio());
-        return -4;
-    };
-
-    // Finding #4 (v2): Framing header with leading zeros.
-    // [2B reserved=0] [2B LE payload_length] [payload]
-    // Leading 0x00 ensures tunnel.zig sees version==0, bypassing IPv4/IPv6.
+    // Shared lock for encrypt (keys are read-only, nonce is atomic).
+    // Acquire dev.lock shared once across findByIdentity, encryptForPeerLocked,
+    // needsRekey, and endpoint read so concurrent handshakes cannot race on dev.peers[slot].
     const data_len: usize = @intCast(len);
     var framed_buf: [1400]u8 = undefined;
     framed_buf[0] = 0;
@@ -2603,45 +2668,57 @@ export fn meshguard_tunnel_send(
     @memcpy(framed_buf[4..][0..data_len], payload_slice);
     const framed_len = data_len + 4;
 
-    // Encrypt the framed data
     var out_buf: [1500]u8 = undefined;
-    const encrypted_len = dev.encryptForPeer(slot, framed_buf[0..framed_len], &out_buf) catch {
-        c.wg_lock.unlockShared(zio());
-        return -5;
-    };
+    var encrypted_len: usize = 0;
+    var requires_rekey = false;
+    var direct_ep: ?messages.Endpoint = null;
 
-    // SECURITY (P1-5): Read-only atomic rekey check under shared lock; never mutate
-    // `needs_rekey` under shared lock and never reuse `slot` after releasing it.
-    const now_ns: i128 = @intCast(std.Io.Timestamp.now(zio(), .awake).toNanoseconds());
-    const requires_rekey = if (peer.active_tunnel) |*tun| tun.needsRekey(now_ns) else false;
+    {
+        c.wg_lock.lockSharedUncancelable(zio());
+        defer c.wg_lock.unlockShared(zio());
 
-    // Read endpoint while we have the lock
-    const direct_ep = peer.endpoint();
+        var dev = &c.wg_device.?;
+        dev.lock.lockSharedUncancelable(zio());
+        defer dev.lock.unlockShared(zio());
 
-    // Release shared lock before I/O
-    c.wg_lock.unlockShared(zio());
+        const slot = dev.findByIdentity(target_key) orelse return -4;
+        const peer = if (dev.peers[slot]) |*p| p else return -4;
+
+        const now_ns: i128 = @intCast(std.Io.Timestamp.now(zio(), .awake).toNanoseconds());
+        encrypted_len = dev.encryptForPeerLocked(slot, framed_buf[0..framed_len], &out_buf, now_ns) catch return -5;
+        requires_rekey = if (peer.active_tunnel) |*tun| tun.needsRekey(now_ns) else false;
+        direct_ep = peer.endpoint();
+    }
 
     // Send via UDP to peer's endpoint
     if (c.socket == null) return -6;
     if (!sendWgCiphertextToPeer(c, target_key, out_buf[0..encrypted_len], direct_ep, null)) return -7;
 
-    // Rekeying requires exclusive lock (modifies index_map). Re-lookup peer by
-    // identity key under the exclusive lock, clear `needs_rekey` atomically,
-    // and release `wg_lock` BEFORE network I/O (preserving lock order).
+    // Rekey under shared ctx.wg_lock: WgDevice.initiateRekeyHandshakeAt runs X25519
+    // crypto unlocked and atomically clears `needs_rekey` under a brief exclusive dev.lock.
     if (requires_rekey) {
         const rekey_send: ?struct { msg: noise.HandshakeInitiation, ep: ?messages.Endpoint } = blk: {
-            c.wg_lock.lockUncancelable(zio());
-            defer c.wg_lock.unlock(zio());
+            c.wg_lock.lockSharedUncancelable(zio());
+            defer c.wg_lock.unlockShared(zio());
             const rekey_dev = if (c.wg_device) |*wd| wd else break :blk null;
-            const rekey_slot = rekey_dev.findByIdentity(target_key) orelse break :blk null;
-            const rekey_peer = if (rekey_dev.peers[rekey_slot]) |*p| p else break :blk null;
-            const rekey_tun = if (rekey_peer.active_tunnel) |*t| t else break :blk null;
             const rekey_now: i128 = @intCast(std.Io.Timestamp.now(zio(), .awake).toNanoseconds());
-            if (!rekey_tun.needsRekey(rekey_now)) break :blk null;
-            rekey_tun.clearNeedsRekey();
-            const rekey_ep = rekey_peer.endpoint();
-            const rekey_msg = rekey_dev.initiateHandshake(rekey_slot) catch break :blk null;
-            break :blk .{ .msg = rekey_msg, .ep = rekey_ep };
+
+            const cand = cblk: {
+                rekey_dev.lock.lockUncancelable(zio());
+                defer rekey_dev.lock.unlock(zio());
+                const rekey_slot = rekey_dev.findByIdentity(target_key) orelse break :cblk null;
+                const rekey_peer = if (rekey_dev.peers[rekey_slot]) |*p| p else break :cblk null;
+                const rekey_tun = if (rekey_peer.active_tunnel) |*t| t else break :cblk null;
+                if (!rekey_tun.needsRekey(rekey_now)) break :cblk null;
+                rekey_tun.clearNeedsRekey();
+                break :cblk .{
+                    .slot = rekey_slot,
+                    .ep = rekey_peer.endpoint(),
+                };
+            } orelse break :blk null;
+
+            const rekey_msg = rekey_dev.initiateHandshakeAt(cand.slot, rekey_now) catch break :blk null;
+            break :blk .{ .msg = rekey_msg, .ep = cand.ep };
         };
         if (rekey_send) |rs| {
             const rekey_bytes: [*]const u8 = @ptrCast(&rs.msg);
@@ -3675,3 +3752,132 @@ test "W4-R2: event-driven 0x51 handshake_again triggers immediate re-proof with 
     try std.testing.expectEqual(@as(i128, 0), ctx.last_relay_auth_ns);
     try std.testing.expect(!ctx.relay_proven);
 }
+
+test "FFI lock discipline: handleWgPacket and handleRelayWgPacket never hold exclusive ctx.wg_lock across crypto, membership scans, or sends" {
+    const State = struct {
+        var exclusive_violation: bool = false;
+        var counts: [8]usize = @splat(0);
+
+        fn onStep(ctx: *MeshguardContext, step: TestFfiStep) void {
+            if (ctx.wg_lock.tryLockShared(zio())) {
+                ctx.wg_lock.unlockShared(zio());
+            } else {
+                exclusive_violation = true;
+            }
+            counts[@intFromEnum(step)] += 1;
+        }
+    };
+
+    State.exclusive_violation = false;
+    State.counts = @splat(0);
+    test_on_ffi_step = State.onStep;
+    defer test_on_ffi_step = null;
+
+    var seed_a = @as([32]u8, @splat(0x91));
+    var seed_b = @as([32]u8, @splat(0x92));
+    var seed_c = @as([32]u8, @splat(0x93));
+    const alice = meshguard_init(&seed_a, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(alice);
+    const bob = meshguard_init(&seed_b, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(bob);
+    const carol = meshguard_init(&seed_c, 0) orelse return error.InitFailed;
+    defer meshguard_destroy(carol);
+
+    const loopback = [_]u8{ 127, 0, 0, 1 };
+    const alice_port = meshguard_get_bound_port(alice);
+    const bob_port = meshguard_get_bound_port(bob);
+    const carol_port = meshguard_get_bound_port(carol);
+
+    // 1. Direct path (handleWgPacket): Alice initiates to Bob; Bob does NOT have Alice
+    // in wg_device yet, so Bob runs UnknownPeer -> membership scan -> auto-register -> socket.sendTo.
+    try std.testing.expectEqual(@as(i32, 0), meshguard_add_contact(bob, &alice.ed25519_public, &alice.x25519_public));
+    try bob.membership.upsert(.{
+        .pubkey = alice.ed25519_public,
+        .name = "",
+        .state = .alive,
+        .gossip_endpoint = messages.Endpoint.initV4(loopback, alice_port),
+        .wg_pubkey = alice.x25519_public,
+        .mesh_ip = .{ 10, 99, 9, 1 },
+        .wg_port = alice_port,
+        .lamport = 1,
+        .last_seen_ns = 0,
+        .suspected_at_ns = null,
+        .last_rtt_ns = null,
+        .handshake_complete = false,
+    });
+
+    const slot_ab = try alice.wg_device.?.addPeerWithMeshIp(bob.ed25519_public, bob.x25519_public, loopback, bob_port, .{ 10, 99, 9, 2 });
+    const direct_init = try alice.wg_device.?.initiateHandshake(slot_ab);
+    handleWgPacket(bob, std.mem.asBytes(&direct_init), loopback, alice_port);
+
+    // Receive Bob's response on Alice's UDP socket and feed it into Alice's handleWgPacket(.wg_handshake_resp).
+    var recv_buf: [256]u8 = undefined;
+    var direct_resp_len: usize = 0;
+    for (0..50) |_| {
+        if (alice.socket.?.recvFrom(&recv_buf) catch null) |r| {
+            if (r.data.len == @sizeOf(noise.HandshakeResponse) and r.data[0] == 2) {
+                direct_resp_len = r.data.len;
+                break;
+            }
+        }
+        std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
+    }
+    try std.testing.expectEqual(@sizeOf(noise.HandshakeResponse), direct_resp_len);
+    handleWgPacket(alice, recv_buf[0..direct_resp_len], loopback, bob_port);
+    try std.testing.expect(alice.wg_device.?.hasActiveTunnel(bob.x25519_public));
+
+    // 2. Relay path (handleRelayWgPacket): Carol initiates to Bob via relay endpoint;
+    // Bob auto-registers Carol from membership and sends via sendRelayFrame outside ctx.wg_lock.
+    try std.testing.expectEqual(@as(i32, 0), meshguard_add_contact(bob, &carol.ed25519_public, &carol.x25519_public));
+    const relay_ep = messages.Endpoint.initV4(loopback, carol_port);
+    try bob.membership.upsert(.{
+        .pubkey = carol.ed25519_public,
+        .name = "",
+        .state = .alive,
+        .gossip_endpoint = relay_ep,
+        .wg_pubkey = carol.x25519_public,
+        .mesh_ip = .{ 10, 99, 9, 3 },
+        .wg_port = carol_port,
+        .lamport = 1,
+        .last_seen_ns = 0,
+        .suspected_at_ns = null,
+        .last_rtt_ns = null,
+        .handshake_complete = false,
+    });
+
+    const slot_cb = try carol.wg_device.?.addPeerWithMeshIp(bob.ed25519_public, bob.x25519_public, loopback, bob_port, .{ 10, 99, 9, 2 });
+    const relay_init = try carol.wg_device.?.initiateHandshake(slot_cb);
+    handleRelayWgPacket(bob, std.mem.asBytes(&relay_init), carol.ed25519_public, relay_ep);
+
+    // Receive the relay frame on Carol's socket, unwrap the WG response, and feed handleRelayWgPacket(.wg_handshake_resp).
+    var relay_buf: [512]u8 = undefined;
+    var relay_resp: [@sizeOf(noise.HandshakeResponse)]u8 = undefined;
+    var got_relay_resp = false;
+    for (0..50) |_| {
+        if (carol.socket.?.recvFrom(&relay_buf) catch null) |r| {
+            if (lib.nat.Relay.decodeRelayData(r.data)) |frame| {
+                if (frame.payload.len == @sizeOf(noise.HandshakeResponse) and frame.payload[0] == 2) {
+                    @memcpy(&relay_resp, frame.payload);
+                    got_relay_resp = true;
+                    break;
+                }
+            } else |_| {}
+        }
+        std.Io.sleep(zio(), std.Io.Duration.fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
+    }
+    try std.testing.expect(got_relay_resp);
+    handleRelayWgPacket(carol, &relay_resp, bob.ed25519_public, relay_ep);
+    try std.testing.expect(carol.wg_device.?.hasActiveTunnel(bob.x25519_public));
+
+    // Verify zero exclusive ctx.wg_lock violations and full step coverage.
+    try std.testing.expect(!State.exclusive_violation);
+    try std.testing.expect(State.counts[@intFromEnum(TestFfiStep.wg_init_crypto)] >= 1);
+    try std.testing.expect(State.counts[@intFromEnum(TestFfiStep.wg_init_membership_scan)] >= 1);
+    try std.testing.expect(State.counts[@intFromEnum(TestFfiStep.wg_init_send_to)] >= 1);
+    try std.testing.expect(State.counts[@intFromEnum(TestFfiStep.wg_resp_crypto)] >= 1);
+    try std.testing.expect(State.counts[@intFromEnum(TestFfiStep.relay_init_crypto)] >= 1);
+    try std.testing.expect(State.counts[@intFromEnum(TestFfiStep.relay_init_membership_lookup)] >= 1);
+    try std.testing.expect(State.counts[@intFromEnum(TestFfiStep.relay_init_send_relay)] >= 1);
+    try std.testing.expect(State.counts[@intFromEnum(TestFfiStep.relay_resp_crypto)] >= 1);
+}
+

@@ -226,6 +226,23 @@ pub fn build(b: *std.Build) void {
             b.step("relay-loadgen", "Build the relay load generator (bench/relay-load)").dependOn(&install_loadgen.step);
         }
 
+        // ─── WireGuard lock contention benchmark ───
+        {
+            const wg_bench_mod = b.createModule(.{
+                .root_source_file = b.path("bench/wg-lock-bench.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            });
+            wg_bench_mod.addImport("meshguard", lib_mod);
+            if (use_libsodium) wg_bench_mod.linkSystemLibrary("sodium", .{});
+            if (is_windows) wg_bench_mod.linkSystemLibrary("ws2_32", .{});
+            const wg_bench = b.addExecutable(.{ .name = "wg-lock-bench", .root_module = wg_bench_mod });
+            const run_wg_bench = b.addRunArtifact(wg_bench);
+            run_wg_bench.stdio = .inherit;
+            b.step("wg-lock-bench", "Run the concurrent WireGuard lock contention benchmark").dependOn(&run_wg_bench.step);
+        }
+
         // ─── Certificate fixtures for cross-implementation tests ───
         {
             const fixtures_mod = b.createModule(.{

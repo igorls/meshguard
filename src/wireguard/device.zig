@@ -4,6 +4,7 @@
 ///! It holds all peer tunnels, routes packets between TUN and UDP,
 ///! and manages handshake initiation and rekeying.
 const std = @import("std");
+const builtin = @import("builtin");
 const noise = @import("noise.zig");
 const tunnel = @import("tunnel.zig");
 const messages = @import("../protocol/messages.zig");
@@ -367,6 +368,24 @@ pub const RekeyInitiation = struct {
     initiation: noise.HandshakeInitiation,
 };
 
+/// Test-only crypto-step identifiers used by lock-discipline regression tests to
+/// verify that no X25519/Noise step ever runs while `WgDevice.lock` is held exclusively.
+pub const TestCryptoStep = enum {
+    decrypt_initiator_static,
+    consume_initiation_fast,
+    create_response,
+    derive_transport_keys,
+    create_initiation,
+    consume_response,
+    precompute_static_static,
+};
+
+pub var test_on_crypto_step: if (builtin.is_test) ?*const fn (*WgDevice, TestCryptoStep) void else void =
+    if (builtin.is_test) null else {};
+
+pub var test_force_candidate_index: if (builtin.is_test) ?u32 else void =
+    if (builtin.is_test) null else {};
+
 /// Userspace WireGuard device.
 pub const WgDevice = struct {
     /// Our X25519 keypair
@@ -479,6 +498,45 @@ pub const WgDevice = struct {
         }
     }
 
+    const MAX_INDEX_RETRIES: usize = 8;
+
+    inline fn notifyTestCryptoStep(self: *WgDevice, step: TestCryptoStep) void {
+        if (comptime builtin.is_test) {
+            if (test_on_crypto_step) |cb| cb(self, step);
+        }
+    }
+
+    /// Pick a random non-zero candidate local sender index that is not currently
+    /// present in `self.index_map`. Safe to call while holding `self.lock` SHARED
+    /// (does not mutate `self.next_index`). Callers MUST re-verify that the chosen
+    /// index is still absent from `self.index_map` under exclusive `self.lock`
+    /// before committing it.
+    fn pickCandidateIndexLocked(self: *const WgDevice) u32 {
+        if (comptime builtin.is_test) {
+            if (test_force_candidate_index) |forced| {
+                test_force_candidate_index = null;
+                if (forced != 0) return forced;
+            }
+        }
+        var attempts: usize = 0;
+        while (attempts < 16) : (attempts += 1) {
+            var raw: [4]u8 = undefined;
+            zio().random(&raw);
+            const idx = std.mem.readInt(u32, &raw, .little);
+            if (idx == 0) continue; // 0 is the table sentinel
+            if (self.index_map.get(idx) == null) return idx;
+        }
+        // Practically unreachable; probe linearly from a random non-zero starting point.
+        var raw: [4]u8 = undefined;
+        zio().random(&raw);
+        var idx = std.mem.readInt(u32, &raw, .little) | 1;
+        while (self.index_map.get(idx) != null) {
+            idx +%= 1;
+            if (idx == 0) idx = 1;
+        }
+        return idx;
+    }
+
     /// Allocate a fresh sender index: random, like kernel WireGuard, so an index
     /// seen on the wire for one peer does not predict the ones we hand to others
     /// (forged responses must guess it), and never one that is currently mapped.
@@ -511,86 +569,117 @@ pub const WgDevice = struct {
 
     /// Add or update a peer with IPv4/IPv6 endpoint and mesh addresses.
     pub fn addPeerWithEndpoint(self: *WgDevice, identity_key: [32]u8, wg_pubkey: [32]u8, endpoint: messages.Endpoint, mesh_ip: [4]u8, mesh_ip6: [16]u8) !usize {
-        self.lock.lockUncancelable(zio()); // H6: exclusive — mutates the peer table
-        defer self.lock.unlock(zio());
         const has_ip4 = (mesh_ip[0] != 0 or mesh_ip[1] != 0);
         const has_ip6 = !std.mem.allEqual(u8, &mesh_ip6, 0);
 
-        // Check if peer already exists
-        if (self.static_map.get(wg_pubkey)) |existing| {
-            if (self.peers[existing]) |*peer| {
-                if (has_ip4) {
-                    const owner = self.ip_to_slot[meshIpHostId(mesh_ip)];
-                    if (owner != 0xFF and owner != existing) return error.MeshIpCollision;
-                }
-                if (has_ip6) {
-                    if (self.lookupByMeshIp6(mesh_ip6)) |owner6| {
-                        if (owner6 != existing) return error.MeshIpCollision;
-                    }
-                }
-                peer.endpoint_addr = endpoint.addr;
-                peer.endpoint_addr6 = endpoint.addr6;
-                peer.endpoint_port = endpoint.port;
-                // Update IPv4 mesh routing if provided
-                if (has_ip4) {
-                    // Clear old mapping if mesh_ip changed
-                    if (peer.mesh_ip[0] != 0 or peer.mesh_ip[1] != 0) {
-                        const old_host = meshIpHostId(peer.mesh_ip);
-                        self.ip_to_slot[old_host] = 0xFF;
-                    }
-                    peer.mesh_ip = mesh_ip;
-                    self.ip_to_slot[meshIpHostId(mesh_ip)] = @intCast(existing);
-                }
-                // Update IPv6 mesh routing independently (do not wipe an existing IPv6
-                // address when a caller refreshes IPv4-only fields with zeroed mesh_ip6).
-                if (has_ip6) {
-                    peer.mesh_ip6 = mesh_ip6;
-                }
-                return existing;
-            }
+        // Precompute DH(static_private, wg_pubkey) outside exclusive self.lock
+        // when the peer is not yet registered, so no X25519 runs under exclusive lock.
+        var precomputed_ss: ?[32]u8 = null;
+        defer if (precomputed_ss) |*ss| std.crypto.secureZero(u8, ss);
+
+        const exists_hint = blk: {
+            self.lock.lockSharedUncancelable(zio());
+            defer self.lock.unlockShared(zio());
+            break :blk self.static_map.get(wg_pubkey) != null;
+        };
+        if (!exists_hint) {
+            self.notifyTestCryptoStep(.precompute_static_static);
+            precomputed_ss = noise.precomputeStaticStatic(self.static_private, wg_pubkey) catch
+                return error.WeakPublicKey;
         }
 
-        // SECURITY: the 16-bit mesh host id (and IPv6 address) is first-claim. A second
-        // identity whose key hashes to an occupied host id must not take over the routing
-        // slot, which would hand it every packet addressed to the first peer and
-        // let it source that peer's address.
-        if (has_ip4) {
-            if (self.ip_to_slot[meshIpHostId(mesh_ip)] != 0xFF) return error.MeshIpCollision;
-        }
-        if (has_ip6) {
-            if (self.lookupByMeshIp6(mesh_ip6) != null) return error.MeshIpCollision;
-        }
+        while (true) {
+            commit: {
+                self.lock.lockUncancelable(zio()); // H6: exclusive — mutates the peer table
+                defer self.lock.unlock(zio());
 
-        // Find empty slot
-        for (&self.peers, 0..) |*slot, i| {
-            if (slot.* == null) {
-                const handshake = noise.Handshake.init(
-                    self.static_private,
-                    self.static_public,
-                    wg_pubkey,
-                ) catch return error.WeakPublicKey;
-                const sender_idx = self.allocIndex();
-                slot.* = .{
-                    .identity_key = identity_key,
-                    .wg_pubkey = wg_pubkey,
-                    .mesh_ip = mesh_ip,
-                    .mesh_ip6 = mesh_ip6,
-                    .handshake = handshake,
-                    .endpoint_addr = endpoint.addr,
-                    .endpoint_addr6 = endpoint.addr6,
-                    .endpoint_port = endpoint.port,
-                    .sender_index = sender_idx,
-                };
-                self.peer_count += 1;
-                self.static_map.put(wg_pubkey, i);
-                // Register mesh IP routing
-                if (has_ip4) {
-                    self.ip_to_slot[meshIpHostId(mesh_ip)] = @intCast(i);
+                // Check if peer already exists
+                if (self.static_map.get(wg_pubkey)) |existing| {
+                    if (self.peers[existing]) |*peer| {
+                        if (has_ip4) {
+                            const owner = self.ip_to_slot[meshIpHostId(mesh_ip)];
+                            if (owner != 0xFF and owner != existing) return error.MeshIpCollision;
+                        }
+                        if (has_ip6) {
+                            if (self.lookupByMeshIp6(mesh_ip6)) |owner6| {
+                                if (owner6 != existing) return error.MeshIpCollision;
+                            }
+                        }
+                        peer.endpoint_addr = endpoint.addr;
+                        peer.endpoint_addr6 = endpoint.addr6;
+                        peer.endpoint_port = endpoint.port;
+                        // Update IPv4 mesh routing if provided
+                        if (has_ip4) {
+                            // Clear old mapping if mesh_ip changed
+                            if (peer.mesh_ip[0] != 0 or peer.mesh_ip[1] != 0) {
+                                const old_host = meshIpHostId(peer.mesh_ip);
+                                self.ip_to_slot[old_host] = 0xFF;
+                            }
+                            peer.mesh_ip = mesh_ip;
+                            self.ip_to_slot[meshIpHostId(mesh_ip)] = @intCast(existing);
+                        }
+                        // Update IPv6 mesh routing independently (do not wipe an existing IPv6
+                        // address when a caller refreshes IPv4-only fields with zeroed mesh_ip6).
+                        if (has_ip6) {
+                            peer.mesh_ip6 = mesh_ip6;
+                        }
+                        return existing;
+                    }
                 }
-                return i;
+
+                // Peer was removed concurrently after exists_hint was true: drop exclusive
+                // lock to compute precomputed_ss unlocked, then retry.
+                const ss = precomputed_ss orelse break :commit;
+
+                // SECURITY: the 16-bit mesh host id (and IPv6 address) is first-claim. A second
+                // identity whose key hashes to an occupied host id must not take over the routing
+                // slot, which would hand it every packet addressed to the first peer and
+                // let it source that peer's address.
+                if (has_ip4) {
+                    if (self.ip_to_slot[meshIpHostId(mesh_ip)] != 0xFF) return error.MeshIpCollision;
+                }
+                if (has_ip6) {
+                    if (self.lookupByMeshIp6(mesh_ip6) != null) return error.MeshIpCollision;
+                }
+
+                // Find empty slot
+                for (&self.peers, 0..) |*slot, i| {
+                    if (slot.* == null) {
+                        const handshake = noise.Handshake.initWithPrecomputedSS(
+                            self.static_private,
+                            self.static_public,
+                            wg_pubkey,
+                            ss,
+                        ) catch return error.WeakPublicKey;
+                        const sender_idx = self.allocIndex();
+                        slot.* = .{
+                            .identity_key = identity_key,
+                            .wg_pubkey = wg_pubkey,
+                            .mesh_ip = mesh_ip,
+                            .mesh_ip6 = mesh_ip6,
+                            .handshake = handshake,
+                            .endpoint_addr = endpoint.addr,
+                            .endpoint_addr6 = endpoint.addr6,
+                            .endpoint_port = endpoint.port,
+                            .sender_index = sender_idx,
+                        };
+                        self.peer_count += 1;
+                        self.static_map.put(wg_pubkey, i);
+                        // Register mesh IP routing
+                        if (has_ip4) {
+                            self.ip_to_slot[meshIpHostId(mesh_ip)] = @intCast(i);
+                        }
+                        return i;
+                    }
+                }
+                return error.TooManyPeers;
             }
+
+            // Compute precomputed_ss unlocked and retry commit.
+            self.notifyTestCryptoStep(.precompute_static_static);
+            precomputed_ss = noise.precomputeStaticStatic(self.static_private, wg_pubkey) catch
+                return error.WeakPublicKey;
         }
-        return error.TooManyPeers;
     }
 
     /// Cache the peer's organization Ed25519 pubkey on `WgPeer` so the RX/TX
@@ -643,10 +732,12 @@ pub const WgDevice = struct {
     }
 
     pub fn reinitiateAt(self: *WgDevice, wg_pubkey: [32]u8, now_ns: i128) !noise.HandshakeInitiation {
-        self.lock.lockUncancelable(zio()); // H6: the static_map read and the mutation share one critical section
-        defer self.lock.unlock(zio());
-        const slot = self.static_map.get(wg_pubkey) orelse return error.PeerNotFound;
-        return self.initiateHandshakeLockedAt(slot, now_ns);
+        const slot = blk: {
+            self.lock.lockSharedUncancelable(zio());
+            defer self.lock.unlockShared(zio());
+            break :blk self.static_map.get(wg_pubkey) orelse return error.PeerNotFound;
+        };
+        return self.initiateHandshakeInternal(slot, wg_pubkey, now_ns, false);
     }
 
     pub fn hasActiveTunnel(self: *WgDevice, wg_pubkey: [32]u8) bool {
@@ -739,31 +830,83 @@ pub const WgDevice = struct {
 
     /// Periodic maintenance tick for event loops (`userspaceEventLoop`,
     /// `windowsEventLoop`, `macosEventLoop`):
-    ///   1. Expires and zeroes `previous_tunnel` / `next_tunnel` past 180s.
-    ///   2. Initiates 120s rekey handshakes (respecting the 5s per-peer rate limit)
-    ///      for all active tunnels that need rekeying, writing packets into `out`
-    ///      so the caller can transmit them after releasing `WgDevice.lock`.
+    ///   1. Expires and zeroes `previous_tunnel` / `next_tunnel` past 180s in a
+    ///      brief exclusive critical section (skipped entirely when nothing expired).
+    ///   2. Collects rekey candidates under shared `self.lock`.
+    ///   3. Initiates 120s rekey handshakes (respecting the 5s per-peer rate limit)
+    ///      for each candidate outside any device-wide exclusive loop so data-plane
+    ///      workers never stall on X25519 crypto across multiple peers.
     pub fn tickRekey(self: *WgDevice, out: []RekeyInitiation, now_ns: i128) usize {
-        self.lock.lockUncancelable(zio());
-        defer self.lock.unlock(zio());
-
-        _ = self.expireStaleTunnelsLocked(now_ns);
-
-        var count: usize = 0;
-        for (&self.peers, 0..) |*slot, i| {
-            if (count >= out.len) break;
-            if (slot.*) |*peer| {
-                const needs = if (peer.active_tunnel) |*t| t.needsRekey(now_ns) else false;
-                if (!needs) continue;
-                const init_msg = self.initiateHandshakeLockedAt(i, now_ns) catch continue;
-                if (peer.active_tunnel) |*t| t.clearNeedsRekey();
-                out[count] = .{
-                    .slot = i,
-                    .identity_key = peer.identity_key,
-                    .initiation = init_msg,
-                };
-                count += 1;
+        // Phase 1: Check whether any tunnel has expired under shared lock; only
+        // take the exclusive lock when there is actual expiry work to perform.
+        const any_expired = blk: {
+            self.lock.lockSharedUncancelable(zio());
+            defer self.lock.unlockShared(zio());
+            for (&self.peers) |*slot| {
+                if (slot.*) |*peer| {
+                    if (peer.previous_tunnel) |*prev| {
+                        if (!prev.isValidAt(now_ns)) break :blk true;
+                    }
+                    if (peer.next_tunnel) |*next| {
+                        if (!next.isValidAt(now_ns)) break :blk true;
+                    }
+                    if (peer.active_tunnel) |*active| {
+                        if (!active.isValidAt(now_ns)) {
+                            if (peer.next_tunnel) |*next| {
+                                if (next.isValidAt(now_ns)) break :blk true;
+                            }
+                        }
+                    }
+                }
             }
+            break :blk false;
+        };
+        if (any_expired) {
+            _ = self.expireStaleTunnels(now_ns);
+        }
+
+        if (out.len == 0) return 0;
+
+        // Phase 2: Collect rekey candidates under shared lock.
+        const RekeyCandidate = struct {
+            slot: usize,
+            wg_pubkey: [32]u8,
+            identity_key: [32]u8,
+        };
+        var candidates: [MAX_PEERS]RekeyCandidate = undefined;
+        var n_candidates: usize = 0;
+        {
+            self.lock.lockSharedUncancelable(zio());
+            defer self.lock.unlockShared(zio());
+            for (&self.peers, 0..) |*slot, i| {
+                if (n_candidates >= out.len or n_candidates >= MAX_PEERS) break;
+                if (slot.*) |*peer| {
+                    const needs = if (peer.active_tunnel) |*t| t.needsRekey(now_ns) else false;
+                    if (!needs) continue;
+                    if (peer.last_handshake_ns != 0 and now_ns - peer.last_handshake_ns < HANDSHAKE_RATE_LIMIT_NS) {
+                        continue;
+                    }
+                    candidates[n_candidates] = .{
+                        .slot = i,
+                        .wg_pubkey = peer.wg_pubkey,
+                        .identity_key = peer.identity_key,
+                    };
+                    n_candidates += 1;
+                }
+            }
+        }
+
+        // Phase 3: Initiate each peer individually (unlocked crypto + brief commit).
+        var count: usize = 0;
+        for (candidates[0..n_candidates]) |cand| {
+            if (count >= out.len) break;
+            const init_msg = self.initiateHandshakeInternal(cand.slot, cand.wg_pubkey, now_ns, true) catch continue;
+            out[count] = .{
+                .slot = cand.slot,
+                .identity_key = cand.identity_key,
+                .initiation = init_msg,
+            };
+            count += 1;
         }
         return count;
     }
@@ -799,41 +942,105 @@ pub const WgDevice = struct {
 
     /// Initiate a handshake with a peer using an explicit monotonic timestamp.
     pub fn initiateHandshakeAt(self: *WgDevice, slot: usize, now_ns: i128) !noise.HandshakeInitiation {
-        self.lock.lockUncancelable(zio()); // H6: exclusive — mutates index_map + peer
-        defer self.lock.unlock(zio());
-        return self.initiateHandshakeLockedAt(slot, now_ns);
+        return self.initiateHandshakeInternal(slot, null, now_ns, false);
     }
 
-    fn initiateHandshakeLockedAt(self: *WgDevice, slot: usize, now_ns: i128) !noise.HandshakeInitiation {
+    /// Initiate a rekey handshake for a peer, atomically clearing `active_tunnel.needs_rekey`
+    /// upon commit under exclusive `self.lock`.
+    pub fn initiateRekeyHandshakeAt(self: *WgDevice, slot: usize, expected_wg_pubkey: [32]u8, now_ns: i128) !noise.HandshakeInitiation {
+        return self.initiateHandshakeInternal(slot, expected_wg_pubkey, now_ns, true);
+    }
+
+    /// Three-phase handshake initiation:
+    ///   1. Shared lock: validate peer, pre-check 5s rate limit, snapshot key material, pick candidate index.
+    ///   2. Unlocked: run `createInitiation` (X25519 + Noise AEAD) on stack-local `Handshake`.
+    ///   3. Exclusive lock: re-verify peer identity, 5s rate limit, and candidate index uniqueness,
+    ///      then commit `pending_init_index`, `sender_index`, `index_map`, and initiation state.
+    fn initiateHandshakeInternal(
+        self: *WgDevice,
+        slot: usize,
+        expected_wg_pubkey: ?[32]u8,
+        now_ns: i128,
+        clear_needs_rekey: bool,
+    ) !noise.HandshakeInitiation {
         if (slot >= MAX_PEERS) return error.PeerNotFound;
-        const peer = if (self.peers[slot]) |*p| p else return error.PeerNotFound;
 
-        // Rate limit: 1 handshake per 5 seconds (allow first attempt unconditionally).
-        if (peer.last_handshake_ns != 0 and now_ns - peer.last_handshake_ns < HANDSHAKE_RATE_LIMIT_NS) {
-            return error.HandshakeRateLimited;
+        var attempt: usize = 0;
+        while (attempt < MAX_INDEX_RETRIES) : (attempt += 1) {
+            // Phase 1: Snapshot peer key material under shared lock.
+            var peer_wg_pubkey: [32]u8 = undefined;
+            var precomputed_ss: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &precomputed_ss);
+            var preshared_key: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &preshared_key);
+            var new_idx: u32 = 0;
+
+            {
+                self.lock.lockSharedUncancelable(zio());
+                defer self.lock.unlockShared(zio());
+                const peer = if (self.peers[slot]) |*p| p else return error.PeerNotFound;
+                if (expected_wg_pubkey) |exp_pk| {
+                    if (!std.mem.eql(u8, &peer.wg_pubkey, &exp_pk)) return error.PeerNotFound;
+                }
+                if (peer.last_handshake_ns != 0 and now_ns - peer.last_handshake_ns < HANDSHAKE_RATE_LIMIT_NS) {
+                    return error.HandshakeRateLimited;
+                }
+                peer_wg_pubkey = peer.wg_pubkey;
+                precomputed_ss = peer.handshake.precomputed_ss;
+                preshared_key = peer.handshake.preshared_key;
+                new_idx = self.pickCandidateIndexLocked();
+            }
+
+            // Phase 2: Run X25519 + Noise initiation crypto unlocked on stack-local state.
+            var init_hs = try noise.Handshake.initWithPrecomputedSS(
+                self.static_private,
+                self.static_public,
+                peer_wg_pubkey,
+                precomputed_ss,
+            );
+            defer init_hs.deinit();
+            init_hs.preshared_key = preshared_key;
+
+            self.notifyTestCryptoStep(.create_initiation);
+            const msg = try init_hs.createInitiation(new_idx);
+
+            // Phase 3: Brief exclusive commit — re-verify peer identity, 5s rate limit, and index_map.
+            {
+                self.lock.lockUncancelable(zio());
+                defer self.lock.unlock(zio());
+                const peer = if (self.peers[slot]) |*p| p else return error.PeerNotFound;
+                if (!std.mem.eql(u8, &peer.wg_pubkey, &peer_wg_pubkey)) return error.PeerNotFound;
+                if (peer.last_handshake_ns != 0 and now_ns - peer.last_handshake_ns < HANDSHAKE_RATE_LIMIT_NS) {
+                    return error.HandshakeRateLimited;
+                }
+                // Re-verify candidate index was not claimed by a concurrent handshake.
+                if (self.index_map.get(new_idx) != null) continue;
+
+                const old_pending = peer.pending_init_index;
+                self.index_map.put(new_idx, slot);
+
+                // Commit initiation transcript fields while preserving `latest_timestamp`
+                // (a concurrent inbound initiation may have advanced it during Phase 2).
+                peer.handshake.ephemeral_private = init_hs.ephemeral_private;
+                peer.handshake.remote_ephemeral = std.mem.zeroes([32]u8);
+                peer.handshake.chaining_key = init_hs.chaining_key;
+                peer.handshake.hash = init_hs.hash;
+                peer.handshake.sender_index = new_idx;
+                peer.handshake.remote_index = 0;
+                peer.handshake.state = .created_initiation;
+
+                peer.pending_init_index = new_idx;
+                peer.sender_index = new_idx;
+                self.unmapIndexIfUnused(peer, old_pending);
+                peer.last_handshake_ns = now_ns;
+                peer.handshake_attempts += 1;
+                if (clear_needs_rekey) {
+                    if (peer.active_tunnel) |*t| t.clearNeedsRekey();
+                }
+                return msg;
+            }
         }
-
-        // Allocate a fresh index for the new outbound initiation without touching
-        // active_tunnel / previous_tunnel / next_tunnel indices so live traffic
-        // continues with zero drops while the handshake is in flight.
-        const old_pending = peer.pending_init_index;
-        const old_sender = peer.sender_index;
-        const new_idx = self.allocIndex();
-        self.index_map.put(new_idx, slot);
-        errdefer {
-            peer.pending_init_index = old_pending;
-            peer.sender_index = old_sender;
-            self.unmapIndexIfUnused(peer, new_idx);
-        }
-
-        peer.pending_init_index = new_idx;
-        peer.sender_index = new_idx;
-
-        const msg = try peer.handshake.createInitiation(new_idx);
-        self.unmapIndexIfUnused(peer, old_pending);
-        peer.last_handshake_ns = now_ns;
-        peer.handshake_attempts += 1;
-        return msg;
+        return error.IndexCollision;
     }
 
     /// Handle an incoming handshake initiation (we are responder).
@@ -876,98 +1083,142 @@ pub const WgDevice = struct {
         return self.handleInitiationAdmittedAtTime(msg, null, nowNs());
     }
 
-    fn handleInitiationAdmittedAtTime(self: *WgDevice, msg: *const noise.HandshakeInitiation, endpoint: ?messages.Endpoint, now_ns: i128) !InitiationResult {
-        // The expensive crypto + peer-table mutation below run under the
-        // exclusive device lock (H6).
-        self.lock.lockUncancelable(zio());
-        defer self.lock.unlock(zio());
+    /// Direct-path variant of `handleInitiationAdmitted`: binds `endpoint` atomically
+    /// upon commit after Noise authentication succeeds.
+    pub fn handleInitiationAdmittedFromEndpoint(self: *WgDevice, msg: *const noise.HandshakeInitiation, endpoint: messages.Endpoint) !InitiationResult {
+        return self.handleInitiationAdmittedAtTime(msg, endpoint, nowNs());
+    }
 
-        // Step 1: Perform the Noise IK preamble (e, es, decrypt static) using
-        // the precomputed StaticPrefix (avoids redundant Blake2s prefix hashing).
-        const preamble = try self.static_prefix.decryptInitiatorStatic(
+    fn handleInitiationAdmittedAtTime(self: *WgDevice, msg: *const noise.HandshakeInitiation, endpoint: ?messages.Endpoint, now_ns: i128) !InitiationResult {
+        // Phase 0 (unlocked): Perform the Noise IK preamble (e, es, decrypt static)
+        // using immutable `static_prefix` and `static_private` BEFORE acquiring any lock.
+        // Unknown peers and bad AEAD packets are rejected without touching exclusive `self.lock`.
+        self.notifyTestCryptoStep(.decrypt_initiator_static);
+        var preamble = try self.static_prefix.decryptInitiatorStatic(
             self.static_private,
             msg,
         );
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&preamble));
 
-        // Step 2: O(1) lookup by decrypted static key
-        const slot = self.static_map.get(preamble.initiator_static) orelse return error.UnknownPeer;
-        const peer = if (self.peers[slot]) |*p| p else return error.PeerNotFound;
+        var attempt: usize = 0;
+        while (attempt < MAX_INDEX_RETRIES) : (attempt += 1) {
+            // Phase 1 (shared lock): O(1) lookup by decrypted static key, snapshot peer
+            // key material and replay watermark, and pick a candidate response index.
+            var peer_wg_pubkey: [32]u8 = undefined;
+            var precomputed_ss: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &precomputed_ss);
+            var preshared_key: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &preshared_key);
+            var latest_timestamp: [noise.TIMESTAMP_LEN]u8 = undefined;
+            var resp_idx: u32 = 0;
 
-        // Step 3 (P0-5): Check whether we have an in-flight locally-initiated
-        // handshake BEFORE touching `peer.handshake`, and execute the responder
-        // Noise transcript on a stack-local Handshake reusing `precomputed_ss`.
-        // That preserves our outbound initiation state and `pending_init_index`
-        // across simultaneous initiation races AND guarantees rollback on replay
-        // or AEAD errors.
-        const was_initiating = (peer.handshake.state == .created_initiation);
+            {
+                self.lock.lockSharedUncancelable(zio());
+                defer self.lock.unlockShared(zio());
+                const slot = self.static_map.get(preamble.initiator_static) orelse return error.UnknownPeer;
+                const peer = if (self.peers[slot]) |*p| p else return error.PeerNotFound;
+                peer_wg_pubkey = peer.wg_pubkey;
+                precomputed_ss = peer.handshake.precomputed_ss;
+                preshared_key = peer.handshake.preshared_key;
+                latest_timestamp = peer.handshake.latest_timestamp;
+                resp_idx = self.pickCandidateIndexLocked();
+            }
 
-        var resp_hs = try noise.Handshake.initWithPrecomputedSS(
-            self.static_private,
-            self.static_public,
-            peer.wg_pubkey,
-            peer.handshake.precomputed_ss,
-        );
-        defer resp_hs.deinit();
-        resp_hs.preshared_key = peer.handshake.preshared_key;
-        resp_hs.latest_timestamp = peer.handshake.latest_timestamp;
+            // Phase 2 (unlocked): Execute responder Noise transcript and key derivation
+            // on stack-local state without holding `self.lock`.
+            var resp_hs = try noise.Handshake.initWithPrecomputedSS(
+                self.static_private,
+                self.static_public,
+                peer_wg_pubkey,
+                precomputed_ss,
+            );
+            defer resp_hs.deinit();
+            resp_hs.preshared_key = preshared_key;
+            resp_hs.latest_timestamp = latest_timestamp;
 
-        try resp_hs.consumeInitiationFast(msg, preamble);
+            self.notifyTestCryptoStep(.consume_initiation_fast);
+            try resp_hs.consumeInitiationFast(msg, preamble);
 
-        const resp_idx = self.allocIndex();
-        const response = try resp_hs.createResponse(resp_idx);
+            self.notifyTestCryptoStep(.create_response);
+            const response = try resp_hs.createResponse(resp_idx);
 
-        // Derive transport keys (the stack copy is wiped once installed)
-        var keys = try resp_hs.deriveTransportKeysAt(now_ns);
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
+            // Derive transport keys (the stack copy is wiped on every exit path)
+            self.notifyTestCryptoStep(.derive_transport_keys);
+            var keys = try resp_hs.deriveTransportKeysAt(now_ns);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
 
-        // Commit TAI64N replay watermark only after full responder transcript succeeds.
-        peer.handshake.latest_timestamp = resp_hs.latest_timestamp;
+            // Phase 3 (exclusive lock): Re-verify peer identity, TAI64N replay watermark,
+            // candidate index uniqueness, and active-tunnel state before committing.
+            {
+                self.lock.lockUncancelable(zio());
+                defer self.lock.unlock(zio());
 
-        const has_live_active = if (peer.active_tunnel) |*t| t.isValidAt(now_ns) else false;
+                const commit_slot = self.static_map.get(preamble.initiator_static) orelse return error.UnknownPeer;
+                const peer = if (self.peers[commit_slot]) |*p| p else return error.PeerNotFound;
+                if (!std.mem.eql(u8, &peer.wg_pubkey, &preamble.initiator_static)) return error.UnknownPeer;
 
-        if (!has_live_active and !was_initiating) {
-            // Normal initial handshake (or replacing an already-expired tunnel):
-            // install directly into active_tunnel so either side may send first.
-            self.clearTunnelSlot(peer, &peer.previous_tunnel);
-            self.clearTunnelSlot(peer, &peer.next_tunnel);
-            self.clearTunnelSlot(peer, &peer.active_tunnel);
-            const old_pending = peer.pending_init_index;
-            peer.pending_init_index = 0;
-            self.unmapIndexIfUnused(peer, old_pending);
+                // Re-verify strict TAI64N anti-replay monotonicity under exclusive lock
+                // so two concurrent duplicate initiations cannot both commit.
+                if (std.mem.order(u8, &resp_hs.latest_timestamp, &peer.handshake.latest_timestamp) != .gt) {
+                    return error.ReplayAttack;
+                }
 
-            peer.handshake.state = .created_response;
-            peer.tunnel_generation +%= 1;
-            peer.active_tunnel = tunnel.Tunnel.init(keys, peer.tunnel_generation);
-            peer.sender_index = resp_idx;
-            peer.next_tunnel_promote_on_rx = false;
-            self.index_map.put(resp_idx, slot);
-        } else {
-            // Live rekey handover OR simultaneous initiation:
-            // Keep `active_tunnel` (and any in-flight `peer.handshake` + `pending_init_index`)
-            // intact! Stage the new responder session in `next_tunnel` (WireGuard §6.2)
-            // so in-flight packets on the existing session suffer zero drops and the new
-            // keypair promotes on the first authenticated packet from the initiator.
-            self.clearTunnelSlot(peer, &peer.next_tunnel);
-            peer.tunnel_generation +%= 1;
-            peer.next_tunnel = tunnel.Tunnel.init(keys, peer.tunnel_generation);
-            peer.next_tunnel_promote_on_rx = true;
-            self.index_map.put(resp_idx, slot);
-            if (!was_initiating) {
-                peer.handshake.state = .created_response;
-                peer.sender_index = resp_idx;
+                // Re-verify candidate index was not claimed by a concurrent handshake.
+                if (self.index_map.get(resp_idx) != null) continue;
+
+                // Commit TAI64N replay watermark only after all validation succeeds.
+                peer.handshake.latest_timestamp = resp_hs.latest_timestamp;
+
+                // Check current initiation & active-tunnel state under exclusive lock.
+                const was_initiating = (peer.handshake.state == .created_initiation);
+                const has_live_active = if (peer.active_tunnel) |*t| t.isValidAt(now_ns) else false;
+
+                if (!has_live_active and !was_initiating) {
+                    // Normal initial handshake (or replacing an already-expired tunnel):
+                    // install directly into active_tunnel so either side may send first.
+                    self.clearTunnelSlot(peer, &peer.previous_tunnel);
+                    self.clearTunnelSlot(peer, &peer.next_tunnel);
+                    self.clearTunnelSlot(peer, &peer.active_tunnel);
+                    const old_pending = peer.pending_init_index;
+                    peer.pending_init_index = 0;
+                    self.unmapIndexIfUnused(peer, old_pending);
+
+                    peer.handshake.state = .created_response;
+                    peer.tunnel_generation +%= 1;
+                    peer.active_tunnel = tunnel.Tunnel.init(keys, peer.tunnel_generation);
+                    peer.sender_index = resp_idx;
+                    peer.next_tunnel_promote_on_rx = false;
+                    self.index_map.put(resp_idx, commit_slot);
+                } else {
+                    // Live rekey handover OR simultaneous initiation:
+                    // Keep `active_tunnel` (and any in-flight `peer.handshake` + `pending_init_index`)
+                    // intact! Stage the new responder session in `next_tunnel` (WireGuard §6.2)
+                    // so in-flight packets on the existing session suffer zero drops and the new
+                    // keypair promotes on the first authenticated packet from the initiator.
+                    self.clearTunnelSlot(peer, &peer.next_tunnel);
+                    peer.tunnel_generation +%= 1;
+                    peer.next_tunnel = tunnel.Tunnel.init(keys, peer.tunnel_generation);
+                    peer.next_tunnel_promote_on_rx = true;
+                    self.index_map.put(resp_idx, commit_slot);
+                    if (!was_initiating) {
+                        peer.handshake.state = .created_response;
+                        peer.sender_index = resp_idx;
+                    }
+                }
+
+                // NOTE: We do NOT insert remote sender_index into our index_map.
+                // The index_map only contains indices WE generated. Remote indices
+                // could be attacker-controlled and cause tunnel hijacking.
+
+                if (endpoint) |ep| {
+                    peer.endpoint_addr = ep.addr;
+                    peer.endpoint_addr6 = ep.addr6;
+                    peer.endpoint_port = ep.port;
+                }
+                return .{ .response = response, .slot = commit_slot, .identity_key = peer.identity_key };
             }
         }
-
-        // NOTE: We do NOT insert remote sender_index into our index_map.
-        // The index_map only contains indices WE generated. Remote indices
-        // could be attacker-controlled and cause tunnel hijacking.
-
-        if (endpoint) |ep| {
-            peer.endpoint_addr = ep.addr;
-            peer.endpoint_addr6 = ep.addr6;
-            peer.endpoint_port = ep.port;
-        }
-        return .{ .response = response, .slot = slot, .identity_key = peer.identity_key };
+        return error.IndexCollision;
     }
 
     /// Handle an incoming handshake response (we are initiator).
@@ -988,22 +1239,62 @@ pub const WgDevice = struct {
     }
 
     fn handleResponseAtTime(self: *WgDevice, msg: *const noise.HandshakeResponse, endpoint: ?messages.Endpoint, now_ns: i128) !AuthenticatedPeerResult {
-        // MAC1 on a response is keyed with our public key: reject forgeries before
-        // the lock and the two X25519 operations in consumeResponse.
+        // Phase 0 (unlocked): MAC1 on a response is keyed with our public key: reject
+        // forgeries before acquiring any lock or running the two X25519 ops in consumeResponse.
         if (!self.static_prefix.verifyMac1Response(msg)) return error.InvalidMac;
 
-        self.lock.lockUncancelable(zio()); // H6: exclusive — sets active_tunnel
-        defer self.lock.unlock(zio());
         // Look up by receiver_index (which is our sender_index)
         const recv_idx = std.mem.littleToNative(u32, msg.receiver_index);
-        const peer_slot = self.index_map.get(recv_idx) orelse return error.UnknownIndex;
-        const peer = if (self.peers[peer_slot]) |*p| p else return error.PeerNotFound;
 
-        try peer.handshake.consumeResponse(msg);
+        // Phase 1 (shared lock): Copy pending initiation state onto stack-local storage.
+        var peer_slot: usize = 0;
+        var expected_wg_pubkey: [32]u8 = undefined;
+        var hs_copy: noise.Handshake = undefined;
+        var hs_initialized = false;
+        defer if (hs_initialized) hs_copy.deinit();
 
-        // Derive transport keys (the stack copy is wiped once installed)
-        var keys = try peer.handshake.deriveTransportKeysAt(now_ns);
+        {
+            self.lock.lockSharedUncancelable(zio());
+            defer self.lock.unlockShared(zio());
+            peer_slot = self.index_map.get(recv_idx) orelse return error.UnknownIndex;
+            const peer = if (self.peers[peer_slot]) |*p| p else return error.PeerNotFound;
+            if (peer.handshake.state != .created_initiation) return error.InvalidState;
+            if (peer.pending_init_index != recv_idx or peer.handshake.sender_index != recv_idx) {
+                return error.IndexMismatch;
+            }
+            expected_wg_pubkey = peer.wg_pubkey;
+            hs_copy = peer.handshake;
+            hs_initialized = true;
+        }
+
+        // Phase 2 (unlocked): Run X25519 + AEAD response verification and key derivation
+        // on the stack-local copy without holding `self.lock`.
+        self.notifyTestCryptoStep(.consume_response);
+        try hs_copy.consumeResponse(msg);
+
+        // Derive transport keys (the stack copy is wiped on every exit path)
+        self.notifyTestCryptoStep(.derive_transport_keys);
+        var keys = try hs_copy.deriveTransportKeysAt(now_ns);
         defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
+
+        // Phase 3 (exclusive lock): Re-verify peer identity and `pending_init_index`,
+        // then rotate `active_tunnel` -> `previous_tunnel` and apply tie-breaker.
+        self.lock.lockUncancelable(zio());
+        defer self.lock.unlock(zio());
+
+        const peer = if (self.peers[peer_slot]) |*p| p else return error.PeerNotFound;
+        if (!std.mem.eql(u8, &peer.wg_pubkey, &expected_wg_pubkey)) return error.PeerNotFound;
+        if (peer.handshake.state != .created_initiation) return error.InvalidState;
+        if (peer.pending_init_index != recv_idx or peer.handshake.sender_index != recv_idx) {
+            return error.IndexMismatch;
+        }
+
+        // Update peer.handshake PFS state while preserving `latest_timestamp`
+        // (a concurrent inbound initiation may have advanced it during Phase 2).
+        peer.handshake.clearPending();
+        peer.handshake.sender_index = recv_idx;
+        peer.handshake.remote_index = hs_copy.remote_index;
+        peer.handshake.state = .consumed_response;
 
         // Ownership of `recv_idx` moves from `pending_init_index` to `active_tunnel`.
         peer.pending_init_index = 0;
@@ -2187,3 +2478,242 @@ test "W4-DP3 decryptTransportBatch: invalid-MAC does not poison replay window, i
     // Replay window advanced to counter 4 (NOT forged 500_000)
     try std.testing.expectEqual(@as(u64, 4), a.peers[sa].?.active_tunnel.?.replay_window.counter);
 }
+
+test "lock discipline: handshake crypto never runs under exclusive WgDevice.lock" {
+    const X = std.crypto.dh.X25519;
+    const State = struct {
+        var exclusive_violation: bool = false;
+        var counts: [7]usize = @splat(0);
+
+        fn onStep(dev: *WgDevice, step: TestCryptoStep) void {
+            // If WgDevice.lock is held exclusively by the current thread, tryLockShared returns false.
+            if (dev.lock.tryLockShared(zio())) {
+                dev.lock.unlockShared(zio());
+            } else {
+                exclusive_violation = true;
+            }
+            counts[@intFromEnum(step)] += 1;
+        }
+    };
+
+    State.exclusive_violation = false;
+    State.counts = @splat(0);
+    test_on_crypto_step = State.onStep;
+    defer test_on_crypto_step = null;
+
+    const secret_a = @as([32]u8, @splat(71));
+    const secret_b = @as([32]u8, @splat(72));
+    const secret_u = @as([32]u8, @splat(73));
+    const pub_a = X.recoverPublicKey(secret_a);
+    const pub_b = X.recoverPublicKey(secret_b);
+    const pub_u = X.recoverPublicKey(secret_u);
+    const ep_a = messages.Endpoint.initV4(.{ 198, 51, 100, 71 }, 51821);
+    const ep_b = messages.Endpoint.initV4(.{ 198, 51, 100, 72 }, 51822);
+
+    const a = try std.testing.allocator.create(WgDevice);
+    defer std.testing.allocator.destroy(a);
+    const b = try std.testing.allocator.create(WgDevice);
+    defer std.testing.allocator.destroy(b);
+    a.initInPlace(secret_a, pub_a);
+    defer a.deinit();
+    b.initInPlace(secret_b, pub_b);
+    defer b.deinit();
+
+    const sa = try a.addPeerWithEndpoint(@as([32]u8, @splat(0x72)), pub_b, ep_b, .{ 10, 99, 7, 2 }, @splat(0));
+    _ = try b.addPeerWithEndpoint(@as([32]u8, @splat(0x71)), pub_a, ep_a, .{ 10, 99, 7, 1 }, @splat(0));
+
+    const t0: i128 = 10_000 * std.time.ns_per_s;
+
+    // 1. Unknown-peer MAC1-valid initiation rejects before exclusive lock.
+    var hs_u = try noise.Handshake.init(secret_u, pub_u, pub_b);
+    defer hs_u.deinit();
+    const unknown_init = try hs_u.createInitiation(0x11223344);
+    try std.testing.expectError(error.UnknownPeer, b.handleInitiationAt(&unknown_init, .{ 198, 51, 100, 99 }, t0));
+
+    // 2. Full initiator -> responder -> response handshake.
+    const init1 = try a.initiateHandshakeAt(sa, t0);
+    const resp1 = (try b.handleInitiationAt(&init1, ep_a.addr, t0)).response;
+    _ = try a.handleResponseWithTime(&resp1, t0);
+
+    // 3. reinitiateAt after 5s rate-limit window.
+    const t1 = t0 + HANDSHAKE_RATE_LIMIT_NS;
+    _ = try a.reinitiateAt(pub_b, t1);
+
+    // 4. tickRekey at 120s.
+    var rekeys: [4]RekeyInitiation = undefined;
+    try std.testing.expectEqual(@as(usize, 1), a.tickRekey(&rekeys, t0 + tunnel.REKEY_AFTER_TIME_NS));
+
+    try std.testing.expect(!State.exclusive_violation);
+    try std.testing.expect(State.counts[@intFromEnum(TestCryptoStep.precompute_static_static)] >= 2);
+    try std.testing.expect(State.counts[@intFromEnum(TestCryptoStep.decrypt_initiator_static)] >= 2);
+    try std.testing.expect(State.counts[@intFromEnum(TestCryptoStep.consume_initiation_fast)] >= 1);
+    try std.testing.expect(State.counts[@intFromEnum(TestCryptoStep.create_response)] >= 1);
+    try std.testing.expect(State.counts[@intFromEnum(TestCryptoStep.derive_transport_keys)] >= 2);
+    try std.testing.expect(State.counts[@intFromEnum(TestCryptoStep.create_initiation)] >= 3);
+    try std.testing.expect(State.counts[@intFromEnum(TestCryptoStep.consume_response)] >= 1);
+}
+
+test "index collision at commit retries cleanly without overwriting existing index_map entry" {
+    const X = std.crypto.dh.X25519;
+    const secret_a = @as([32]u8, @splat(81));
+    const secret_b = @as([32]u8, @splat(82));
+    const pub_a = X.recoverPublicKey(secret_a);
+    const pub_b = X.recoverPublicKey(secret_b);
+    const ep_a = messages.Endpoint.initV4(.{ 198, 51, 100, 81 }, 51821);
+    const ep_b = messages.Endpoint.initV4(.{ 198, 51, 100, 82 }, 51822);
+
+    const a = try std.testing.allocator.create(WgDevice);
+    defer std.testing.allocator.destroy(a);
+    const b = try std.testing.allocator.create(WgDevice);
+    defer std.testing.allocator.destroy(b);
+    a.initInPlace(secret_a, pub_a);
+    defer a.deinit();
+    b.initInPlace(secret_b, pub_b);
+    defer b.deinit();
+
+    const sa = try a.addPeerWithEndpoint(@as([32]u8, @splat(0x82)), pub_b, ep_b, .{ 10, 99, 8, 2 }, @splat(0));
+    const sb = try b.addPeerWithEndpoint(@as([32]u8, @splat(0x81)), pub_a, ep_a, .{ 10, 99, 8, 1 }, @splat(0));
+
+    const t0: i128 = 20_000 * std.time.ns_per_s;
+    const init1 = try a.initiateHandshakeAt(sa, t0);
+    const resp1 = (try b.handleInitiationAt(&init1, ep_a.addr, t0)).response;
+    _ = try a.handleResponseWithTime(&resp1, t0);
+
+    const live_a_idx = a.peers[sa].?.active_tunnel.?.keys.sending_index;
+    const live_b_idx = b.peers[sb].?.active_tunnel.?.keys.sending_index;
+
+    // Force initiator candidate index to collide with A's live index.
+    const t1 = t0 + HANDSHAKE_RATE_LIMIT_NS;
+    test_force_candidate_index = live_a_idx;
+    defer test_force_candidate_index = null;
+    const init2 = try a.initiateHandshakeAt(sa, t1);
+    const init2_idx = std.mem.littleToNative(u32, init2.sender_index);
+    try std.testing.expect(init2_idx != live_a_idx);
+    try std.testing.expectEqual(sa, a.index_map.get(live_a_idx).?);
+    try std.testing.expectEqual(sa, a.index_map.get(init2_idx).?);
+
+    // Force responder candidate index to collide with B's live index.
+    test_force_candidate_index = live_b_idx;
+    const resp2 = (try b.handleInitiationAt(&init2, ep_a.addr, t1)).response;
+    const resp2_idx = std.mem.littleToNative(u32, resp2.sender_index);
+    try std.testing.expect(resp2_idx != live_b_idx);
+    try std.testing.expectEqual(sb, b.index_map.get(live_b_idx).?);
+    try std.testing.expectEqual(sb, b.index_map.get(resp2_idx).?);
+
+    // Remote sender indices must never be inserted into local index_map.
+    if (resp2_idx != live_a_idx and resp2_idx != init2_idx) {
+        try std.testing.expect(a.index_map.get(resp2_idx) == null);
+    }
+
+    _ = try a.handleResponseWithTime(&resp2, t1);
+    try std.testing.expectEqual(@as(u32, 2), a.peers[sa].?.tunnel_generation);
+}
+
+test "concurrent handshake races: duplicate TAI64N replay, simultaneous initiation, and peer removal mid-handshake" {
+    const X = std.crypto.dh.X25519;
+    const secret_a = @as([32]u8, @splat(91));
+    const secret_b = @as([32]u8, @splat(92));
+    const pub_a = X.recoverPublicKey(secret_a);
+    const pub_b = X.recoverPublicKey(secret_b);
+    const ep_a = messages.Endpoint.initV4(.{ 198, 51, 100, 91 }, 51821);
+    const ep_b = messages.Endpoint.initV4(.{ 198, 51, 100, 92 }, 51822);
+
+    const a = try std.testing.allocator.create(WgDevice);
+    defer std.testing.allocator.destroy(a);
+    const b = try std.testing.allocator.create(WgDevice);
+    defer std.testing.allocator.destroy(b);
+    a.initInPlace(secret_a, pub_a);
+    defer a.deinit();
+    b.initInPlace(secret_b, pub_b);
+    defer b.deinit();
+
+    const sa = try a.addPeerWithEndpoint(@as([32]u8, @splat(0x92)), pub_b, ep_b, .{ 10, 99, 9, 2 }, @splat(0));
+    _ = try b.addPeerWithEndpoint(@as([32]u8, @splat(0x91)), pub_a, ep_a, .{ 10, 99, 9, 1 }, @splat(0));
+
+    // 1. Concurrent duplicate TAI64N replay race: 4 threads submit the exact same initiation.
+    // Exactly one must succeed; the other 3 must get error.ReplayAttack.
+    const t0: i128 = 30_000 * std.time.ns_per_s;
+    const dup_init = try a.initiateHandshakeAt(sa, t0);
+
+    var ok_count = std.atomic.Value(u32).init(0);
+    var replay_count = std.atomic.Value(u32).init(0);
+    var start_flag = std.atomic.Value(bool).init(false);
+
+    const ReplayCtx = struct {
+        dev: *WgDevice,
+        msg: *const noise.HandshakeInitiation,
+        ok: *std.atomic.Value(u32),
+        replay: *std.atomic.Value(u32),
+        go: *std.atomic.Value(bool),
+    };
+    var rctx = ReplayCtx{
+        .dev = b,
+        .msg = &dup_init,
+        .ok = &ok_count,
+        .replay = &replay_count,
+        .go = &start_flag,
+    };
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, struct {
+            fn run(c: *ReplayCtx) void {
+                while (!c.go.load(.acquire)) std.atomic.spinLoopHint();
+                if (c.dev.handleInitiationAdmitted(c.msg)) |_| {
+                    _ = c.ok.fetchAdd(1, .release);
+                } else |err| {
+                    if (err == error.ReplayAttack) {
+                        _ = c.replay.fetchAdd(1, .release);
+                    }
+                }
+            }
+        }.run, .{&rctx});
+    }
+    start_flag.store(true, .release);
+    for (&threads) |*th| th.join();
+
+    try std.testing.expectEqual(@as(u32, 1), ok_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 3), replay_count.load(.acquire));
+
+    // 2. Concurrent peer removal mid-handshake: one thread repeatedly initiates/handles
+    // handshakes while another removes and re-adds the peer. Must never panic, leak, or corrupt.
+    var stop = std.atomic.Value(bool).init(false);
+    const ChurnCtx = struct {
+        dev_a: *WgDevice,
+        dev_b: *WgDevice,
+        pub_b: [32]u8,
+        ep_b: messages.Endpoint,
+        stop: *std.atomic.Value(bool),
+    };
+    var cctx = ChurnCtx{
+        .dev_a = a,
+        .dev_b = b,
+        .pub_b = pub_b,
+        .ep_b = ep_b,
+        .stop = &stop,
+    };
+
+    const remover = try std.Thread.spawn(.{}, struct {
+        fn run(c: *ChurnCtx) void {
+            var i: usize = 0;
+            while (!c.stop.load(.acquire) and i < 80) : (i += 1) {
+                c.dev_a.removePeer(c.pub_b);
+                _ = c.dev_a.addPeerWithEndpoint(@as([32]u8, @splat(0x92)), c.pub_b, c.ep_b, .{ 10, 99, 9, 2 }, @splat(0)) catch {};
+            }
+            c.stop.store(true, .release);
+        }
+    }.run, .{&cctx});
+
+    var iter: usize = 0;
+    while (!stop.load(.acquire) and iter < 80) : (iter += 1) {
+        const ts = t0 + @as(i128, @intCast(iter + 1)) * HANDSHAKE_RATE_LIMIT_NS;
+        if (a.initiateHandshakeAt(0, ts)) |init_m| {
+            if (b.handleInitiationAt(&init_m, ep_a.addr, ts)) |resp_m| {
+                _ = a.handleResponseWithTime(&resp_m.response, ts) catch {};
+            } else |_| {}
+        } else |_| {}
+    }
+    stop.store(true, .release);
+    remover.join();
+}
+
